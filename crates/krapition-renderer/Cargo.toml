@@ -1,0 +1,14 @@
+[package]
+name = "krapition-renderer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_renderer"
+
+[dependencies]
+krapition-ecs = { path = "../krapition-ecs" }
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive"] }
+wgpu = "24"
+winit = "0.30"

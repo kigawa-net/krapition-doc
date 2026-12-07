@@ -3,4 +3,8 @@ resolver = "2"
 members = [
     "crates/krapition-ecs",
     "crates/krapition-physics",
+    "crates/krapition-collision",
+    "crates/krapition-generator",
+    "crates/krapition-renderer",
+    "apps/krapition-viewer",
 ]

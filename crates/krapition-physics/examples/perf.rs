@@ -89,15 +89,25 @@ fn main() {
             .unwrap();
     }
     let t0 = Instant::now();
-    let contacts = detect_collisions(&dense);
+    let contacts = detect_collisions(&dense, 2.0);
     let dt_detect = t0.elapsed();
     let pairs = 5_000u64 * 4_999 / 2;
     println!(
-        "broadphase 5k entities ({} pairs): {:?}, {} contacts ({:.0} pairs/s)",
+        "broadphase(hash) 5k entities ({} pairs): {:?}, {} contacts ({:.0} pairs/s)",
         pairs,
         dt_detect,
         contacts.len(),
         pairs as f64 / dt_detect.as_secs_f64()
+    );
+    // Reference: brute-force pair enumeration on the same world.
+    let t0 = Instant::now();
+    let brute = krapition_collision::brute_force_pairs(&dense);
+    let dt_brute = t0.elapsed();
+    println!(
+        "broadphase(brute) 5k entities: {:?} for {} pairs ({:.1}x slower)",
+        dt_brute,
+        brute.len(),
+        dt_brute.as_secs_f64() / dt_detect.as_secs_f64().max(1e-9)
     );
     let t0 = Instant::now();
     resolve_contacts(&mut dense, &contacts);

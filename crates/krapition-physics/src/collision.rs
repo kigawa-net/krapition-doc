@@ -15,36 +15,27 @@ pub struct Contact {
     pub penetration: f64,
 }
 
-/// Detect all overlapping sphere pairs. Output order is deterministic:
-/// ascending `(a, b)` slot pairs.
-pub fn detect_collisions(world: &World) -> Vec<Contact> {
+/// Detect all overlapping sphere pairs. Candidates come from the spatial
+/// hash broadphase ([`krapition_collision::broadphase_pairs`]); output order
+/// is deterministic ascending `(a, b)` slot pairs.
+pub fn detect_collisions(world: &World, cell_size: f64) -> Vec<Contact> {
     let mut out = Vec::new();
-    let n = world.slot_count();
     let pos = world.col_pos();
     let rad = world.col_radius();
-    let alive = world.col_alive();
-    for a in 0..n {
-        if !alive[a] {
-            continue;
-        }
-        for b in (a + 1)..n {
-            if !alive[b] {
-                continue;
-            }
-            let dx = pos[b][0] - pos[a][0];
-            let dy = pos[b][1] - pos[a][1];
-            let dz = pos[b][2] - pos[a][2];
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            let rr = (rad[a] + rad[b]) as f64;
-            if dist_sq < rr * rr && dist_sq > 0.0 {
-                let dist = dist_sq.sqrt();
-                out.push(Contact {
-                    a,
-                    b,
-                    normal: [dx / dist, dy / dist, dz / dist],
-                    penetration: rr - dist,
-                });
-            }
+    for (a, b) in krapition_collision::broadphase_pairs(world, cell_size) {
+        let dx = pos[b][0] - pos[a][0];
+        let dy = pos[b][1] - pos[a][1];
+        let dz = pos[b][2] - pos[a][2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let rr = (rad[a] + rad[b]) as f64;
+        if dist_sq < rr * rr && dist_sq > 0.0 {
+            let dist = dist_sq.sqrt();
+            out.push(Contact {
+                a,
+                b,
+                normal: [dx / dist, dy / dist, dz / dist],
+                penetration: rr - dist,
+            });
         }
     }
     out
@@ -102,7 +93,7 @@ mod tests {
         // Overlapping (dist 2.0 < 1.1 + 1.1), approaching at ±1 m/s.
         spawn(&mut w, 1, -1.0, 1.0, 1.0, 1.0);
         spawn(&mut w, 2, 1.0, -1.0, 1.0, 1.0);
-        let contacts = detect_collisions(&w);
+        let contacts = detect_collisions(&w, 4.0);
         assert_eq!(contacts.len(), 1);
         resolve_contacts(&mut w, &contacts);
         let v = w.col_vel();
@@ -115,7 +106,7 @@ mod tests {
         let mut w = World::new();
         spawn(&mut w, 1, -1.0, -1.0, 1.0, 1.0);
         spawn(&mut w, 2, 1.0, 1.0, 1.0, 1.0);
-        let contacts = detect_collisions(&w);
+        let contacts = detect_collisions(&w, 4.0);
         assert_eq!(contacts.len(), 1);
         resolve_contacts(&mut w, &contacts);
         let v = w.col_vel();
@@ -129,7 +120,7 @@ mod tests {
         spawn(&mut w, 1, -1.0, 0.0, 0.0, 1.0); // static wall, zero velocity
         spawn(&mut w, 2, 1.0, -2.0, 1.0, 1.0);
         let before = w.col_pos()[0];
-        let contacts = detect_collisions(&w);
+        let contacts = detect_collisions(&w, 4.0);
         assert_eq!(contacts.len(), 1);
         resolve_contacts(&mut w, &contacts);
         assert_eq!(w.col_pos()[0], before);

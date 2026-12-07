@@ -1,0 +1,17 @@
+[package]
+name = "krapition-viewer"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "krapition-viewer"
+path = "src/main.rs"
+
+[dependencies]
+krapition-ecs = { path = "../../crates/krapition-ecs" }
+krapition-physics = { path = "../../crates/krapition-physics" }
+krapition-generator = { path = "../../crates/krapition-generator" }
+krapition-renderer = { path = "../../crates/krapition-renderer" }
+glam = "0.34"
+winit = "0.30"
+pollster = "1.0"

@@ -8,3 +8,4 @@ name = "krapition_physics"
 
 [dependencies]
 krapition-ecs = { path = "../krapition-ecs" }
+krapition-collision = { path = "../krapition-collision" }

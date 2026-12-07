@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn insertion_order_does_not_matter() {
-        let events = vec![ev(1.0, 9), ev(1.0, 4), ev(0.5, 7), ev(2.0, 2)];
+        let events = [ev(1.0, 9), ev(1.0, 4), ev(0.5, 7), ev(2.0, 2)];
         let mut a = EventQueue::new();
         let mut b = EventQueue::new();
         for e in events.iter().cloned() {
