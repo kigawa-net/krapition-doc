@@ -1,0 +1,1135 @@
+//! Node runtime: TCP mesh, heartbeat gossip, log replication, failover,
+//! voluntary migration. One writer per chunk; on partition the affected
+//! side stops (v0.2 §9) so two writers can never diverge.
+
+use crate::membership::Membership;
+use crate::node_id::NodeId;
+use crate::transport::{TransportError, read_message};
+use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
+use krapition_protocol::{
+    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
+    OwnershipAckPayload, OwnershipClaimPayload, PeerHint, SnapshotDataPayload,
+    SnapshotRequestPayload,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+#[derive(Debug)]
+enum Role {
+    Active { chunk: Chunk, epoch: u64 },
+    Standby {
+        chunk: Chunk,
+        epoch: u64,
+        owner: NodeId,
+        expected_seq: u64,
+    },
+    Frozen { snapshot: Snapshot, epoch: u64 },
+}
+
+impl Role {
+    fn epoch(&self) -> u64 {
+        match self {
+            Role::Active { epoch, .. }
+            | Role::Standby { epoch, .. }
+            | Role::Frozen { epoch, .. } => *epoch,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum NodeError {
+    Transport(TransportError),
+    NotActive(ChunkId),
+    NoRole(ChunkId),
+    ClaimRejected,
+    Timeout,
+    ShutDown,
+}
+
+impl std::fmt::Display for NodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodeError::Transport(e) => write!(f, "transport: {e}"),
+            NodeError::NotActive(c) => write!(f, "chunk {c} is not active here"),
+            NodeError::NoRole(c) => write!(f, "no role for chunk {c}"),
+            NodeError::ClaimRejected => write!(f, "ownership claim rejected"),
+            NodeError::Timeout => write!(f, "timed out waiting for peer"),
+            NodeError::ShutDown => write!(f, "node is shut down"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+pub struct Node {
+    id: NodeId,
+    advertise_addr: String,
+    hb_interval: Duration,
+    membership: Mutex<Membership>,
+    roles: Mutex<HashMap<ChunkId, Role>>,
+    pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
+    peers_tx: Mutex<HashMap<NodeId, mpsc::UnboundedSender<Vec<u8>>>>,
+    sent: Mutex<HashMap<(ChunkId, NodeId), u64>>,
+    acked: Mutex<HashMap<(ChunkId, NodeId), u64>>,
+    pending_claims: Mutex<HashMap<(ChunkId, u64), oneshot::Sender<bool>>>,
+    dialing: Mutex<HashSet<String>>,
+    dial_cooldown: Mutex<HashMap<String, std::time::Instant>>,
+    shutdown: AtomicBool,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    inbox_tx: mpsc::UnboundedSender<(NodeId, Message)>,
+}
+
+impl Node {
+    /// Bind (use `127.0.0.1:0` for an ephemeral port) and start background
+    /// tasks. `bootstrap` addrs are dialed immediately.
+    pub async fn start(
+        listen: &str,
+        bootstrap: Vec<String>,
+        hb_interval: Duration,
+        dead_timeout: Duration,
+    ) -> Arc<Self> {
+        let listener = TcpListener::bind(listen).await.expect("bind");
+        let advertise_addr = listener.local_addr().expect("local addr").to_string();
+        let id = NodeId::random();
+        let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(NodeId, Message)>();
+        let node = Arc::new(Self {
+            id,
+            advertise_addr,
+            hb_interval,
+            membership: Mutex::new(Membership::new(id, dead_timeout)),
+            roles: Mutex::new(HashMap::new()),
+            pending_snaps: Mutex::new(HashMap::new()),
+            peers_tx: Mutex::new(HashMap::new()),
+            sent: Mutex::new(HashMap::new()),
+            acked: Mutex::new(HashMap::new()),
+            pending_claims: Mutex::new(HashMap::new()),
+            dialing: Mutex::new(HashSet::new()),
+            dial_cooldown: Mutex::new(HashMap::new()),
+            shutdown: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+            inbox_tx,
+        });
+        // Single dispatcher: connection pumps forward decoded messages here,
+        // so handler futures never nest inside transport futures (no cycles).
+        {
+            let me = node.clone();
+            let h = tokio::spawn(async move {
+                while let Some((_peer, msg)) = inbox_rx.recv().await {
+                    if me.is_shut_down() {
+                        break;
+                    }
+                    me.clone().handle_message(msg).await;
+                }
+            });
+            node.tasks.lock().await.push(h);
+        }
+        // Accept loop.
+        {
+            let me = node.clone();
+            let h = tokio::spawn(async move {
+                loop {
+                    if me.is_shut_down() {
+                        break;
+                    }
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    me.clone().register_connection(stream).await;
+                }
+            });
+            node.tasks.lock().await.push(h);
+        }
+        // Heartbeat loop.
+        {
+            let me = node.clone();
+            let h = tokio::spawn(async move {
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + me.hb_interval,
+                    me.hb_interval,
+                );
+                loop {
+                    if me.is_shut_down() {
+                        break;
+                    }
+                    tick.tick().await;
+                    me.clone().heartbeat_round().await;
+                }
+            });
+            node.tasks.lock().await.push(h);
+        }
+        for addr in bootstrap {
+            let n = node.clone();
+            tokio::spawn(async move {
+                n.dial(addr).await;
+            });
+        }
+        node
+    }
+
+    pub fn my_id(&self) -> NodeId {
+        self.id
+    }
+    pub fn addr(&self) -> &str {
+        &self.advertise_addr
+    }
+    pub fn is_shut_down(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    pub async fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let mut tasks = self.tasks.lock().await;
+        for t in tasks.drain(..) {
+            t.abort();
+        }
+    }
+
+    // ---- chunk roles ----
+
+    pub async fn add_active_chunk(&self, chunk_id: ChunkId, chunk: Chunk, epoch: u64) {
+        self.roles
+            .lock()
+            .await
+            .insert(chunk_id, Role::Active { chunk, epoch });
+    }
+
+    pub async fn add_standby_chunk(
+        &self,
+        chunk_id: ChunkId,
+        chunk: Chunk,
+        epoch: u64,
+        owner: NodeId,
+    ) {
+        let expected = chunk.seq();
+        self.roles.lock().await.insert(
+            chunk_id,
+            Role::Standby {
+                chunk,
+                epoch,
+                owner,
+                expected_seq: expected,
+            },
+        );
+    }
+
+    pub async fn is_active(&self, chunk_id: ChunkId) -> bool {
+        matches!(
+            self.roles.lock().await.get(&chunk_id),
+            Some(Role::Active { .. })
+        )
+    }
+
+    pub async fn role_epoch(&self, chunk_id: ChunkId) -> Option<u64> {
+        self.roles.lock().await.get(&chunk_id).map(Role::epoch)
+    }
+
+    pub async fn chunk_seq(&self, chunk_id: ChunkId) -> Option<u64> {
+        match self.roles.lock().await.get(&chunk_id) {
+            Some(Role::Active { chunk, .. }) | Some(Role::Standby { chunk, .. }) => {
+                Some(chunk.seq())
+            }
+            Some(Role::Frozen { snapshot, .. }) => Some(snapshot.seq),
+            None => None,
+        }
+    }
+
+    pub async fn clone_world(&self, chunk_id: ChunkId) -> Option<World> {
+        match self.roles.lock().await.get(&chunk_id) {
+            Some(Role::Active { chunk, .. }) | Some(Role::Standby { chunk, .. }) => {
+                Some(chunk.world().clone())
+            }
+            Some(Role::Frozen { snapshot, .. }) => Some(snapshot.world.clone()),
+            None => None,
+        }
+    }
+
+    pub async fn acked_seq(&self, chunk_id: ChunkId, peer: NodeId) -> u64 {
+        *self
+            .acked
+            .lock()
+            .await
+            .get(&(chunk_id, peer))
+            .unwrap_or(&0)
+    }
+
+    pub async fn alive_peers(&self) -> Vec<NodeId> {
+        let m = self.membership.lock().await;
+        m.known_peers()
+            .into_iter()
+            .filter_map(|(id, _)| m.is_alive(&id).then_some(id))
+            .collect()
+    }
+
+    // ---- replication ----
+
+    /// Send unsent log entries of an active chunk to one peer.
+    /// Returns the new tip (or current tip if nothing was new).
+    pub async fn flush_chunk_to(
+        &self,
+        chunk_id: ChunkId,
+        peer: NodeId,
+    ) -> Result<u64, NodeError> {
+        let batch: Option<LogBatchPayload> = {
+            let roles = self.roles.lock().await;
+            let sent = self.sent.lock().await;
+            match roles.get(&chunk_id) {
+                Some(Role::Active { chunk, .. }) => {
+                    let from = sent.get(&(chunk_id, peer)).copied().unwrap_or(0);
+                    let events: Vec<AppliedEvent> = chunk
+                        .log()
+                        .iter()
+                        .filter(|e| e.seq > from)
+                        .cloned()
+                        .collect();
+                    if events.is_empty() {
+                        None
+                    } else {
+                        let from_seq = events[0].seq;
+                        let tip_time = chunk.time();
+                        Some(LogBatchPayload {
+                            chunk: chunk_id,
+                            from_seq,
+                            tip_time,
+                            events,
+                        })
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(batch) = batch else {
+            return self.chunk_seq(chunk_id).await.ok_or(NodeError::NoRole(chunk_id));
+        };
+        let last = batch.events.last().map(|e| e.seq).unwrap_or(0);
+        self.send_to(
+            peer,
+            0,
+            last,
+            &Message::LogBatch {
+                source: self.id.0,
+                payload: batch,
+            },
+        )
+        .await?;
+        self.sent.lock().await.insert((chunk_id, peer), last);
+        Ok(last)
+    }
+
+    /// Freeze an active chunk for migration. Returns its snapshot.
+    pub async fn freeze_chunk(&self, chunk_id: ChunkId) -> Result<Snapshot, NodeError> {
+        let mut roles = self.roles.lock().await;
+        match roles.remove(&chunk_id) {
+            Some(Role::Active { chunk, epoch }) => {
+                let snap = chunk.snapshot();
+                roles.insert(chunk_id, Role::Frozen { snapshot: snap.clone(), epoch });
+                Ok(snap)
+            }
+            Some(other) => {
+                roles.insert(chunk_id, other);
+                Err(NodeError::NotActive(chunk_id))
+            }
+            None => Err(NodeError::NoRole(chunk_id)),
+        }
+    }
+
+    /// Voluntary migration: freeze locally, ship snapshot + claim, await ack.
+    /// On accept the local role is dropped; the peer becomes the writer.
+    pub async fn migrate_chunk_to(
+        &self,
+        chunk_id: ChunkId,
+        peer: NodeId,
+    ) -> Result<bool, NodeError> {
+        let (snapshot, epoch) = {
+            let snap = self.freeze_chunk(chunk_id).await?;
+            let epoch = self.role_epoch(chunk_id).await.unwrap_or(0);
+            (snap, epoch)
+        };
+        let new_epoch = epoch + 1;
+        self.send_to(
+            peer,
+            new_epoch,
+            snapshot.seq,
+            &Message::SnapshotData {
+                source: self.id.0,
+                epoch: new_epoch,
+                payload: Box::new(SnapshotDataPayload { chunk: chunk_id, snapshot }),
+            },
+        )
+        .await?;
+        let (tx, rx) = oneshot::channel();
+        self.pending_claims
+            .lock()
+            .await
+            .insert((chunk_id, new_epoch), tx);
+        let from_seq = self.chunk_seq(chunk_id).await.unwrap_or(0) + 1;
+        let sent = self
+            .send_to(
+                peer,
+                new_epoch,
+                0,
+                &Message::OwnershipClaim {
+                    source: self.id.0,
+                    epoch: new_epoch,
+                    payload: OwnershipClaimPayload {
+                        chunk: chunk_id,
+                        epoch: new_epoch,
+                        from_seq,
+                    },
+                },
+            )
+            .await;
+        if let Err(e) = sent {
+            self.pending_claims.lock().await.remove(&(chunk_id, new_epoch));
+            return Err(e);
+        }
+        let accepted = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| NodeError::Timeout)?
+            .map_err(|_| NodeError::Timeout)?;
+        if accepted {
+            self.roles.lock().await.remove(&chunk_id);
+        }
+        Ok(accepted)
+    }
+
+    // ---- transport plumbing ----
+
+    async fn send_to(
+        &self,
+        peer: NodeId,
+        epoch: u64,
+        seq: u64,
+        msg: &Message,
+    ) -> Result<(), NodeError> {
+        let tx = self.peers_tx.lock().await.get(&peer).cloned();
+        let Some(tx) = tx else {
+            return Err(NodeError::ShutDown);
+        };
+        let frame = krapition_protocol::encode_frame(self.id.0, epoch, seq, msg)
+            .map_err(|_| NodeError::ShutDown)?;
+        tx.send(frame).map_err(|_| NodeError::ShutDown)?;
+        Ok(())
+    }
+
+    async fn broadcast(&self, epoch: u64, seq: u64, msg: &Message) {
+        let frame = match krapition_protocol::encode_frame(self.id.0, epoch, seq, msg) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        for tx in self.peers_tx.lock().await.values() {
+            let _ = tx.send(frame.clone());
+        }
+    }
+
+    /// Dial a peer, say hello, then register the socket. Used for bootstrap
+    /// addrs and gossip-learned peers.
+    pub async fn dial(self: Arc<Self>, addr: String) {
+        {
+            let mut dialing = self.dialing.lock().await;
+            if !dialing.insert(addr.clone()) {
+                return;
+            }
+        }
+        let res = TcpStream::connect(&addr).await;
+        self.dialing.lock().await.remove(&addr);
+        let Ok(stream) = res else { return };
+        // Say hello immediately so the peer learns our id.
+        let hello = Message::Heartbeat {
+            source: self.id.0,
+            payload: self.heartbeat_payload().await,
+        };
+        let (reader, mut writer) = stream.into_split();
+        if crate::transport::write_message(&mut writer, self.id.0, 0, 0, &hello)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        // Reunite halves under register_connection's framing.
+        let reunited = reader.reunite(writer);
+        let Ok(stream) = reunited else { return };
+        self.clone().register_connection(stream).await;
+    }
+
+    /// Register one socket: identify the peer from its first message
+    /// (the dialer's hello), then pump both directions. Duplicate
+    /// connections for a known peer are closed; first wins.
+    async fn register_connection(self: Arc<Self>, stream: TcpStream) {
+        let (mut reader, mut writer) = stream.into_split();
+        let first = match tokio::time::timeout(
+            Duration::from_secs(5),
+            read_message(&mut reader),
+        )
+        .await
+        {
+            Ok(Ok(m)) => m,
+            _ => return,
+        };
+        let peer = NodeId(first.source());
+        if peer == self.id {
+            return; // self-dial; ignore.
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        {
+            let mut map = self.peers_tx.lock().await;
+            if map.contains_key(&peer) {
+                return;
+            }
+            map.insert(peer, tx);
+        }
+        let inbox = self.inbox_tx.clone();
+        let _ = inbox.send((peer, first));
+        let write_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let me2 = self.clone();
+        let read_task = tokio::spawn(async move {
+            loop {
+                if me2.is_shut_down() {
+                    break;
+                }
+                match read_message(&mut reader).await {
+                    Ok(msg) => {
+                        if inbox.send((peer, msg)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            me2.peers_tx.lock().await.remove(&peer);
+        });
+        self.tasks.lock().await.push(write_task);
+        self.tasks.lock().await.push(read_task);
+    }
+
+    async fn heartbeat_payload(&self) -> HeartbeatPayload {
+        let mut known: Vec<PeerHint> = self
+            .membership
+            .lock()
+            .await
+            .known_peers()
+            .into_iter()
+            .map(|(id, addr)| PeerHint { id: id.0, addr })
+            .collect();
+        known.push(PeerHint {
+            id: self.id.0,
+            addr: self.advertise_addr.clone(),
+        });
+        HeartbeatPayload { known_peers: known }
+    }
+
+    async fn heartbeat_round(self: Arc<Self>) {
+        let payload = self.heartbeat_payload().await;
+        let msg = Message::Heartbeat {
+            source: self.id.0,
+            payload,
+        };
+        self.broadcast(0, 0, &msg).await;
+        // Re-dial gossip-learned peers (higher id dials: one dialer/pair).
+        let connected: Vec<NodeId> = self.peers_tx.lock().await.keys().copied().collect();
+        let me = self.id;
+        let mut to_dial = Vec::new();
+        {
+            let m = self.membership.lock().await;
+            for (id, addr) in m.known_peers() {
+                if id != me && id > me && !connected.contains(&id) {
+                    to_dial.push(addr);
+                }
+            }
+        }
+        for addr in to_dial {
+            let cooled = self
+                .dial_cooldown
+                .lock()
+                .await
+                .get(&addr)
+                .map(|t| t.elapsed() < Duration::from_secs(1))
+                .unwrap_or(false);
+            if cooled {
+                continue;
+            }
+            self.dial_cooldown
+                .lock()
+                .await
+                .insert(addr.clone(), std::time::Instant::now());
+            self.clone().dial(addr).await;
+        }
+        // Prune + failover.
+        let dead = self.membership.lock().await.prune();
+        if !dead.is_empty() {
+            self.clone().on_peers_dead(dead).await;
+        }
+    }
+
+    /// Timeout-based failover: promote my Standby replicas whose owner died.
+    async fn on_peers_dead(self: Arc<Self>, dead: Vec<NodeId>) {
+        let mut promotions = Vec::new();
+        {
+            let mut roles = self.roles.lock().await;
+            let mut to_promote = Vec::new();
+            for (id, role) in roles.iter() {
+                if let Role::Standby { owner, epoch, .. } = role {
+                    if dead.contains(owner) {
+                        to_promote.push((*id, *epoch));
+                    }
+                }
+            }
+            for (id, epoch) in to_promote {
+                if let Some(Role::Standby { chunk, .. }) = roles.remove(&id) {
+                    let from_seq = chunk.seq() + 1;
+                    let new_epoch = epoch + 1;
+                    roles.insert(id, Role::Active { chunk, epoch: new_epoch });
+                    promotions.push((id, new_epoch, from_seq));
+                }
+            }
+        }
+        for (chunk_id, epoch, from_seq) in promotions {
+            self.broadcast(
+                epoch,
+                0,
+                &Message::OwnershipClaim {
+                    source: self.id.0,
+                    epoch,
+                    payload: OwnershipClaimPayload {
+                        chunk: chunk_id,
+                        epoch,
+                        from_seq,
+                    },
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn handle_message(self: Arc<Self>, msg: Message) {
+        match msg {
+            Message::Heartbeat { source, payload } => {
+                let peer = NodeId(source);
+                let Some(addr) = payload
+                    .known_peers
+                    .iter()
+                    .find(|h| h.id == source)
+                    .map(|h| h.addr.clone())
+                else {
+                    return;
+                };
+                let connected: Vec<NodeId> =
+                    self.peers_tx.lock().await.keys().copied().collect();
+                let known: Vec<(NodeId, String)> = payload
+                    .known_peers
+                    .iter()
+                    .map(|h| (NodeId(h.id), h.addr.clone()))
+                    .collect();
+                let dials = self
+                    .membership
+                    .lock()
+                    .await
+                    .heartbeat_from(peer, &addr, &known, &connected);
+                for (id, dial_addr) in dials {
+                    // Only the higher id dials: exactly one dialer per pair.
+                    if id > self.id {
+                        let me = self.clone();
+                        me.dial(dial_addr).await;
+                    }
+                }
+            }
+            Message::LogBatch { source, payload } => {
+                self.handle_log_batch(NodeId(source), payload).await;
+            }
+            Message::LogAck { source, payload } => {
+                self.acked
+                    .lock()
+                    .await
+                    .insert((payload.chunk, NodeId(source)), payload.applied_seq);
+            }
+            Message::SnapshotRequest { source, payload } => {
+                self.handle_snapshot_request(NodeId(source), payload).await;
+            }
+            Message::SnapshotData {
+                source,
+                epoch,
+                payload,
+            } => {
+                self.handle_snapshot_data(NodeId(source), epoch, payload)
+                    .await;
+            }
+            Message::OwnershipClaim {
+                source,
+                epoch,
+                payload,
+            } => {
+                self.handle_claim(NodeId(source), epoch, payload).await;
+            }
+            Message::OwnershipAck { payload, epoch, .. } => {
+                if let Some(tx) = self
+                    .pending_claims
+                    .lock()
+                    .await
+                    .remove(&(payload.chunk, epoch))
+                {
+                    let _ = tx.send(payload.accepted);
+                }
+            }
+            Message::Freeze { .. } => {
+                // Informational; the OwnershipClaim drives the takeover.
+            }
+        }
+    }
+
+    async fn handle_log_batch(&self, source: NodeId, batch: LogBatchPayload) {
+        let mut need_snapshot = false;
+        let mut ack_seq: Option<u64> = None;
+        {
+            let mut roles = self.roles.lock().await;
+            if let Some(Role::Standby {
+                chunk,
+                expected_seq,
+                ..
+            }) = roles.get_mut(&batch.chunk)
+            {
+                for ev in &batch.events {
+                    if ev.seq <= *expected_seq {
+                        continue; // duplicate delivery.
+                    }
+                    if ev.seq != *expected_seq + 1 {
+                        need_snapshot = true; // gap: resync from snapshot.
+                        break;
+                    }
+                    let event = Event {
+                        time: ev.time,
+                        id: krapition_physics::EventId(ev.id),
+                        kind: ev.kind.clone(),
+                    };
+                    if chunk.push_event(event).is_err() || chunk.step_until(ev.time).is_err()
+                    {
+                        need_snapshot = true;
+                        break;
+                    }
+                    *expected_seq = ev.seq;
+                }
+                // Stay time-aligned with the active tip.
+                if !need_snapshot
+                    && batch.tip_time >= chunk.time()
+                    && chunk.step_until(batch.tip_time).is_err()
+                {
+                    need_snapshot = true;
+                }
+                ack_seq = Some(*expected_seq);
+            }
+        }
+        if let Some(seq) = ack_seq {
+            let _ = self
+                .send_to(
+                    source,
+                    0,
+                    seq,
+                    &Message::LogAck {
+                        source: self.id.0,
+                        payload: LogAckPayload {
+                            chunk: batch.chunk,
+                            applied_seq: seq,
+                        },
+                    },
+                )
+                .await;
+        }
+        if need_snapshot {
+            let _ = self
+                .send_to(
+                    source,
+                    0,
+                    0,
+                    &Message::SnapshotRequest {
+                        source: self.id.0,
+                        payload: SnapshotRequestPayload { chunk: batch.chunk },
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn handle_snapshot_request(&self, source: NodeId, req: SnapshotRequestPayload) {
+        let snap = {
+            let roles = self.roles.lock().await;
+            match roles.get(&req.chunk) {
+                Some(Role::Active { chunk, epoch }) => Some((chunk.snapshot(), *epoch)),
+                Some(Role::Frozen { snapshot, epoch }) => Some((snapshot.clone(), *epoch)),
+                _ => None,
+            }
+        };
+        if let Some((snapshot, epoch)) = snap {
+            let _ = self
+                .send_to(
+                    source,
+                    epoch,
+                    snapshot.seq,
+                    &Message::SnapshotData {
+                        source: self.id.0,
+                        epoch,
+                        payload: Box::new(SnapshotDataPayload {
+                            chunk: req.chunk,
+                            snapshot,
+                        }),
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn handle_snapshot_data(
+        &self,
+        source: NodeId,
+        epoch: u64,
+        data: Box<SnapshotDataPayload>,
+    ) {
+        let mut roles = self.roles.lock().await;
+        match roles.get(&data.chunk).map(Role::epoch) {
+            Some(cur) if epoch < cur => {} // stale: ignore.
+            Some(_) => {
+                // Forward-only fill (migration top-up or standby catch-up).
+                if let Some(role) = roles.get_mut(&data.chunk) {
+                    let (chunk, expected) = match role {
+                        Role::Standby {
+                            chunk,
+                            expected_seq,
+                            epoch: role_epoch,
+                            ..
+                        } => {
+                            *role_epoch = epoch;
+                            (chunk, Some(expected_seq))
+                        }
+                        Role::Active { chunk, epoch: role_epoch } => {
+                            *role_epoch = epoch;
+                            (chunk, None)
+                        }
+                        Role::Frozen { .. } => return,
+                    };
+                    if data.snapshot.seq > chunk.seq() {
+                        chunk.restore(&data.snapshot);
+                        if let Some(e) = expected {
+                            *e = data.snapshot.seq;
+                        }
+                    }
+                }
+            }
+            None => {
+                // No role yet (migration target): stage as standby; the
+                // OwnershipClaim promotes it.
+                let mut fresh = Chunk::new(data.snapshot.world.clone(), data.snapshot.gravity);
+                fresh.restore(&data.snapshot);
+                roles.insert(
+                    data.chunk,
+                    Role::Standby {
+                        chunk: fresh,
+                        epoch,
+                        owner: source,
+                        expected_seq: data.snapshot.seq,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn handle_claim(&self, source: NodeId, epoch: u64, claim: OwnershipClaimPayload) {
+        // `cur > epoch` rejects stale claims. Equal epoch is accepted
+        // idempotently (duplicate SnapshotData already staged the epoch);
+        // single-standby per chunk is assumed (v0.2 §13).
+        let accepted = {
+            let mut roles = self.roles.lock().await;
+            let cur = roles.get(&claim.chunk).map(Role::epoch).unwrap_or(0);
+            if cur > epoch {
+                false
+            } else {
+                match roles.remove(&claim.chunk) {
+                    Some(Role::Active { chunk, .. }) => {
+                        if cur == epoch {
+                            // Duplicate claim: already the writer.
+                            roles.insert(claim.chunk, Role::Active { chunk, epoch });
+                        } else {
+                            // Step down: higher epoch took over.
+                            let expected = chunk.seq();
+                            roles.insert(
+                                claim.chunk,
+                                Role::Standby {
+                                    chunk,
+                                    epoch,
+                                    owner: source,
+                                    expected_seq: expected,
+                                },
+                            );
+                        }
+                        true
+                    }
+                    Some(Role::Standby { chunk, .. }) => {
+                        roles.insert(claim.chunk, Role::Active { chunk, epoch });
+                        true
+                    }
+                    Some(Role::Frozen { .. }) => {
+                        roles.insert(
+                            claim.chunk,
+                            Role::Standby {
+                                chunk: Chunk::new(World::new(), [0.0, 0.0, 0.0]),
+                                epoch,
+                                owner: source,
+                                expected_seq: 0,
+                            },
+                        );
+                        true
+                    }
+                    None => {
+                        // Accept only with a staged snapshot (migration).
+                        match self.pending_snaps.lock().await.remove(&claim.chunk) {
+                            Some(snap) => {
+                                let mut fresh =
+                                    Chunk::new(snap.world.clone(), snap.gravity);
+                                fresh.restore(&snap);
+                                roles.insert(
+                                    claim.chunk,
+                                    Role::Active {
+                                        chunk: fresh,
+                                        epoch,
+                                    },
+                                );
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+            }
+        };
+        let _ = self
+            .send_to(
+                source,
+                epoch,
+                0,
+                &Message::OwnershipAck {
+                    source: self.id.0,
+                    epoch,
+                    payload: OwnershipAckPayload {
+                        chunk: claim.chunk,
+                        epoch,
+                        accepted,
+                    },
+                },
+            )
+            .await;
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krapition_physics::krapition_ecs::{EntityId, RigidBody, Transform, Velocity};
+    use krapition_physics::{Chunk, Event, EventId, EventKind};
+
+    const HB: Duration = Duration::from_millis(20);
+    const DEAD: Duration = Duration::from_millis(200);
+
+    fn genesis() -> krapition_physics::krapition_ecs::World {
+        let mut w = krapition_physics::krapition_ecs::World::new();
+        w.spawn(
+            EntityId(1),
+            Transform {
+                position: [0.0, 10.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            Velocity {
+                linear: [0.0; 3],
+                angular: [0.0; 3],
+            },
+            RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.0,
+                restitution: 0.0,
+            },
+            0.5,
+        )
+        .unwrap();
+        w
+    }
+
+    fn force(id: u64, t: f64) -> Event {
+        Event {
+            time: t,
+            id: EventId(id),
+            kind: EventKind::Force {
+                entity: EntityId(1),
+                impulse: [1.0, 0.0, 0.0],
+            },
+        }
+    }
+
+    async fn wait_for<F, Fut>(mut cond: F, timeout_ms: u64, what: &str)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let start = std::time::Instant::now();
+        loop {
+            if cond().await {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(timeout_ms),
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn two_nodes_see_each_other() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gossip_forms_three_node_mesh() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        // C only dials A; it must learn B (and be learned by B) via gossip.
+        let c = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        for (n, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+            let (x, y) = match name {
+                "a" => (b.my_id(), c.my_id()),
+                "b" => (a.my_id(), c.my_id()),
+                _ => (a.my_id(), b.my_id()),
+            };
+            wait_for(
+                || async {
+                    let p = n.alive_peers().await;
+                    p.contains(&x) && p.contains(&y)
+                },
+                5000,
+                "full mesh",
+            )
+            .await;
+        }
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn log_replication_matches_state() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        for (i, t) in [0.2, 0.5, 0.9].iter().enumerate() {
+            active.push_event(force(i as u64 + 1, *t)).unwrap();
+        }
+        active.step_until(1.0).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+
+        a.flush_chunk_to(7, b.my_id()).await.unwrap();
+        wait_for(|| async { b.chunk_seq(7).await == Some(3) }, 3000, "b caught up").await;
+        wait_for(
+            || async { a.acked_seq(7, b.my_id()).await == 3 },
+            3000,
+            "a got ack",
+        )
+        .await;
+
+        let wa = a.clone_world(7).await.unwrap();
+        let wb = b.clone_world(7).await.unwrap();
+        assert_eq!(wa.col_pos(), wb.col_pos());
+        assert_eq!(wa.col_vel(), wb.col_vel());
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failover_promotes_standby() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        a.flush_chunk_to(7, b.my_id()).await.unwrap();
+        wait_for(|| async { b.chunk_seq(7).await == Some(1) }, 3000, "synced").await;
+
+        // Kill the owner: standby must promote itself after the timeout.
+        a.shutdown().await;
+        wait_for(|| async { b.is_active(7).await }, 5000, "b promoted").await;
+        assert_eq!(b.role_epoch(7).await, Some(2));
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn voluntary_migration_moves_chunk() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        for (i, t) in [0.2, 0.5, 0.9].iter().enumerate() {
+            active.push_event(force(i as u64 + 1, *t)).unwrap();
+        }
+        active.step_until(1.0).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+
+        let before = a.clone_world(7).await.unwrap();
+        assert!(a.migrate_chunk_to(7, b.my_id()).await.unwrap());
+        // Sender dropped the role; receiver is the writer at epoch 2.
+        assert_eq!(a.chunk_seq(7).await, None);
+        wait_for(|| async { b.is_active(7).await }, 3000, "b active").await;
+        assert_eq!(b.role_epoch(7).await, Some(2));
+        let after = b.clone_world(7).await.unwrap();
+        assert_eq!(before.col_pos(), after.col_pos());
+        assert_eq!(before.col_vel(), after.col_vel());
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}

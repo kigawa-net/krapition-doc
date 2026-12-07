@@ -1,0 +1,218 @@
+//! Frame encode/decode: `[u32 len][Header][payload]`.
+
+use crate::header::{Header, HeaderError, HEADER_LEN};
+use crate::messages::*;
+
+/// Hard cap per frame (header + payload). Chunk snapshots must fit;
+/// larger states use repeated SnapshotData in later phases.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn max_frame_bytes() -> usize {
+    MAX_FRAME_BYTES
+}
+
+#[derive(Debug)]
+pub enum CodecError {
+    Header(HeaderError),
+    UnknownMsgType(u16),
+    Postcard(postcard::Error),
+    FrameTooLarge(u32),
+}
+
+impl std::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CodecError::Header(e) => write!(f, "header: {e}"),
+            CodecError::UnknownMsgType(t) => write!(f, "unknown message type {t}"),
+            CodecError::Postcard(e) => write!(f, "payload: {e}"),
+            CodecError::FrameTooLarge(n) => write!(f, "frame too large: {n}"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+/// Serialize a message into one frame.
+pub fn encode_frame(
+    source: [u8; 32],
+    epoch: u64,
+    seq: u64,
+    msg: &Message,
+) -> Result<Vec<u8>, CodecError> {
+    let payload: Vec<u8> = match msg {
+        Message::Heartbeat { payload, .. } => postcard::to_allocvec(payload),
+        Message::LogBatch { payload, .. } => postcard::to_allocvec(payload),
+        Message::LogAck { payload, .. } => postcard::to_allocvec(payload),
+        Message::SnapshotRequest { payload, .. } => postcard::to_allocvec(payload),
+        Message::SnapshotData { payload, .. } => postcard::to_allocvec(payload),
+        Message::OwnershipClaim { payload, .. } => postcard::to_allocvec(payload),
+        Message::OwnershipAck { payload, .. } => postcard::to_allocvec(payload),
+        Message::Freeze { payload, .. } => postcard::to_allocvec(payload),
+    }
+    .map_err(CodecError::Postcard)?;
+    let header = Header {
+        version: crate::header::PROTOCOL_VERSION,
+        msg_type: msg.msg_type() as u16,
+        source,
+        epoch,
+        seq,
+        payload_len: payload.len() as u32,
+        flags: 0,
+    };
+    let total = HEADER_LEN + payload.len();
+    if total > MAX_FRAME_BYTES {
+        return Err(CodecError::FrameTooLarge(total as u32));
+    }
+    let mut frame = Vec::with_capacity(4 + total);
+    frame.extend_from_slice(&(total as u32).to_be_bytes());
+    frame.extend_from_slice(&header.encode());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// Decode one frame (without the 4-byte length prefix).
+pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
+    if raw.len() < HEADER_LEN {
+        return Err(CodecError::FrameTooLarge(raw.len() as u32));
+    }
+    let hdr_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into().unwrap();
+    let header =
+        Header::decode(hdr_bytes, (MAX_FRAME_BYTES - HEADER_LEN) as u32).map_err(CodecError::Header)?;
+    if raw.len() != HEADER_LEN + header.payload_len as usize {
+        return Err(CodecError::FrameTooLarge(raw.len() as u32));
+    }
+    let body = &raw[HEADER_LEN..];
+    let msg_type = MsgType::from_u16(header.msg_type)
+        .ok_or(CodecError::UnknownMsgType(header.msg_type))?;
+    Ok(match msg_type {
+        MsgType::Heartbeat => Message::Heartbeat {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::LogBatch => Message::LogBatch {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::LogAck => Message::LogAck {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::SnapshotRequest => Message::SnapshotRequest {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::SnapshotData => Message::SnapshotData {
+            source: header.source,
+            epoch: header.epoch,
+            payload: de(body)?,
+        },
+        MsgType::OwnershipClaim => Message::OwnershipClaim {
+            source: header.source,
+            epoch: header.epoch,
+            payload: de(body)?,
+        },
+        MsgType::OwnershipAck => Message::OwnershipAck {
+            source: header.source,
+            epoch: header.epoch,
+            payload: de(body)?,
+        },
+        MsgType::Freeze => Message::Freeze {
+            source: header.source,
+            epoch: header.epoch,
+            payload: de(body)?,
+        },
+    })
+}
+
+fn de<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, CodecError> {
+    postcard::from_bytes(b).map_err(CodecError::Postcard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{HeartbeatPayload, PeerHint};
+
+    #[test]
+    fn frame_roundtrip_all_types() {
+        let src = [9u8; 32];
+        let msgs = vec![
+            Message::Heartbeat {
+                source: src,
+                payload: HeartbeatPayload { known_peers: vec![] },
+            },
+            Message::LogAck {
+                source: src,
+                payload: LogAckPayload {
+                    chunk: 1,
+                    applied_seq: 55,
+                },
+            },
+            Message::SnapshotRequest {
+                source: src,
+                payload: SnapshotRequestPayload { chunk: 2 },
+            },
+            Message::OwnershipClaim {
+                source: src,
+                epoch: 3,
+                payload: OwnershipClaimPayload {
+                    chunk: 2,
+                    epoch: 3,
+                    from_seq: 56,
+                },
+            },
+            Message::OwnershipAck {
+                source: src,
+                epoch: 3,
+                payload: OwnershipAckPayload {
+                    chunk: 2,
+                    epoch: 3,
+                    accepted: true,
+                },
+            },
+            Message::Freeze {
+                source: src,
+                epoch: 3,
+                payload: FreezePayload {
+                    chunk: 2,
+                    at_seq: 60,
+                },
+            },
+        ];
+        for m in msgs {
+            let frame = encode_frame(src, 3, 60, &m).unwrap();
+            let len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+            assert_eq!(len, frame.len() - 4);
+            let back = decode_frame(&frame[4..]).unwrap();
+            assert_eq!(back.msg_type() as u16, m.msg_type() as u16);
+            assert_eq!(back.source(), src);
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_and_unknown() {
+        let src = [9u8; 32];
+        let frame = encode_frame(
+            src,
+            0,
+            0,
+            &Message::Heartbeat {
+                source: src,
+                payload: HeartbeatPayload { known_peers: vec![] },
+            },
+        )
+        .unwrap();
+        assert!(decode_frame(&frame[4..10]).is_err());
+        let mut bad = frame.clone();
+        bad[4 + 6] = 0xFF;
+        bad[4 + 7] = 0xFF;
+        assert!(matches!(
+            decode_frame(&bad[4..]),
+            Err(CodecError::UnknownMsgType(0xFFFF))
+        ));
+        let _ = PeerHint {
+            id: [0u8; 32],
+            addr: String::new(),
+        };
+    }
+}

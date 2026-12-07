@@ -6,5 +6,7 @@ members = [
     "crates/krapition-collision",
     "crates/krapition-generator",
     "crates/krapition-renderer",
+    "crates/krapition-protocol",
+    "crates/krapition-cluster",
     "apps/krapition-viewer",
 ]

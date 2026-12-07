@@ -6,25 +6,25 @@
 use std::collections::HashMap;
 
 /// Stable entity identifier (v0.1 §7.1: `EntityId(pub u128)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EntityId(pub u128);
 
 /// Position (f64) + orientation quaternion (f32), per v0.1 §7.1.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Transform {
     pub position: [f64; 3],
     pub rotation: [f32; 4],
 }
 
 /// Linear + angular velocity (f32), per v0.1 §7.1.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Velocity {
     pub linear: [f32; 3],
     pub angular: [f32; 3],
 }
 
 /// Mass and contact properties (v0.1 §7.1). Zero `inverse_mass` = static.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RigidBody {
     pub inverse_mass: f32,
     pub friction: f32,
@@ -48,7 +48,7 @@ impl std::error::Error for SpawnError {}
 
 /// Structure-of-Arrays world: one column per attribute, indexed by slot.
 /// Slots are densely packed via swap-remove; `EntityId -> slot` map stays valid.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct World {
     ids: Vec<EntityId>,
     index: HashMap<EntityId, usize>,

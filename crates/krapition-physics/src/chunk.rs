@@ -12,7 +12,7 @@ use crate::queue::EventQueue;
 use krapition_ecs::World;
 
 /// One applied event in the chunk's compute log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppliedEvent {
     /// Monotonic log position (v0.2 §7 sync point).
     pub seq: u64,
@@ -22,11 +22,13 @@ pub struct AppliedEvent {
 }
 
 /// Restorable chunk state: world + time + log position (v0.2 §6 snapshot).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub time: f64,
     pub seq: u64,
     pub world: World,
+    /// Gravity is part of the chunk config so migration restores it.
+    pub gravity: [f64; 3],
 }
 
 #[derive(Debug)]
@@ -143,15 +145,20 @@ impl Chunk {
             time: self.time,
             seq: self.seq,
             world: self.world.clone(),
+            gravity: self.gravity,
         }
     }
 
     /// Restore a snapshot and truncate the log to the snapshot's seq.
-    /// Used by the Fig.D late-event recompute path (rollback + replay).
+    /// Also restores gravity (migration path); rollback callers observe
+    /// the same value they snapshotted, so this is a no-op for them.
+    /// Drops any queued events at or before the restored time; the caller
+    /// re-queues the corrected event set (rollback + replay protocol).
     pub fn restore(&mut self, snap: &Snapshot) {
         self.time = snap.time;
         self.seq = snap.seq;
         self.world = snap.world.clone();
+        self.gravity = snap.gravity;
         self.log.truncate(snap.seq as usize);
         // Drop any queued events at or before the restored time; the caller
         // re-queues the corrected event set (rollback + replay protocol).

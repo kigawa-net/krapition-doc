@@ -5,12 +5,12 @@
 //! nodes replaying the same log would diverge.
 
 /// Opaque event identifier assigned by the producing chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EventId(pub u64);
 
 /// Minimal Phase 0 event set. `Force` carries an impulse applied instantly;
 /// continuous effects (gravity) are integrated by [`crate::Chunk::advance_to`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     /// Instantaneous impulse (kg·m/s) applied to one entity.
     Force {
@@ -21,7 +21,7 @@ pub enum EventKind {
     Nop,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     /// Simulation time. Must be finite; NaN/infinite is rejected at push.
     pub time: f64,

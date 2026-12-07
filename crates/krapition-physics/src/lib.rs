@@ -10,6 +10,8 @@ pub mod collision;
 pub mod event;
 pub mod queue;
 
+pub use krapition_ecs;
+
 pub use chunk::{AppliedEvent, Chunk, Snapshot};
 pub use collision::{Contact, detect_collisions, resolve_contacts};
 pub use event::{Event, EventId, EventKind, hash_event_id};

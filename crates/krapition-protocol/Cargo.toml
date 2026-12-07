@@ -1,0 +1,12 @@
+[package]
+name = "krapition-protocol"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_protocol"
+
+[dependencies]
+krapition-physics = { path = "../krapition-physics" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
