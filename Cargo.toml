@@ -8,5 +8,6 @@ members = [
     "crates/krapition-renderer",
     "crates/krapition-protocol",
     "crates/krapition-cluster",
+    "crates/krapition-region",
     "apps/krapition-viewer",
 ]

@@ -48,6 +48,9 @@ pub fn encode_frame(
         Message::OwnershipClaim { payload, .. } => postcard::to_allocvec(payload),
         Message::OwnershipAck { payload, .. } => postcard::to_allocvec(payload),
         Message::Freeze { payload, .. } => postcard::to_allocvec(payload),
+        Message::GhostBatch { payload, .. } => postcard::to_allocvec(payload),
+        Message::EntityHandoff { payload, .. } => postcard::to_allocvec(payload),
+        Message::EntityHandoffAck { payload, .. } => postcard::to_allocvec(payload),
     }
     .map_err(CodecError::Postcard)?;
     let header = Header {
@@ -119,6 +122,18 @@ pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
         MsgType::Freeze => Message::Freeze {
             source: header.source,
             epoch: header.epoch,
+            payload: de(body)?,
+        },
+        MsgType::GhostBatch => Message::GhostBatch {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::EntityHandoff => Message::EntityHandoff {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::EntityHandoffAck => Message::EntityHandoffAck {
+            source: header.source,
             payload: de(body)?,
         },
     })

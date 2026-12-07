@@ -751,6 +751,7 @@ dependencies = [
  "krapition-ecs",
  "krapition-physics",
  "krapition-protocol",
+ "krapition-region",
  "tokio",
 ]
 
@@ -791,6 +792,15 @@ dependencies = [
  "krapition-physics",
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "krapition-region"
+version = "0.1.0"
+dependencies = [
+ "krapition-ecs",
+ "krapition-physics",
+ "krapition-protocol",
 ]
 
 [[package]]

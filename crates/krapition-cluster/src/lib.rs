@@ -6,11 +6,13 @@
 //! brain), and voluntary migration (freeze + snapshot + claim).
 //! TLS and dynamic repartitioning are later phases.
 
+pub mod boundary;
 pub mod membership;
 pub mod node;
 pub mod node_id;
 pub mod transport;
 
+pub use boundary::Neighbor;
 pub use membership::Membership;
 pub use node::Node;
 pub use node_id::NodeId;

@@ -162,6 +162,45 @@ impl World {
         self.restitution[slot]
     }
 
+    /// One-sided impulse against an external (ghost) body: only this
+    /// entity moves. Both sides compute the same impulse from shared
+    /// inputs, so the outcome matches within float tolerance (v0.2 §5.1).
+    /// `ext` carries the ghost's inverse mass, velocity and restitution.
+    pub fn resolve_vs_external(
+        &mut self,
+        slot: usize,
+        ext_inv_mass: f32,
+        ext_vel: [f32; 3],
+        ext_restitution: f32,
+        normal: [f64; 3],
+        penetration: f64,
+    ) {
+        if slot >= self.ids.len() || !self.alive[slot] {
+            return;
+        }
+        let ima = self.inv_mass[slot] as f64;
+        let imb = ext_inv_mass as f64;
+        let total = ima + imb;
+        if total <= 0.0 {
+            return;
+        }
+        let rvx = self.vel[slot][0] as f64 - ext_vel[0] as f64;
+        let rvy = self.vel[slot][1] as f64 - ext_vel[1] as f64;
+        let rvz = self.vel[slot][2] as f64 - ext_vel[2] as f64;
+        let vn = rvx * normal[0] + rvy * normal[1] + rvz * normal[2];
+        if vn > 0.0 {
+            let e = self.restitution[slot].min(ext_restitution) as f64;
+            let jimp = (1.0 + e) * vn / total;
+            self.vel[slot][0] = (self.vel[slot][0] as f64 - jimp * normal[0] * ima) as f32;
+            self.vel[slot][1] = (self.vel[slot][1] as f64 - jimp * normal[1] * ima) as f32;
+            self.vel[slot][2] = (self.vel[slot][2] as f64 - jimp * normal[2] * ima) as f32;
+        }
+        let corr = (penetration * 0.8) / total;
+        self.pos[slot][0] -= normal[0] * corr * ima;
+        self.pos[slot][1] -= normal[1] * corr * ima;
+        self.pos[slot][2] -= normal[2] * corr * ima;
+    }
+
     /// Semi-implicit Euler integration of all live entities:
     /// v += g·dt, then x += v_new·dt. Static entities still drift with
     /// their current velocity but ignore gravity.

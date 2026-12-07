@@ -16,6 +16,9 @@ pub enum MsgType {
     OwnershipClaim = 6,
     OwnershipAck = 7,
     Freeze = 8,
+    GhostBatch = 9,
+    EntityHandoff = 10,
+    EntityHandoffAck = 11,
 }
 
 impl MsgType {
@@ -29,6 +32,9 @@ impl MsgType {
             6 => Some(MsgType::OwnershipClaim),
             7 => Some(MsgType::OwnershipAck),
             8 => Some(MsgType::Freeze),
+            9 => Some(MsgType::GhostBatch),
+            10 => Some(MsgType::EntityHandoff),
+            11 => Some(MsgType::EntityHandoffAck),
             _ => None,
         }
     }
@@ -95,6 +101,54 @@ pub struct FreezePayload {
     pub at_seq: u64,
 }
 
+/// Read-only copy of a neighbor chunk's entity near the shared border
+/// (v0.2 §5.1 Ghost). The receiver never integrates ghosts.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GhostEntity {
+    pub id: krapition_physics::krapition_ecs::EntityId,
+    pub position: [f64; 3],
+    pub velocity: [f32; 3],
+    pub radius: f32,
+    pub inverse_mass: f32,
+    pub restitution: f32,
+    /// Source simulation time (staleness bound checks use this).
+    pub time: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GhostBatchPayload {
+    pub from_chunk: ChunkId,
+    pub to_chunk: ChunkId,
+    /// Sorted by entity id for deterministic processing.
+    pub ghosts: Vec<GhostEntity>,
+    pub time: f64,
+}
+
+/// Full entity state crossing a chunk border (v0.2 §5.2 migration).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EntityState {
+    pub id: krapition_physics::krapition_ecs::EntityId,
+    pub transform: krapition_physics::krapition_ecs::Transform,
+    pub velocity: krapition_physics::krapition_ecs::Velocity,
+    pub body: krapition_physics::krapition_ecs::RigidBody,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EntityHandoffPayload {
+    pub from_chunk: ChunkId,
+    pub to_chunk: ChunkId,
+    pub entity: EntityState,
+    pub at_time: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EntityHandoffAckPayload {
+    pub to_chunk: ChunkId,
+    pub id: krapition_physics::krapition_ecs::EntityId,
+    pub accepted: bool,
+}
+
 /// A decoded message: header fields + typed payload.
 #[derive(Debug)]
 pub enum Message {
@@ -134,6 +188,18 @@ pub enum Message {
         epoch: u64,
         payload: FreezePayload,
     },
+    GhostBatch {
+        source: [u8; 32],
+        payload: GhostBatchPayload,
+    },
+    EntityHandoff {
+        source: [u8; 32],
+        payload: EntityHandoffPayload,
+    },
+    EntityHandoffAck {
+        source: [u8; 32],
+        payload: EntityHandoffAckPayload,
+    },
 }
 
 impl Message {
@@ -147,6 +213,9 @@ impl Message {
             Message::OwnershipClaim { .. } => MsgType::OwnershipClaim,
             Message::OwnershipAck { .. } => MsgType::OwnershipAck,
             Message::Freeze { .. } => MsgType::Freeze,
+            Message::GhostBatch { .. } => MsgType::GhostBatch,
+            Message::EntityHandoff { .. } => MsgType::EntityHandoff,
+            Message::EntityHandoffAck { .. } => MsgType::EntityHandoffAck,
         }
     }
 
@@ -159,7 +228,10 @@ impl Message {
             | Message::SnapshotData { source, .. }
             | Message::OwnershipClaim { source, .. }
             | Message::OwnershipAck { source, .. }
-            | Message::Freeze { source, .. } => *source,
+            | Message::Freeze { source, .. }
+            | Message::GhostBatch { source, .. }
+            | Message::EntityHandoff { source, .. }
+            | Message::EntityHandoffAck { source, .. } => *source,
         }
     }
 }

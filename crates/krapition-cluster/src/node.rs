@@ -7,10 +7,10 @@ use crate::node_id::NodeId;
 use crate::transport::{TransportError, read_message};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
-    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
-    OwnershipAckPayload, OwnershipClaimPayload, PeerHint, SnapshotDataPayload,
-    SnapshotRequestPayload,
+    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, OwnershipAckPayload,
+    OwnershipClaimPayload, PeerHint, SnapshotDataPayload, SnapshotRequestPayload,
 };
+use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 #[derive(Debug)]
-enum Role {
+pub(crate) enum Role {
     Active { chunk: Chunk, epoch: u64 },
     Standby {
         chunk: Chunk,
@@ -50,6 +50,7 @@ pub enum NodeError {
     ClaimRejected,
     Timeout,
     ShutDown,
+    BadTime(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -61,6 +62,7 @@ impl std::fmt::Display for NodeError {
             NodeError::ClaimRejected => write!(f, "ownership claim rejected"),
             NodeError::Timeout => write!(f, "timed out waiting for peer"),
             NodeError::ShutDown => write!(f, "node is shut down"),
+            NodeError::BadTime(e) => write!(f, "bad time advance: {e}"),
         }
     }
 }
@@ -72,8 +74,8 @@ pub struct Node {
     advertise_addr: String,
     hb_interval: Duration,
     membership: Mutex<Membership>,
-    roles: Mutex<HashMap<ChunkId, Role>>,
-    pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
+    pub(crate) roles: Mutex<HashMap<ChunkId, Role>>,
+    pub(crate) pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
     peers_tx: Mutex<HashMap<NodeId, mpsc::UnboundedSender<Vec<u8>>>>,
     sent: Mutex<HashMap<(ChunkId, NodeId), u64>>,
     acked: Mutex<HashMap<(ChunkId, NodeId), u64>>,
@@ -83,6 +85,11 @@ pub struct Node {
     shutdown: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     inbox_tx: mpsc::UnboundedSender<(NodeId, Message)>,
+    // Phase 3: spatial bounds, adjacency, ghost stores, handoff acks.
+    pub(crate) bounds: Mutex<HashMap<ChunkId, Bounds>>,
+    pub(crate) neighbors: Mutex<HashMap<ChunkId, Vec<crate::boundary::Neighbor>>>,
+    pub(crate) ghosts: Mutex<HashMap<(ChunkId, ChunkId), Vec<krapition_protocol::GhostEntity>>>,
+    pub(crate) pending_handoffs: Mutex<HashMap<(ChunkId, u128), oneshot::Sender<bool>>>,
 }
 
 impl Node {
@@ -114,6 +121,10 @@ impl Node {
             shutdown: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             inbox_tx,
+            bounds: Mutex::new(HashMap::new()),
+            neighbors: Mutex::new(HashMap::new()),
+            ghosts: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -229,13 +240,24 @@ impl Node {
         self.roles.lock().await.get(&chunk_id).map(Role::epoch)
     }
 
-    pub async fn chunk_seq(&self, chunk_id: ChunkId) -> Option<u64> {
-        match self.roles.lock().await.get(&chunk_id) {
+    pub async fn chunk_seq(&self, chunk_id: ChunkId) -> Option<u64> {        match self.roles.lock().await.get(&chunk_id) {
             Some(Role::Active { chunk, .. }) | Some(Role::Standby { chunk, .. }) => {
                 Some(chunk.seq())
             }
             Some(Role::Frozen { snapshot, .. }) => Some(snapshot.seq),
             None => None,
+        }
+    }
+
+    /// Advance an active chunk's simulation time (test/simulation driver).
+    pub async fn step_chunk_until(&self, chunk_id: ChunkId, t: f64) -> Result<(), NodeError> {
+        let mut roles = self.roles.lock().await;
+        match roles.get_mut(&chunk_id) {
+            Some(Role::Active { chunk, .. }) => {
+                chunk.step_until(t).map_err(|e| NodeError::BadTime(e.to_string()))
+            }
+            Some(_) => Err(NodeError::NotActive(chunk_id)),
+            None => Err(NodeError::NoRole(chunk_id)),
         }
     }
 
@@ -400,7 +422,7 @@ impl Node {
 
     // ---- transport plumbing ----
 
-    async fn send_to(
+    pub(crate) async fn send_to(
         &self,
         peer: NodeId,
         epoch: u64,
@@ -683,6 +705,22 @@ impl Node {
             }
             Message::Freeze { .. } => {
                 // Informational; the OwnershipClaim drives the takeover.
+            }
+            Message::GhostBatch { source, payload } => {
+                self.store_ghosts(
+                    NodeId(source),
+                    payload.from_chunk,
+                    payload.to_chunk,
+                    payload.ghosts,
+                )
+                .await;
+            }
+            Message::EntityHandoff { source, payload } => {
+                self.handle_entity_handoff(NodeId(source), payload).await;
+            }
+            Message::EntityHandoffAck { payload, .. } => {
+                self.handle_handoff_ack(payload.to_chunk, payload.id, payload.accepted)
+                    .await;
             }
         }
     }
@@ -1000,6 +1038,14 @@ mod tests {
             "a sees b",
         )
         .await;
+        // Both directions: the dialer registers the acceptor only after
+        // the first heartbeat arrives.
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
         wait_for(
             || async { b.alive_peers().await.contains(&a.my_id()) },
             3000,
@@ -1047,6 +1093,14 @@ mod tests {
             "a sees b",
         )
         .await;
+        // Both directions: the dialer registers the acceptor only after
+        // the first heartbeat arrives.
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
 
         let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
         for (i, t) in [0.2, 0.5, 0.9].iter().enumerate() {
@@ -1084,6 +1138,14 @@ mod tests {
             "a sees b",
         )
         .await;
+        // Both directions: the dialer registers the acceptor only after
+        // the first heartbeat arrives.
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
 
         let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
         active.push_event(force(1, 0.3)).unwrap();
@@ -1110,6 +1172,14 @@ mod tests {
             || async { a.alive_peers().await.contains(&b.my_id()) },
             3000,
             "a sees b",
+        )
+        .await;
+        // Both directions: the dialer registers the acceptor only after
+        // the first heartbeat arrives.
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
         )
         .await;
 
