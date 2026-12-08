@@ -12,6 +12,10 @@ krapition-ecs = { path = "../../crates/krapition-ecs" }
 krapition-physics = { path = "../../crates/krapition-physics" }
 krapition-generator = { path = "../../crates/krapition-generator" }
 krapition-renderer = { path = "../../crates/krapition-renderer" }
+krapition-metrics = { path = "../../crates/krapition-metrics" }
 glam = "0.34"
 winit = "0.30"
 pollster = "1.0"
+egui = "0.31"
+egui-winit = "0.31"
+egui-wgpu = "0.31"

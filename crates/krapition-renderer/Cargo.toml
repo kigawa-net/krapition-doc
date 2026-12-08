@@ -12,3 +12,5 @@ glam = "0.34"
 bytemuck = { version = "1.25", features = ["derive"] }
 wgpu = "24"
 winit = "0.30"
+egui = "0.31"
+egui-wgpu = "0.31"

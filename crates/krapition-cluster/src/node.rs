@@ -90,6 +90,8 @@ pub struct Node {
     pub(crate) neighbors: Mutex<HashMap<ChunkId, Vec<crate::boundary::Neighbor>>>,
     pub(crate) ghosts: Mutex<HashMap<(ChunkId, ChunkId), Vec<krapition_protocol::GhostEntity>>>,
     pub(crate) pending_handoffs: Mutex<HashMap<(ChunkId, u128), oneshot::Sender<bool>>>,
+    msg_sent: Mutex<[u64; 12]>,
+    msg_recv: Mutex<[u64; 12]>,
 }
 
 impl Node {
@@ -125,6 +127,8 @@ impl Node {
             neighbors: Mutex::new(HashMap::new()),
             ghosts: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
+            msg_sent: Mutex::new([0; 12]),
+            msg_recv: Mutex::new([0; 12]),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -435,6 +439,7 @@ impl Node {
         };
         let frame = krapition_protocol::encode_frame(self.id.0, epoch, seq, msg)
             .map_err(|_| NodeError::ShutDown)?;
+        self.msg_sent.lock().await[msg.msg_type() as usize] += 1;
         tx.send(frame).map_err(|_| NodeError::ShutDown)?;
         Ok(())
     }
@@ -634,7 +639,13 @@ impl Node {
         }
     }
 
+    /// Per-message-type counters ([sent, received]), indexed by MsgType discriminant.
+    pub async fn message_stats(&self) -> ([u64; 12], [u64; 12]) {
+        (*self.msg_sent.lock().await, *self.msg_recv.lock().await)
+    }
+
     async fn handle_message(self: Arc<Self>, msg: Message) {
+        self.msg_recv.lock().await[msg.msg_type() as usize] += 1;
         match msg {
             Message::Heartbeat { source, payload } => {
                 let peer = NodeId(source);

@@ -83,10 +83,21 @@ pub struct Renderer {
     uniform_bg: wgpu::BindGroup,
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+/// Paint jobs for one egui frame, produced by the viewer.
+pub struct EguiFrame<'a> {
+    pub jobs: &'a [egui::ClippedPrimitive],
+    pub textures_delta: &'a egui::TexturesDelta,
+    pub screen: egui_wgpu::ScreenDescriptor,
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<winit::window::Window>) -> Result<Self, GpuError> {
+    /// Egui paint entry point (viewer drives input via egui-winit).
+    pub fn egui_context() -> egui::Context {
+        egui::Context::default()
+    }    pub async fn new(window: Arc<winit::window::Window>) -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
             .create_surface(window.clone())
@@ -233,6 +244,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1, false);
+
         Ok(Self {
             device,
             queue,
@@ -244,6 +257,7 @@ impl Renderer {
             uniform_bg,
             instance_buf,
             instance_cap,
+            egui_renderer,
         })
     }
 
@@ -253,14 +267,15 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Upload uniforms + instances and draw. `cam_right`/`cam_up` are the
-    /// camera basis vectors used for billboarding.
+    /// Upload uniforms + instances and draw. `egui` overlays the UI pass
+    /// when present (textures deltas applied first, per egui-wgpu flow).
     pub fn render(
         &mut self,
         vp: [[f32; 4]; 4],
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         instances: &[Instance],
+        egui: Option<EguiFrame<'_>>,
     ) -> Result<(), GpuError> {
         if instances.len() > self.instance_cap {
             self.instance_cap = instances.len().next_power_of_two();
@@ -299,9 +314,25 @@ impl Renderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Egui texture maintenance + buffer upload before encoding passes.
+        if let Some(egui) = &egui {
+            for (id, delta) in &egui.textures_delta.set {
+                self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if let Some(egui) = &egui {
+            let _ = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                egui.jobs,
+                &egui.screen,
+            );
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("krapition-pass"),
@@ -331,9 +362,18 @@ impl Renderer {
                     .slice(..std::mem::size_of_val(instances) as u64),
             );
             pass.draw(0..6, 0..instances.len() as u32);
+            if let Some(egui) = &egui {
+                let mut egui_pass = pass.forget_lifetime();
+                self.egui_renderer.render(&mut egui_pass, egui.jobs, &egui.screen);
+            }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+        if let Some(egui) = &egui {
+            for id in &egui.textures_delta.free {
+                self.egui_renderer.free_texture(id);
+            }
+        }
         Ok(())
     }
 }
