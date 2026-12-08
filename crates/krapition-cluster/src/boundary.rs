@@ -29,7 +29,9 @@ pub enum HandoffOutcome {
     /// Moved to a remote node (acked).
     Remote(ChunkId),
     /// No known owner for the exit position: entity kept in place.
-    Unrouted,
+    /// Carries a short reason for diagnostics (no owner / send failed /
+    /// ack rejected / ack timeout; the last two respawn locally).
+    Unrouted(&'static str),
 }
 
 #[derive(Debug)]
@@ -169,7 +171,7 @@ impl Node {
             }
         };
         let Some(pos) = pos else {
-            return HandoffOutcome::Unrouted;
+            return HandoffOutcome::Unrouted("gone");
         };
         // Local chunk containing the position?
         let local_target = {
@@ -200,7 +202,7 @@ impl Node {
         };
         match remote {
             Some(nb) => self.handoff_remote(chunk_id, nb.chunk, nb.owner, id).await,
-            None => HandoffOutcome::Unrouted,
+            None => HandoffOutcome::Unrouted("no owner"),
         }
     }
 
@@ -220,7 +222,7 @@ impl Node {
             _ => None,
         };
         let Some(state) = state else {
-            return HandoffOutcome::Unrouted;
+            return HandoffOutcome::Unrouted("no state");
         };
         // Remove from source.
         let removed = match roles.get_mut(&from) {
@@ -230,7 +232,7 @@ impl Node {
             _ => false,
         };
         if !removed {
-            return HandoffOutcome::Unrouted;
+            return HandoffOutcome::Unrouted("not removed");
         }
         // Insert into target.
         let ok = match roles.get_mut(&to) {
@@ -259,7 +261,7 @@ impl Node {
                     state.radius,
                 );
             }
-            HandoffOutcome::Unrouted
+            HandoffOutcome::Unrouted("target gone")
         }
     }
 
@@ -276,10 +278,10 @@ impl Node {
         let (state, at_time) = {
             let mut roles = self.roles.lock().await;
             let Some(crate::node::Role::Active { chunk, .. }) = roles.get_mut(&from) else {
-                return HandoffOutcome::Unrouted;
+                return HandoffOutcome::Unrouted("not active");
             };
             let Some(state) = krapition_region::entity_state(chunk.world(), id) else {
-                return HandoffOutcome::Unrouted;
+                return HandoffOutcome::Unrouted("no state");
             };
             let at_time = chunk.time();
             chunk.world_mut().despawn(id);
@@ -305,7 +307,7 @@ impl Node {
             .is_ok();
         if !send_ok {
             self.respawn_local(from, &state).await;
-            return HandoffOutcome::Unrouted;
+            return HandoffOutcome::Unrouted("send failed");
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_handoffs.lock().await.insert((to, id.0), tx);
@@ -319,7 +321,7 @@ impl Node {
         } else {
             self.pending_handoffs.lock().await.remove(&(to, id.0));
             self.respawn_local(from, &state).await;
-            HandoffOutcome::Unrouted
+            HandoffOutcome::Unrouted("ack timeout")
         }
     }
 
@@ -629,7 +631,7 @@ mod tests {
         a.set_bounds(9, bounds1()).await;
         let report = a.sync_round(9, 5.0).await.unwrap();
         assert!(report.handoffs.iter().any(|(id, o)| *id == EntityId(9)
-            && matches!(o, HandoffOutcome::Unrouted)));
+            && matches!(o, HandoffOutcome::Unrouted(_))));
         assert!(a.clone_world(9).await.unwrap().slot_of(EntityId(9)).is_some());
         a.shutdown().await;
         b.shutdown().await;

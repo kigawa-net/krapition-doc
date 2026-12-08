@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Krapition v0.2 方向性 — イベント駆動 + float許容 + アクティブスタンバイ</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #fff; --ink: #1a1d21; --sub: #5c6570;
+    --line: #e3e7eb; --accent: #0b6bcb; --accent-soft: #e8f2fc;
+    --danger: #c62828; --danger-soft: #fdecec;
+    --warn: #b26a00; --warn-soft: #fff4e5;
+    --ok: #2e7d32; --ok-soft: #e9f5ea;
+    --purple: #5e35b1; --purple-soft: #efe9fa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "Hiragino Sans","Noto Sans JP","Yu Gothic UI",Meiryo,system-ui,sans-serif;
+    font-size: 15px; line-height: 1.75; }
+  header { background: linear-gradient(135deg,#10243d 0%,#143a5e 60%,#0b6bcb 140%); color: #fff; padding: 44px 24px 36px; }
+  header .inner, main, footer .inner { max-width: 1000px; margin: 0 auto; }
+  header h1 { margin: 0 0 8px; font-size: 25px; line-height: 1.4; }
+  header .meta { color: #b9cde2; font-size: 13px; }
+  nav { background: var(--surface); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; box-shadow: 0 1px 4px rgba(0,0,0,.05); }
+  nav .inner { max-width: 1000px; margin: 0 auto; display: flex; gap: 4px; overflow-x: auto; padding: 0 12px; }
+  nav a { flex: none; padding: 12px; font-size: 13.5px; color: var(--sub); text-decoration: none; border-bottom: 3px solid transparent; }
+  nav a:hover { color: var(--accent); }
+  main { padding: 32px 24px 48px; }
+  section { margin-bottom: 44px; scroll-margin-top: 64px; }
+  h2 { font-size: 21px; margin: 0 0 16px; padding-left: 12px; border-left: 5px solid var(--accent); line-height: 1.4; }
+  h3 { font-size: 16.5px; margin: 26px 0 10px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; box-shadow: 0 1px 3px rgba(16,36,61,.05); }
+  table { width: 100%; border-collapse: collapse; background: var(--surface); font-size: 13.5px; border: 1px solid var(--line); }
+  th, td { border-bottom: 1px solid var(--line); padding: 10px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef1f4; font-weight: 600; white-space: nowrap; }
+  code { background: #f0f2f5; padding: 1px 6px; border-radius: 4px; font-family: ui-monospace,Menlo,Consolas,monospace; font-size: 12.5px; }
+  .badge { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 2px 9px; border-radius: 999px; margin-right: 6px; vertical-align: middle; }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-danger { background: var(--danger-soft); color: var(--danger); }
+  .b-info { background: var(--accent-soft); color: var(--accent); }
+  .b-new { background: var(--purple-soft); color: var(--purple); }
+  .flow { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin: 14px 0; overflow-x: auto; }
+  .flow h4 { margin: 0 0 10px; font-size: 15px; }
+  .flow svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+  .flow ol { font-size: 13.5px; margin: 10px 0 0; padding-left: 20px; }
+  .callout { border-radius: 8px; padding: 12px 16px; font-size: 14px; margin: 14px 0; }
+  .callout.blue { background: var(--accent-soft); border: 1px solid #c6def5; }
+  .callout.blue b { color: var(--accent); }
+  .callout.warn { background: var(--warn-soft); border: 1px solid #f0dcb8; }
+  .callout.warn b { color: var(--warn); }
+  .callout.red { background: var(--danger-soft); border: 1px solid #f3c6c6; }
+  .callout.red b { color: var(--danger); }
+  .note { font-size: 13px; color: var(--sub); }
+  footer { background: #10243d; color: #b9cde2; font-size: 12.5px; padding: 22px 24px; }
+  footer a { color: #7fb5ec; }
+  @media (max-width: 720px) { .tbl-scroll { overflow-x: auto; } table { min-width: 700px; } header h1 { font-size: 20px; } }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="inner">
+    <h1>Krapition v0.2 方向性 — イベント駆動 + float許容 + アクティブスタンバイ</h1>
+    <div class="meta">
+      <span>前提: <a href="./design-decisions.html" style="color:#9fd0ff">design-decisions.html</a> Q1〜Q6 に回答</span>
+      <span>作成日: 2026-12-07</span>
+      <span>ステータス: 方向性確定・実装未着手</span>
+    </div>
+  </div>
+</header>
+
+<nav>
+  <div class="inner">
+    <a href="#resolve">回答の確定</a>
+    <a href="#f1">フロー1 イベント処理</a>
+    <a href="#f2">フロー2 スタンバイ</a>
+    <a href="#f3">フロー3 分断時停止</a>
+    <a href="#f4">フロー4 スナップショット</a>
+    <a href="#impact">影響と残課題</a>
+  </div>
+</nav>
+
+<main>
+
+<div class="callout blue" style="background:#e8f2fc;border:1px solid #c6def5;border-radius:8px;padding:12px 16px;font-size:14px;margin:0 0 26px">
+  <b style="color:#0b6bcb">更新 (2026-12-07):</b> 残課題6件が確定し、チャンク単位フローチャートを追加しました。
+  <a href="./chunk-flow.html" style="color:#0b6bcb;font-weight:700">chunk-flow.html</a>（1cm / hashソート / 動的snapshot / 別ノード / 近隣のみ動的配信）を参照。
+</div>
+
+<section id="resolve">
+  <h2>回答の確定（Q1〜Q6）</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>質問</th><th>回答</th><th>意味の確定</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Q1 時間モデル</strong></td><td><span class="badge b-ok">確定</span><strong>イベント駆動</strong></td><td>シミュレーション時間 = イベント時刻。Tick なし。各 Chunk はイベント順に計算を進める</td></tr>
+      <tr><td><strong>Q2 丸め条件</strong></td><td><span class="badge b-warn">方針転換</span><strong>float 許容</strong></td><td>D1「分数で厳密」は撤回。f32/f64 で計算し、ビット一致は要求しない。「結果整合」= 収束・近似一致に再定義</td></tr>
+      <tr><td><strong>Q3 ログレプリカ</strong></td><td><span class="badge b-ok">確定</span><strong>アクティブスタンバイを作る</strong></td><td>各 Chunk に Active（計算）+ Standby（ログ複製）。障害時は Standby が昇格</td></tr>
+      <tr><td><strong>Q4 分断時</strong></td><td><span class="badge b-ok">確定</span><strong>止まる</strong></td><td>ネットワーク分断時は該当 Chunk を停止。スプリットブレインを作らない</td></tr>
+      <tr><td><strong>Q5 数兆規模</strong></td><td><span class="badge b-info">位置づけ確定</span><strong>最終目標</strong></td><td>コンテスト版は 10万〜100万 Entity。数兆は長期目標として維持（メモリ試算: 1兆 = 64TB のため休眠・オンデマンド生成が前提）</td></tr>
+      <tr><td><strong>Q6 状態配信</strong></td><td><span class="badge b-ok">確定</span><strong>スナップショット</strong></td><td>状態 = ログ + 定期スナップショット。クライアント配信・障害復旧はスナップショット基準</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="callout blue">
+    <b>全体像:</b> 各 Chunk の所有サーバー（Active）がイベントを順序付けて計算し、<strong>計算ログを Standby に複製</strong>しながら、隣接 Chunk と境界イベントを交換する。
+    定期的に<strong>スナップショット</strong>を取り、クライアントにはスナップショット差分を配信する。分断・障害時は<strong>止めて</strong>安全側に倒す。
+  </div>
+  <div class="callout warn">
+    <b>float 許容の副作用:</b> ビット一致を捨てるため、D1 の「同じログを再生すれば必ず同じ結果」は<strong>近似一致</strong>に弱まる。
+    Active と Standby、隣接 Chunk 間の差は許容誤差内で収束させる設計が必要（§影響を参照）。
+  </div>
+</section>
+
+<section id="f1">
+  <h2>フロー1 — イベント処理（Tick なし・イベント駆動）</h2>
+  <div class="flow">
+    <h4>図1: 1イベントのライフサイクル（Active 側）</h4>
+    <svg viewBox="0 0 860 300" width="860" font-family="sans-serif" font-size="12">
+      <defs>
+        <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0b6bcb"/></marker>
+      </defs>
+      <!-- boxes -->
+      <rect x="10" y="40" width="130" height="60" rx="8" fill="#e8f2fc" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="75" y="62" text-anchor="middle">入力イベント</text>
+      <text x="75" y="80" text-anchor="middle" font-size="10" fill="#5c6570">外部入力 / 境界 / 生成</text>
+
+      <rect x="170" y="40" width="130" height="60" rx="8" fill="#fff" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="235" y="62" text-anchor="middle">順序付け</text>
+      <text x="235" y="80" text-anchor="middle" font-size="10" fill="#5c6570">(時刻, ID) で整列</text>
+
+      <rect x="330" y="40" width="130" height="60" rx="8" fill="#fff" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="395" y="62" text-anchor="middle">計算 (float)</text>
+      <text x="395" y="80" text-anchor="middle" font-size="10" fill="#5c6570">Chunk 所有者が実行</text>
+
+      <rect x="490" y="40" width="130" height="60" rx="8" fill="#efe9fa" stroke="#5e35b1" stroke-width="1.5"/>
+      <text x="555" y="62" text-anchor="middle">ログ追記</text>
+      <text x="555" y="80" text-anchor="middle" font-size="10" fill="#5c6570">seq 番号を採番</text>
+
+      <rect x="650" y="40" width="190" height="60" rx="8" fill="#fff" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="745" y="58" text-anchor="middle">配信（3方向）</text>
+      <text x="745" y="74" text-anchor="middle" font-size="10" fill="#5c6570">①Standby ②隣接Chunk ③ snapshot差分</text>
+
+      <!-- arrows top row -->
+      <line x1="140" y1="70" x2="168" y2="70" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar)"/>
+      <line x1="300" y1="70" x2="328" y2="70" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar)"/>
+      <line x1="460" y1="70" x2="488" y2="70" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar)"/>
+      <line x1="620" y1="70" x2="648" y2="70" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar)"/>
+
+      <!-- second row: simulation time -->
+      <rect x="10" y="170" width="830" height="90" rx="8" fill="#f6f7f9" stroke="#e3e7eb"/>
+      <text x="30" y="195" font-weight="bold">時間の定義（Tick の代替）</text>
+      <text x="30" y="218" font-size="11.5">シミュレーション時間 = 処理済みイベントの最大時刻。Chunk ごとにローカルに進む。隣接 Chunk とは境界イベントの時刻で間接的に同期。</text>
+      <text x="30" y="240" font-size="11.5">順序キー = (イベント時刻, イベントID)。同時刻は ID 順で決定的に整列（float 許容でも順序は決定的）。</text>
+    </svg>
+    <ol>
+      <li>入力イベント（外部入力・隣接 Chunk からの境界イベント・生成イベント）を Active が受け取る</li>
+      <li><code>(時刻, ID)</code> で整列 — ここまでは決定的（float と無関係）</li>
+      <li>Chunk 所有者だけが float で計算。Ghost 側は計算しない（読み取り専用）</li>
+      <li>結果をログに追記し <code>seq</code> を採番 — <strong>以降の同期点はすべて seq</strong>（Tick の代替）</li>
+      <li>3方向に配信: ① Standby へ複製 ② 隣接 Chunk へ境界イベント ③ スナップショット差分バッファへ</li>
+    </ol>
+  </div>
+</section>
+
+<section id="f2">
+  <h2>フロー2 — アクティブスタンバイ（ログ複製 + 昇格）</h2>
+  <div class="flow">
+    <h4>図2: 通常時と障害時</h4>
+    <svg viewBox="0 0 860 330" width="860" font-family="sans-serif" font-size="12">
+      <defs>
+        <marker id="ar2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0b6bcb"/></marker>
+        <marker id="ar2r" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#c62828"/></marker>
+      </defs>
+      <!-- Active -->
+      <rect x="20" y="30" width="220" height="120" rx="10" fill="#e8f2fc" stroke="#0b6bcb" stroke-width="2"/>
+      <text x="130" y="55" text-anchor="middle" font-weight="bold">Active（所有者）</text>
+      <text x="130" y="75" text-anchor="middle" font-size="11">計算 + ログ追記</text>
+      <text x="130" y="93" text-anchor="middle" font-size="11">seq = 1, 2, 3, ...</text>
+      <text x="130" y="111" text-anchor="middle" font-size="11">Heartbeat 送信</text>
+      <!-- Standby -->
+      <rect x="620" y="30" width="220" height="120" rx="10" fill="#fff" stroke="#5e35b1" stroke-width="2"/>
+      <text x="730" y="55" text-anchor="middle" font-weight="bold">Standby（複製）</text>
+      <text x="730" y="75" text-anchor="middle" font-size="11">ログ受信・適用のみ</text>
+      <text x="730" y="93" text-anchor="middle" font-size="11">計算しない</text>
+      <text x="730" y="111" text-anchor="middle" font-size="11">Heartbeat 監視</text>
+      <!-- log shipping -->
+      <line x1="240" y1="70" x2="618" y2="70" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar2)"/>
+      <text x="430" y="60" text-anchor="middle" font-size="11" fill="#0b6bcb">ログ複製 (seq 順・TCP)</text>
+      <line x1="618" y1="100" x2="242" y2="100" stroke="#5e35b1" stroke-width="1.2" stroke-dasharray="5,3" marker-end="url(#ar2)"/>
+      <text x="430" y="118" text-anchor="middle" font-size="11" fill="#5e35b1">ACK（適用済み seq）</text>
+      <!-- failover -->
+      <rect x="20" y="190" width="820" height="110" rx="8" fill="#fdecec" stroke="#c62828"/>
+      <text x="40" y="216" font-weight="bold" fill="#c62828">障害時（Heartbeat 途絶 / Active 無応答）</text>
+      <text x="40" y="240" font-size="12">1. Standby が適用済み seq を確定 → 2. メンバーシップに昇格を宣言 → 3. Standby が新 Active として計算再開</text>
+      <text x="40" y="262" font-size="12">4. 新 Standby を別ノードに確保（可能なら）→ 5. 隣接 Chunk・クライアントに所有者変更を通知</text>
+      <text x="40" y="284" font-size="11" fill="#5c6570">※ 未 ACK のログ（Active だけで止まった計算）は捨てる。float 許容のため再計算との完全一致は要求しない。</text>
+    </svg>
+    <ol>
+      <li>通常時: Active → Standby にログを seq 順で複製（TCP）。Standby は適用して ACK を返す。計算は Active のみ</li>
+      <li>障害時: Heartbeat 途絶で Standby が昇格。未 ACK 分は破棄し、適用済み seq から再開</li>
+      <li>隣接 Chunk の場所情報はそのまま（所有者 ID の差し替えのみ）</li>
+    </ol>
+  </div>
+</section>
+
+<section id="f3">
+  <h2>フロー3 — ネットワーク分断時は止まる</h2>
+  <div class="flow">
+    <h4>図3: 分断検出 → 停止 → 回復</h4>
+    <svg viewBox="0 0 860 280" width="860" font-family="sans-serif" font-size="12">
+      <defs>
+        <marker id="ar3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0b6bcb"/></marker>
+      </defs>
+      <rect x="10" y="30" width="180" height="70" rx="8" fill="#fff" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="100" y="55" text-anchor="middle">正常運転</text>
+      <text x="100" y="73" text-anchor="middle" font-size="10" fill="#5c6570">Heartbeat 正常</text>
+      <rect x="230" y="30" width="180" height="70" rx="8" fill="#fff4e5" stroke="#b26a00" stroke-width="1.5"/>
+      <text x="320" y="55" text-anchor="middle">分断検出</text>
+      <text x="320" y="73" text-anchor="middle" font-size="10" fill="#5c6570">Heartbeat 途絶 N 回</text>
+      <rect x="450" y="30" width="180" height="70" rx="8" fill="#fdecec" stroke="#c62828" stroke-width="2"/>
+      <text x="540" y="55" text-anchor="middle" font-weight="bold">該当 Chunk 停止</text>
+      <text x="540" y="73" text-anchor="middle" font-size="10" fill="#5c6570">計算・配信を凍結</text>
+      <rect x="670" y="30" width="180" height="70" rx="8" fill="#e9f5ea" stroke="#2e7d32" stroke-width="1.5"/>
+      <text x="760" y="55" text-anchor="middle">回復・再開</text>
+      <text x="760" y="73" text-anchor="middle" font-size="10" fill="#5c6570">seq 照合 → 差分補完</text>
+      <line x1="190" y1="65" x2="228" y2="65" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar3)"/>
+      <line x1="410" y1="65" x2="448" y2="65" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar3)"/>
+      <line x1="630" y1="65" x2="668" y2="65" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar3)"/>
+      <text x="30" y="150" font-weight="bold">停止の範囲</text>
+      <text x="30" y="172" font-size="12">・分断で到達不能になった隣接 Chunk との境界交換を停止（境界イベントの送受信を凍結）</text>
+      <text x="30" y="194" font-size="12">・自 Chunk の新規外部入力も受付停止（内部状態を進めない）。スナップショットは保持</text>
+      <text x="30" y="216" font-size="12">・回復時は双方の seq を照合し、欠落ログを再送 → スナップショットから差分を再適用して再開</text>
+      <text x="30" y="248" font-size="11" fill="#5c6570">※ 全世界停止ではない。分断境界に接する Chunk だけが止まり、無関係な Chunk は継続。停止の連鎖拡大は境界で堰き止める。</text>
+    </svg>
+    <ol>
+      <li>Heartbeat 途絶が N 回続いたら分断とみなす（誤検出防止の閾値は要調整）</li>
+      <li>該当 Chunk は計算・配信を凍結。スプリットブレイン（両側で別々に進む）を防ぐ</li>
+      <li>回復後は seq 照合 → 欠落分を再送 → 再開。float 許容のため厳密な一致確認はしない</li>
+    </ol>
+  </div>
+</section>
+
+<section id="f4">
+  <h2>フロー4 — スナップショット（ログ + 定期保存）</h2>
+  <div class="flow">
+    <h4>図4: ログ・スナップショット・配信の関係</h4>
+    <svg viewBox="0 0 860 300" width="860" font-family="sans-serif" font-size="12">
+      <defs>
+        <marker id="ar4" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0b6bcb"/></marker>
+      </defs>
+      <!-- log stream -->
+      <rect x="10" y="30" width="560" height="60" rx="8" fill="#efe9fa" stroke="#5e35b1" stroke-width="1.5"/>
+      <text x="30" y="55" font-weight="bold">計算ログ（追記のみ）</text>
+      <text x="30" y="75" font-family="monospace" font-size="11">[seq=101] [seq=102] [seq=103] … [seq=200] → …</text>
+      <!-- snapshots -->
+      <rect x="10" y="120" width="170" height="70" rx="8" fill="#e9f5ea" stroke="#2e7d32" stroke-width="1.5"/>
+      <text x="95" y="145" text-anchor="middle" font-weight="bold">Snapshot@100</text>
+      <text x="95" y="163" text-anchor="middle" font-size="10" fill="#5c6570">全Entity状態</text>
+      <rect x="210" y="120" width="170" height="70" rx="8" fill="#e9f5ea" stroke="#2e7d32" stroke-width="1.5"/>
+      <text x="295" y="145" text-anchor="middle" font-weight="bold">Snapshot@200</text>
+      <text x="295" y="163" text-anchor="middle" font-size="10" fill="#5c6570">全Entity状態</text>
+      <rect x="410" y="120" width="160" height="70" rx="8" fill="#fff" stroke="#2e7d32" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <text x="490" y="145" text-anchor="middle">次回 snapshot</text>
+      <text x="490" y="163" text-anchor="middle" font-size="10" fill="#5c6570">N イベント毎 or T 秒毎</text>
+      <!-- clients -->
+      <rect x="620" y="30" width="230" height="160" rx="8" fill="#e8f2fc" stroke="#0b6bcb" stroke-width="1.5"/>
+      <text x="735" y="55" text-anchor="middle" font-weight="bold">クライアント配信</text>
+      <text x="735" y="77" text-anchor="middle" font-size="11">Snapshot 差分 or 間引き</text>
+      <text x="735" y="95" text-anchor="middle" font-size="11">UDP（非信頼で可）</text>
+      <text x="735" y="113" text-anchor="middle" font-size="11">60FPS 補間は受信側</text>
+      <text x="735" y="135" text-anchor="middle" font-size="11" fill="#5c6570">全ログは流さない</text>
+      <text x="735" y="155" text-anchor="middle" font-size="11" fill="#5c6570">（帯域保護）</text>
+      <line x1="380" y1="90" x2="380" y2="118" stroke="#5e35b1" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#ar4)"/>
+      <line x1="570" y1="60" x2="618" y2="60" stroke="#0b6bcb" stroke-width="1.5" marker-end="url(#ar4)"/>
+      <text x="30" y="225" font-weight="bold">復旧手順</text>
+      <text x="30" y="247" font-size="12">1. 直近スナップショットを読み込む → 2. その後のログ（seq+1 〜）を順に再適用 → 3. float 再計算（近似一致で可）→ 4. 計算再開</text>
+      <text x="30" y="269" font-size="11" fill="#5c6570">※ ログは無限に保持しない。スナップショット確定後は古いログを破棄可（保持期間は要定義）。</text>
+    </svg>
+    <ol>
+      <li>N イベント毎 or T 秒毎にスナップショット（全 Entity 状態）を取得</li>
+      <li>クライアントには<strong>スナップショット差分・間引きのみ</strong>配信（全ログを UDP で流すと帯域破綻するため）</li>
+      <li>障害復旧は「直近スナップショット + 以降ログの再適用」。Standby も同じ手順で追従</li>
+    </ol>
+  </div>
+</section>
+
+<section id="impact">
+  <h2>影響と残課題</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>v0.1 の前提</th><th>v0.2 での扱い</th></tr></thead>
+    <tbody>
+      <tr><td>§4.2 Physics Tick（60Hz 固定・8段）</td><td><span class="badge b-danger">廃止</span>図1のイベント処理に置換。性能指標も「Tick Hz」→「events/s・境界遅延」に変更</td></tr>
+      <tr><td>§5.1 Ghost の Tick番号 / §8 Event の <code>tick</code></td><td><span class="badge b-danger">置換</span>ログ <code>seq</code> + イベント時刻に置換</td></tr>
+      <tr><td>§5.2 移譲（Tick 境界で停止）</td><td><span class="badge b-warn">再定義</span>「seq 位置で凍結・移譲・再開」に書き換え（次回 v0.2 本文で）</td></tr>
+      <tr><td>§5.3 Tick 同期（Global/Neighbor Barrier）</td><td><span class="badge b-danger">廃止</span>バリアなし。図3の停止ルールが代替</td></tr>
+      <tr><td>§6 Raft / クォーラム（所有権合意）</td><td><span class="badge b-warn">縮小</span>Raft はメンバーシップ（生死・昇格宣言）のみに限定。所有権は決定的導出 + ログ記録</td></tr>
+      <tr><td>§11 Demo UI「TICK 12.4ms」</td><td><span class="badge b-warn">変更</span>events/s・遅延・Chunk 数・Active/Standby 状態の表示に</td></tr>
+      <tr><td>D1 分数演算</td><td><span class="badge b-danger">撤回</span>float 許容。GPU 計算の選択肢が復活（ただし機種差は許容する）</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>残課題（v0.2 本文で決める）</h3>
+  <div class="card">
+    <ol style="margin:0;padding-left:20px;font-size:14px">
+      <li><strong>許容誤差の定義</strong> — float 許容後の「結果整合」を数値で定義する（位置差何 m 以内で収束とみなすか）。無いとテスト不能</li>
+      <li><strong>同時刻イベントの順序</strong> — <code>(時刻, ID)</code> 整列は決定的だが、時刻の粒度（f64 の丸め）が順序を揺らす。時刻の量子化幅を決める</li>
+      <li><strong>スナップショット間隔</strong> — N イベント毎か T 秒毎か、ログ保持期間、古いログの破棄条件</li>
+      <li><strong>分断検出の閾値</strong> — Heartbeat 何回途絶で停止か。短すぎると誤停止、長すぎるとスプリットブレインの窓が開く</li>
+      <li><strong>Standby の配置</strong> — 同一ノード内か別ノードか。別ノード推奨（ノード障害に耐えるため）が帯域コストとトレードオフ</li>
+      <li><strong>クライアント配信の間引き率</strong> — 100万 Entity を何 Hz・何分の1で送るか。帯域試算が必要</li>
+    </ol>
+  </div>
+  <p class="note">次ステップ: 上記 1〜6 を決めれば v0.2 本文（§4 時間モデル・§5 計算モデル・§7 ログ/スナップショット章）の執筆に入れます。</p>
+</section>
+
+</main>
+
+<footer>
+  <div class="inner">
+    Krapition / v0.2 方向性 — 前提: <a href="./review-v0.1.html">review-v0.1.html</a> ・ <a href="./design-decisions.html">design-decisions.html</a>。本ファイルは記録用で、docs/*.md への反映は未実施。
+  </div>
+</footer>
+
+</body>
+</html>

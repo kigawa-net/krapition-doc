@@ -11,4 +11,5 @@ members = [
     "crates/krapition-region",
     "crates/krapition-metrics",
     "apps/krapition-viewer",
+    "apps/krapition-demo",
 ]

@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Krapition 設計判断の影響分析 — v0.1 レビューへの回答と v0.2 反映案</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --ink: #1a1d21;
+    --sub: #5c6570;
+    --line: #e3e7eb;
+    --accent: #0b6bcb;
+    --accent-soft: #e8f2fc;
+    --danger: #c62828;
+    --danger-soft: #fdecec;
+    --warn: #b26a00;
+    --warn-soft: #fff4e5;
+    --ok: #2e7d32;
+    --ok-soft: #e9f5ea;
+    --purple: #5e35b1;
+    --purple-soft: #efe9fa;
+    --code-bg: #f0f2f5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, system-ui, sans-serif;
+    font-size: 15px;
+    line-height: 1.75;
+  }
+  header {
+    background: linear-gradient(135deg, #10243d 0%, #143a5e 60%, #0b6bcb 140%);
+    color: #fff;
+    padding: 44px 24px 36px;
+  }
+  header .inner, main, footer .inner { max-width: 980px; margin: 0 auto; }
+  header h1 { margin: 0 0 8px; font-size: 26px; letter-spacing: .02em; line-height: 1.4; }
+  header .meta { color: #b9cde2; font-size: 13px; }
+  header .meta span + span::before { content: " ・ "; }
+  nav {
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; z-index: 10;
+    box-shadow: 0 1px 4px rgba(0,0,0,.05);
+  }
+  nav .inner {
+    max-width: 980px; margin: 0 auto;
+    display: flex; gap: 4px; overflow-x: auto; padding: 0 12px;
+  }
+  nav a {
+    flex: none; padding: 12px 12px; font-size: 13.5px;
+    color: var(--sub); text-decoration: none;
+    border-bottom: 3px solid transparent;
+  }
+  nav a:hover { color: var(--accent); border-bottom-color: var(--accent-soft); }
+  main { padding: 32px 24px 48px; }
+  section { margin-bottom: 44px; scroll-margin-top: 64px; }
+  h2 {
+    font-size: 21px; margin: 0 0 16px;
+    padding-left: 12px; border-left: 5px solid var(--accent); line-height: 1.4;
+  }
+  h3 { font-size: 16.5px; margin: 26px 0 10px; }
+  p { margin: 10px 0; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 20px 22px;
+    box-shadow: 0 1px 3px rgba(16,36,61,.05);
+  }
+  table {
+    width: 100%; border-collapse: collapse; background: var(--surface);
+    font-size: 13.5px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  }
+  th, td { border-bottom: 1px solid var(--line); padding: 10px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef1f4; font-weight: 600; color: #333a42; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  td.center { text-align: center; white-space: nowrap; }
+  code {
+    background: var(--code-bg); padding: 1px 6px; border-radius: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px;
+  }
+  pre {
+    background: #10243d; color: #dce8f5; padding: 14px 16px;
+    border-radius: 8px; overflow-x: auto; font-size: 12.5px; line-height: 1.6;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  .badge {
+    display: inline-block; font-size: 11.5px; font-weight: 700;
+    padding: 2px 9px; border-radius: 999px; margin-right: 6px; vertical-align: middle;
+  }
+  .b-danger { background: var(--danger-soft); color: var(--danger); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-info { background: var(--accent-soft); color: var(--accent); }
+  .b-new { background: var(--purple-soft); color: var(--purple); }
+  .decision {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 16px 20px; margin-bottom: 14px;
+  }
+  .decision h4 { margin: 0 0 8px; font-size: 15.5px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+  .decision .quote {
+    background: var(--purple-soft); border-left: 4px solid var(--purple);
+    padding: 6px 12px; border-radius: 0 6px 6px 0; font-size: 13.5px;
+    color: #3d2a70; margin: 6px 0 10px;
+  }
+  .decision p, .decision li { font-size: 14px; }
+  .decision ul { margin: 6px 0; padding-left: 20px; }
+  .decision .spec {
+    background: var(--accent-soft); border-radius: 6px;
+    padding: 8px 12px; font-size: 13.5px; margin-top: 8px;
+  }
+  .decision .spec::before { content: "追加で必要な仕様: "; font-weight: 700; color: var(--accent); }
+  .decision .risk {
+    background: var(--danger-soft); border-radius: 6px;
+    padding: 8px 12px; font-size: 13.5px; margin-top: 8px;
+  }
+  .decision .risk::before { content: "リスク: "; font-weight: 700; color: var(--danger); }
+  .callout {
+    background: var(--warn-soft); border: 1px solid #f0dcb8;
+    border-radius: 8px; padding: 12px 16px; font-size: 14px; margin: 14px 0;
+  }
+  .callout b { color: var(--warn); }
+  .callout.blue { background: var(--accent-soft); border-color: #c6def5; }
+  .callout.blue b { color: var(--accent); }
+  ol.openq { counter-reset: q; list-style: none; padding: 0; margin: 16px 0 0; }
+  ol.openq li {
+    counter-increment: q; background: var(--surface);
+    border: 1px solid var(--line); border-left: 5px solid var(--danger);
+    border-radius: 8px; padding: 13px 16px 13px 56px; margin-bottom: 10px;
+    position: relative; font-size: 14.5px;
+  }
+  ol.openq li::before {
+    content: "Q" counter(q); position: absolute; left: 12px; top: 50%;
+    transform: translateY(-50%); background: var(--danger); color: #fff;
+    border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 13px;
+  }
+  ol.diff { counter-reset: d; list-style: none; padding: 0; margin: 16px 0 0; }
+  ol.diff li {
+    counter-increment: d; background: var(--surface);
+    border: 1px solid var(--line); border-radius: 8px;
+    padding: 13px 16px 13px 58px; margin-bottom: 10px; position: relative; font-size: 14.5px;
+  }
+  ol.diff li::before {
+    content: counter(d); position: absolute; left: 14px; top: 50%;
+    transform: translateY(-50%); width: 30px; height: 30px; background: var(--accent);
+    color: #fff; border-radius: 50%; display: flex; align-items: center;
+    justify-content: center; font-weight: 700; font-size: 15px;
+  }
+  .status-ok { color: var(--ok); font-weight: 700; }
+  .status-partial { color: var(--warn); font-weight: 700; }
+  .status-no { color: var(--danger); font-weight: 700; }
+  .note { font-size: 13px; color: var(--sub); }
+  footer { background: #10243d; color: #b9cde2; font-size: 12.5px; padding: 22px 24px; }
+  footer a { color: #7fb5ec; }
+  @media (max-width: 720px) {
+    .tbl-scroll { overflow-x: auto; }
+    table { min-width: 700px; }
+    header h1 { font-size: 20px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="inner">
+    <h1>設計判断の影響分析 — v0.1 レビューへの回答と v0.2 反映案</h1>
+    <div class="meta">
+      <span>前提: <a href="./review-v0.1.html" style="color:#9fd0ff">review-v0.1.html</a>（比較レビュー）</span>
+      <span>受領判断: 7 件</span>
+      <span>作成日: 2026-12-07</span>
+    </div>
+  </div>
+</header>
+
+<nav>
+  <div class="inner">
+    <a href="#summary">判断サマリー</a>
+    <a href="#analysis">各判断の分析</a>
+    <a href="#mapping">レビュー対応表</a>
+    <a href="#diff">v0.2 反映リスト</a>
+    <a href="#open">未回答の質問</a>
+  </div>
+</nav>
+
+<main>
+
+<div class="callout" style="border-color:#c6def5;background:#e8f2fc">
+  <b style="color:#0b6bcb">更新 (2026-12-07):</b> Q1〜Q6 に回答があり、v0.2 方向性が確定しました。
+  <a href="./v0.2-event-driven.html" style="color:#0b6bcb;font-weight:700">v0.2-event-driven.html</a>（イベント駆動 + float許容 + アクティブスタンバイ + フローチャート）を参照。
+</div>
+
+<section id="summary">
+  <h2>判断サマリー</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead>
+      <tr><th>#</th><th>判断</th><th>種別</th><th>対応するレビュー指摘</th><th>影響度</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="center">D1</td>
+        <td><strong>分数で計算し、一定条件で丸め込む</strong></td>
+        <td><span class="badge b-new">新判断</span></td>
+        <td>2.1 決定性への<strong>回答</strong></td>
+        <td><span class="badge b-danger">大</span>全演算・全データ型に波及</td>
+      </tr>
+      <tr>
+        <td class="center">D2</td>
+        <td><strong>空間分割のサイズは動的にする</strong></td>
+        <td><span class="badge b-info">再確認</span></td>
+        <td>v0.1 §3.2 と同一</td>
+        <td><span class="badge b-warn">中</span>可変サイズの空間インデックスが追加課題</td>
+      </tr>
+      <tr>
+        <td class="center">D3</td>
+        <td><strong>Chunk を管理するサーバーが計算する</strong></td>
+        <td><span class="badge b-info">再確認</span></td>
+        <td>v0.1 §3.1 所有権と同一</td>
+        <td><span class="badge b-warn">中</span>Region/Chunk 階層の整理が必要</td>
+      </tr>
+      <tr>
+        <td class="center">D4</td>
+        <td><strong>サーバーは自分の計算ログと隣接 Chunk の場所しか持たない</strong></td>
+        <td><span class="badge b-new">新判断</span></td>
+        <td>状態最小化。<strong>レビュー矛盾#4（イベントソーシング）を解消</strong></td>
+        <td><span class="badge b-danger">大</span>URI解決・障害時復旧の設計が要る</td>
+      </tr>
+      <tr>
+        <td class="center">D5</td>
+        <td><strong>ゲームそのものではなく基盤</strong></td>
+        <td><span class="badge b-info">再確認</span></td>
+        <td>v0.1 §定位 と同一（矛盾#5 の回答）</td>
+        <td><span class="badge b-warn">小</span>README の書き換えで完了</td>
+      </tr>
+      <tr>
+        <td class="center">D6</td>
+        <td><strong>結果整合</strong></td>
+        <td><span class="badge b-new">新判断</span></td>
+        <td>一貫性モデルの宣言。<strong>定義の明文化が必要</strong></td>
+        <td><span class="badge b-warn">中</span>何が「整合」なのかを規定する</td>
+      </tr>
+      <tr>
+        <td class="center">D7</td>
+        <td><strong>Tick はない</strong></td>
+        <td><span class="badge b-danger">大幅変更</span></td>
+        <td>v0.1 §4.2・§5.2・§5.3・§8・§11 の前提を覆す</td>
+        <td><span class="badge b-danger">最大</span>時間モデルの定義が必須</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="callout blue">
+    <b>総括:</b> D1 + D4 + D6 はセットで一つの設計思想を成します —
+    <strong>「決定的な計算ログ（分数演算）のみが状態であり、それを再計算すれば結果が必ず一致する」</strong>。
+    これは既存仕様の「イベントソーシング」とも整合し、レビュー矛盾#4 を解消する良い方向です。
+    最大の変更は <strong>D7（Tick なし）</strong>で、v0.1 の多数の章から前提を外すため、時間モデルの再定義が v0.2 の中心作業になります。
+  </div>
+</section>
+
+<section id="analysis">
+  <h2>各判断の分析</h2>
+
+  <div class="decision">
+    <h4><span class="badge b-new">D1</span>分数で計算、一定条件で丸め込む</h4>
+    <div class="quote">「分数で計算一定条件で丸め込む」→ 決定性（レビュー 2.1）への回答</div>
+    <p><strong>解決すること:</strong> 正確な分数演算は結合・交換が成り立つため、<strong>実行順序やノード構成に依存せず同一結果</strong>になります（D6「結果整合」の技術的根拠）。浮動小数点特有のオーダー依存・平台差が消えます。</p>
+    <p><strong>ただし「一定条件で丸め込む」が仕様化されないと、決定性は丸めの瞬間に崩れます。</strong>丸めが演算ごとに発生すると、計算の順序（並列実行のスケジュール）によって結果が変わってしまいます。</p>
+    <div class="spec">
+      <ul>
+        <li><strong>丸めは「定義されたスコープの終わり」で一回だけ</strong>（例: 全力の合計が正確な分数で完了してから位置更新直前に丸め）。スコープ内で正確演算を続ける限り、順序非依存が保てる</li>
+        <li>分数の表現幅（例: 分子・分母 i128 / 多倍長）と、<strong>オーバーフロー時の挙動（丸めの一種と定義する: 飽和? 切り捨て?）</strong></li>
+        <li>丸めモードの固定（切り捨て / 最近傍 / ties-to-even 等）— プラットフォーム非依存に一語で決める</li>
+        <li>分母の上限（閾値超で約分・丸め）— 「一定条件」の正体</li>
+      </ul>
+    </div>
+    <div class="risk">
+      性能。分数演算は f64 に比べ一桁以上遅く、100万 Entity の現実性が未検証です。<strong>Phase 0 の最初にベンチマークを取るべき</strong>です（f64 比で何倍か → スコープ判定の根拠にする）。
+      また WGSL/GPU は多倍長分数をサポートしないため、<strong>物理計算は CPU (Rayon) 固定・GPU はレンダリングのみ</strong>という v0.1 の構成を維持することになります（GPU 物理は事実上断念）。
+      実装上の現実的な近道: <strong>「分母が 2 の冪の分数」＝固定小数点整数演算</strong>も同じ枠組みとして許容するかを決めておくと、性能と決定性の両立が容易です。
+    </div>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-info">D2</span>空間分割のサイズは動的にする</h4>
+    <div class="quote">「空間分割のサイズは動的にする」→ v0.1 §3.2（動的空間分割）の再確認</div>
+    <p>v0.1 の「負荷に応じた分割・統合・移譲」と同一方針です。レビューで問題にしていない良案です。追加の考慮点は 2 つ:</p>
+    <div class="spec">
+      <ul>
+        <li><strong>可変サイズに対応する空間インデックス</strong> — 固定グリッドだと分割・統合のたびに全再構築。階層構造（オクトリー）か、可変セル対応のインデックスが必要</li>
+        <li>分割・統合のヒステリシスとクールダウン（v0.1 記載どおり維持）</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-info">D3</span>Chunk を管理するサーバーが計算する</h4>
+    <div class="quote">「Chunkを管理するサーバーが計算する」→ single-writer モデルの確認</div>
+    <p>v0.1 §3.1「各 Region には書き込み権限を持つノードが一つ」と同一です。<strong>計算責任と所有権が一致する</strong>ため、二重計算の防止（レビュー 2.2 の一部）が構造的に実現されます。Ghost は読み取り専用で、計算は一切しません。</p>
+    <div class="spec">
+      <strong>Region / Chunk の階層をどうするか</strong> — 「Chunk が所有と計算の単位」であれば、Region は「1 ノードが持つ Chunk の集合」という集計概念に格下げ（負荷統計・表示用）か、階層ごと削るかを v0.2 で決める。v0.1 の「Region の分割・統合・移譲」表記は「Chunk の分割・統合・移譲」に統一される可能性が高いです。
+    </div>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-new">D4</span>自分の計算ログと隣接 Chunk の場所しか持たない</h4>
+    <div class="quote">「サーバーは自分のチャンクの計算ログと隣接するチャンクの場所しか持たない」</div>
+    <p><strong>良い点:</strong></p>
+    <ul>
+      <li><strong>状態 = 計算ログ</strong>。ログの再生で状態が再現される = 事実上のイベントソーシング。<strong>レビュー矛盾#4（既存仕様との正面衝突）がこの判断で解消します</strong></li>
+      <li>状態最小化により、ノードの役割が単純化（計算 + ログ保持 + 隣接リンク）。v0.1 の Data Store / Scheduler / Cluster Manager の肥大化を防げる</li>
+      <li>ログは D1（分数）と相性が良く、<strong>「同じログを再生すれば必ず同じ結果」＝結果整合の実現手段</strong>になる</li>
+    </ul>
+    <p><strong>このままでは足りないもの（設計が必要）:</strong></p>
+    <div class="spec">
+      <ul>
+        <li><strong>URI 解決の経路</strong> — 全体の所有権目録を持たないため、<code>krapition://…/entity/xxx</code> は<strong>隣接リンクを辿るルーティング</strong>（どのノードから始めれば到達するか）か、導入時のエントリポイントが必要</li>
+        <li><strong>所有権の一意性の担保</strong> — v0.1 §6 は「クォーラム / Raft」でしたが、「ログと隣接場所しか持たない」と矛盾します。<strong>Raft をメンバーシップ（誰が生きているか）だけに限定し、所有権は「メンバーシップ + 空間位置から決定的に導出し、ログに記録する」</strong>形への整理を提案します</li>
+        <li><strong>障害時のログ消失</strong> — 自分のログしか持たない = 単一コピー。ノード障害で Chunk が消えます（v0.1 の耐障害性原則・「Region 単位のレプリケーション」と矛盾）。<strong>最低限、隣接ノードにログだけをレプリカ保存する</strong>（場所情報ではなく本体）ことを推奨</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-info">D5</span>ゲームそのものではなく基盤</h4>
+    <div class="quote">「ゲームそのものではなく基盤」→ v0.1 §定位の再確認</div>
+    <p>v0.1 と同一。レビュー矛盾#5（README「ゲームエンジン」表記）への回答です。<strong>対応は README のタイトル・概要の書き換えのみ</strong>で完了します。</p>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-new">D6</span>結果整合</h4>
+    <div class="quote">「結果整合」— 一貫性モデルの宣言</div>
+    <p>「状態をリアルタイムで強く一致させる（強一貫性）」ではなく、<strong>「計算結果が一致する」ことを保証する</strong>方針と読めます。D1（分数）+ D4（ログ再生）の組み合わせと整合的です。ただし v0.2 で定義を明文化してください。少なくとも次の 2 層を分けて書くことを推奨します:</p>
+    <div class="spec">
+      <ul>
+        <li><strong>再現性</strong>: 同じログをどのノード・どのタイミングで再生しても、同一の結果になる（D1 が担保）</li>
+        <li><strong>境界の合意</strong>: 隣接 Chunk 間の相互作用について、双方の計算結果が収束する（同期が遅れた場合にどう収束させるか — 近似を許容するか、再計算で合わせるか）</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="decision">
+    <h4><span class="badge b-danger">D7</span>Tick はない</h4>
+    <div class="quote">「tickはない」— v0.1 の前提を覆す最大の変更</div>
+    <p>v0.1 から <strong>以下がすべて無効化・改訂されます:</strong></p>
+    <div class="tbl-scroll">
+    <table>
+      <thead><tr><th>v0.1 の該当箇所</th><th>内容</th><th>改訂方針（案）</th></tr></thead>
+      <tbody>
+        <tr><td>§4.2 Physics Tick</td><td>60Hz 固定ステップ・8 段パイプライン</td><td>各 Chunk のローカルな計算進行に置き換え（下記）</td></tr>
+        <tr><td>§5.2 Entity Migration</td><td>「指定された Tick境界で更新停止」</td><td><strong>ログのコミット位置（シーケンス番号）</strong>を同期点にする</td></tr>
+        <tr><td>§5.3 Tick 同期方式</td><td>Global Barrier / Neighbor Sync</td><td>バリアなしの非同期交換に。<strong>レビュー 2.3（パーティション）の論点がさらに重くなる</strong></td></tr>
+        <tr><td>§5.1 Ghost Entity</td><td>Tick番号を保持</td><td>ログシーケンス番号に置換</td></tr>
+        <tr><td>§8 Event</td><td><code>tick: u64</code> フィールド</td><td>論理時刻（イベント時刻）またはログ番号に置換</td></tr>
+        <tr><td>§11 Demo UI</td><td>「TICK 12.4ms」表示</td><td>スループット（events/s）・遅延・処理中 Chunk 数等に変更</td></tr>
+        <tr><td>§14 性能目標</td><td>Physics Tick 30〜60Hz</td><td>指標の再定義（「1秒あたりの処理イベント数」「境界交換遅延」など）</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p><strong>ただし「Tick がない」ままでは、時間そのものが定義されません。</strong>物理シミュレーションは時間の進行が本質なので、次のどちらか（または別の方式）を v0.2 で明示する必要があります:</p>
+    <div class="spec">
+      <ul>
+        <li><strong>案 A: イベント駆動（離散イベントシミュレーション）</strong> — シミュレーション時間はイベントの時刻（分数なので厳密に比較可能）で進む。イベントを (時刻, ID) で決定的に並べ替えれば完全な再現性。<strong>D1 + D4 + イベント駆動の原則と最も整合的</strong>です。ただし連続的な自由飛行（重力下の粒子）はイベント化しにくく、Chunk 内の局所ステップは残ります</li>
+        <li><strong>案 B: 全局同期なしのローカルステップ</strong> — 各 Chunk が自分の速度で時間進行し、境界は非同期で交換。実装は最も簡単だが、隣接 Chunk 間の<strong>時間のずれ（スキュー）</strong>が発生し、D6「結果整合」の境界合意の設計が要る</li>
+      </ul>
+    </div>
+    <div class="risk">
+      描画は 60FPS 固定で問題ありません（v0.1 §4.3 の「物理と描画の分離」は維持可）。ただし<strong>クライアントが補間するための「2 つの状態」の受け取り方が不定期イベントになると、補間の仕組み（受信間隔の正規化）が新たに必要</strong>です。
+    </div>
+  </div>
+</section>
+
+<section id="mapping">
+  <h2>レビュー指摘との対応表</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead>
+      <tr><th>レビューの指摘</th><th>今回の回答</th><th>状態</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>2.1 決定性</strong>の方針を明記せよ</td><td>D1 分数演算 + 条件付き丸め（ただし丸め条件の仕様化が前提）</td><td class="center"><span class="status-partial">条件付き解消</span></td></tr>
+      <tr><td><strong>2.2 壊れた図</strong>と境界衝突の同期点</td><td>Tick が無くなったため「Tick 境界」→「ログコミット位置」に置換して再定義</td><td class="center"><span class="status-no">未（要再設計）</span></td></tr>
+      <tr><td><strong>2.3 パーティション</strong>時の挙動</td><td>回答なし。Tick が無くなったことで<b>より重要になる</b></td><td class="center"><span class="status-no">未回答</span></td></tr>
+      <tr><td><strong>2.4 Raft とマスターレス</strong>の用語整理</td><td>D4「状態最小化」と矛盾するため、整理案を提示（メンバーシップのみ Raft）</td><td class="center"><span class="status-partial">要判断</span></td></tr>
+      <tr><td><strong>2.5 メモリ試算表</strong>の修正・「数兆規模」再定義</td><td>回答なし</td><td class="center"><span class="status-no">未回答</span></td></tr>
+      <tr><td><strong>2.6 未定義項目</strong>（描画配信・入力経路・座標系など）</td><td>D7 により描画配信の設計がさらに必要に</td><td class="center"><span class="status-no">未回答</span></td></tr>
+      <tr><td><strong>矛盾#4 イベントソーシング</strong></td><td>D4「状態 = 計算ログ」で<strong>解消</strong>（既存仕様と整合）</td><td class="center"><span class="status-ok">解消</span></td></tr>
+      <tr><td><strong>矛盾#5 ゲーム vs 基盤</strong></td><td>D5 で回答</td><td class="center"><span class="status-ok">解消</span></td></tr>
+      <tr><td><strong>矛盾#1〜3</strong>（URI / シャーディング / サーバー分割）</td><td>D2・D3 が v0.1 方針を再確認（既存 docs の書き換え自体は未着手）</td><td class="center"><span class="status-partial">方向は確定・反映未</span></td></tr>
+      <tr><td><strong>§3 スケジュール</strong>（Phase 2〜3 が最難所）</td><td>D7 により同期処理は単純化の方向。ただし時間モデル再設計が新規工数</td><td class="center"><span class="status-partial">要再見積り</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="diff">
+  <h2>v0.2 への反映リスト</h2>
+  <ol class="diff">
+    <li><strong>時間モデルの章を新設</strong>（D7）— 「Tick なし」をどう実現するか（案 A イベント駆動 / 案 B ローカルステップ）を選び、シミュレーション時間・同期点・UI 指標を再定義する。<strong>v0.2 の中心作業</strong></li>
+    <li><strong>計算モデルの章を新設</strong>（D1）— 分数の表現幅、丸め条件・丸めモード・オーバーフローの定義、f64 比ベンチマーク結果。GPU 物理の断念を明記</li>
+    <li><strong>§5.2 移譲プロトコルを再定義</strong> — 「Tick 境界」→「ログコミット位置」。壊れた図の作直し</li>
+    <li><strong>§7 データモデルを改訂</strong>（D4）— 状態 = 計算ログ。URI 解決ルーティング、所有権の決定的導出 + Raft（メンバーシップのみ）への整理、ログレプリカの方針</li>
+    <li><strong>§8 結果整合の定義を明文化</strong>（D6）— 再現性 / 境界合意の 2 層に分けて規定</li>
+    <li><strong>§3 空間分割を Chunk 基準に統一</strong>（D2・D3）— 可変サイズの空間インデックス、Region 階層の格下げまたは削除</li>
+    <li><strong>README 書き換え</strong>（D5・矛盾#5）— 「基盤」への定位、システム構成・性能要件の更新</li>
+    <li><strong>既存ドキュメント矛盾#1〜4 の反映</strong> — security-requirements §4 の改訂を含む（今回未回答の 2.4・2.5 も同時に）</li>
+  </ol>
+</section>
+
+<section id="open">
+  <h2>未回答の質問</h2>
+  <p class="note">今回の 7 判断では決着しなかった項目です。特に Q1・Q2 は v0.2 執筆の前に必要です。</p>
+  <ol class="openq">
+    <li><strong>Q1: 「Tick なし」の時間モデルはどれか — 案 A（イベント駆動）か案 B（ローカルステップ）か。</strong>決定すると §4.2・§5 の書き方が決まる</li>
+    <li><strong>Q2: 丸めの「一定条件」の具体 —</strong> 分母の上限は? 丸めモードは? オーバーフロー時は?（これが崩れると D1・D6 が同時に崩れる）</li>
+    <li><strong>Q3: ログのレプリカは作るか —</strong> 作らないならノード障害で Chunk 消失（耐障害性原則と矛盾）。作るなら「隣接に場所しか持たない」との整合をどう取るか</li>
+    <li><strong>Q4: パーティション（ネットワーク分断）時にどうするか —</strong> Tick バリアが無くなった今、この論点はさらに重要</li>
+    <li><strong>Q5: 「数兆規模」の目標を維持するか —</strong> メモリ試算（1兆 = 64TB）は未回答。既存 README の要件との関係を決める</li>
+    <li><strong>Q6: クライアントへの状態配信の単位</strong> — ログ差分? 間引いたスナップショット? 帯域設計に直結</li>
+    <li><strong>Q7: コンテスト版スコープ</strong>（Phase 4 削除可否・P1〜P3 全削除の確認）— スケジュール判断に必要</li>
+  </ol>
+</section>
+
+</main>
+
+<footer>
+  <div class="inner">
+    Krapition / 設計判断の影響分析 — 前提ドキュメント: <a href="./review-v0.1.html">review-v0.1.html</a>。本ファイルは記録用で、docs/*.md への反映は未実施です。
+  </div>
+</footer>
+
+</body>
+</html>

@@ -141,6 +141,9 @@ impl World {
     pub fn col_vel(&self) -> &[[f32; 3]] {
         &self.vel
     }
+    pub fn col_vel_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.vel
+    }
     pub fn col_inv_mass(&self) -> &[f32] {
         &self.inv_mass
     }

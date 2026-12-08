@@ -466,6 +466,7 @@ impl Node {
         let res = TcpStream::connect(&addr).await;
         self.dialing.lock().await.remove(&addr);
         let Ok(stream) = res else { return };
+        let _ = stream.set_nodelay(true);
         // Say hello immediately so the peer learns our id.
         let hello = Message::Heartbeat {
             source: self.id.0,
@@ -488,6 +489,7 @@ impl Node {
     /// (the dialer's hello), then pump both directions. Duplicate
     /// connections for a known peer are closed; first wins.
     async fn register_connection(self: Arc<Self>, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
         let first = match tokio::time::timeout(
             Duration::from_secs(5),

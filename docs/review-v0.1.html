@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Krapition 設計書 v0.1 × 既存仕様 比較レビュー</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --ink: #1a1d21;
+    --sub: #5c6570;
+    --line: #e3e7eb;
+    --accent: #0b6bcb;
+    --accent-soft: #e8f2fc;
+    --danger: #c62828;
+    --danger-soft: #fdecec;
+    --warn: #b26a00;
+    --warn-soft: #fff4e5;
+    --ok: #2e7d32;
+    --ok-soft: #e9f5ea;
+    --code-bg: #f0f2f5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, system-ui, sans-serif;
+    font-size: 15px;
+    line-height: 1.75;
+  }
+  header {
+    background: linear-gradient(135deg, #10243d 0%, #143a5e 60%, #0b6bcb 140%);
+    color: #fff;
+    padding: 44px 24px 36px;
+  }
+  header .inner, main, footer .inner {
+    max-width: 980px;
+    margin: 0 auto;
+  }
+  header h1 { margin: 0 0 8px; font-size: 27px; letter-spacing: .02em; }
+  header .meta { color: #b9cde2; font-size: 13px; }
+  header .meta span + span::before { content: " ・ "; }
+  nav {
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    box-shadow: 0 1px 4px rgba(0,0,0,.05);
+  }
+  nav .inner {
+    max-width: 980px;
+    margin: 0 auto;
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    padding: 0 12px;
+  }
+  nav a {
+    flex: none;
+    padding: 12px 12px;
+    font-size: 13.5px;
+    color: var(--sub);
+    text-decoration: none;
+    border-bottom: 3px solid transparent;
+  }
+  nav a:hover { color: var(--accent); border-bottom-color: var(--accent-soft); }
+  main { padding: 32px 24px 48px; }
+  section { margin-bottom: 44px; scroll-margin-top: 64px; }
+  h2 {
+    font-size: 21px;
+    margin: 0 0 16px;
+    padding-left: 12px;
+    border-left: 5px solid var(--accent);
+    line-height: 1.4;
+  }
+  h3 { font-size: 16.5px; margin: 26px 0 10px; }
+  p { margin: 10px 0; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 20px 22px;
+    box-shadow: 0 1px 3px rgba(16,36,61,.05);
+  }
+  .verdict {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-left: 5px solid var(--accent);
+    border-radius: 10px;
+    padding: 18px 22px;
+    box-shadow: 0 1px 3px rgba(16,36,61,.05);
+  }
+  .verdict strong { color: var(--accent); }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--surface);
+    font-size: 13.5px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th, td {
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+    text-align: left;
+    vertical-align: top;
+  }
+  th { background: #eef1f4; font-weight: 600; color: #333a42; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  td.num { color: var(--accent); font-weight: 700; text-align: center; white-space: nowrap; }
+  code {
+    background: var(--code-bg);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 999px;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .b-danger { background: var(--danger-soft); color: var(--danger); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-info { background: var(--accent-soft); color: var(--accent); }
+  .risk {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px 20px;
+    margin-bottom: 14px;
+  }
+  .risk h4 { margin: 0 0 6px; font-size: 15.5px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+  .risk p { margin: 6px 0; font-size: 14px; }
+  .risk .rec { background: var(--accent-soft); border-radius: 6px; padding: 8px 12px; font-size: 13.5px; margin-top: 8px; }
+  .risk .rec::before { content: "推奨: "; font-weight: 700; color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+  .chip {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border: 1px solid #cbe8cd;
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  ol.priority { counter-reset: p; list-style: none; padding: 0; margin: 16px 0 0; }
+  ol.priority li {
+    counter-increment: p;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 13px 16px 13px 58px;
+    margin-bottom: 10px;
+    position: relative;
+    font-size: 14.5px;
+  }
+  ol.priority li::before {
+    content: counter(p);
+    position: absolute;
+    left: 14px; top: 50%;
+    transform: translateY(-50%);
+    width: 30px; height: 30px;
+    background: var(--accent);
+    color: #fff;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 15px;
+  }
+  ol.scope { padding-left: 22px; }
+  ol.scope li { margin-bottom: 8px; }
+  .timeline {
+    display: flex;
+    gap: 6px;
+    margin: 16px 0 6px;
+    flex-wrap: wrap;
+  }
+  .phase {
+    flex: 1 1 110px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    font-size: 12px;
+    text-align: center;
+  }
+  .phase b { display: block; font-size: 13px; }
+  .phase.crit { background: var(--danger-soft); border-color: #f3c6c6; }
+  .phase.cut { opacity: .6; }
+  .note { font-size: 13px; color: var(--sub); }
+  .callout {
+    background: var(--warn-soft);
+    border: 1px solid #f0dcb8;
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 14px;
+    margin: 14px 0;
+  }
+  .callout b { color: var(--warn); }
+  footer {
+    background: #10243d;
+    color: #b9cde2;
+    font-size: 12.5px;
+    padding: 22px 24px;
+  }
+  @media (max-width: 720px) {
+    .tbl-scroll { overflow-x: auto; }
+    table { min-width: 720px; }
+    header h1 { font-size: 21px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="inner">
+    <h1>Krapition 設計書 v0.1 × 既存仕様 比較レビュー</h1>
+    <div class="meta">
+      <span>対象: README.md / architecture.md / physics-engine.md / security-requirements.md</span>
+      <span>作成日: 2026-12-07</span>
+      <span>ステータス: レビュー完了・未反映</span>
+    </div>
+  </div>
+</header>
+
+<nav>
+  <div class="inner">
+    <a href="#summary">総評</a>
+    <a href="#conflicts">1. 既存仕様との矛盾</a>
+    <a href="#risks">2. 技術的リスク</a>
+    <a href="#schedule">3. スケジュール</a>
+    <a href="#priority">4. v0.2 優先順位</a>
+  </div>
+</nav>
+
+<main>
+
+<div class="callout" style="border-color:#c6def5;background:#e8f2fc">
+  <b style="color:#0b6bcb">更新 (2026-12-07):</b> 設計判断 7 件（分数演算・動的分割・Chunk 所有者が計算・状態最小化・基盤定位・結果整合・<b>Tick なし</b>）が回答として受領されました。
+  影響分析と v0.2 反映案は <a href="./design-decisions.html" style="color:#0b6bcb;font-weight:700">design-decisions.html</a> を参照。
+</div>
+
+<section id="summary">
+  <h2>総評</h2>
+  <div class="verdict">
+    <p>v0.1 は既存仕様の根本的な弱点（<code>AoS</code> + <code>RwLock&lt;HashMap&gt;</code> + シリアライズ前提の物理ループ、URI ハッシュ分散が空間性を持たず衝突判定が全ノード跨りになる点）を<strong>正しく指摘</strongしており、方向性は妥当です。</p>
+    <p>マスターレス・TCP/UDP・URI・Rust という<strong>継承軸は既存と整合</strong>します。一方で、<strong>既存ドキュメントが v0.1 の前提と正面から矛盾する箇所が 5 か所</strong>、また v0.1 自体に<strong>未定義のまま残っている難所が数個</strong>あります。</p>
+    <p>特に <strong>決定性・境界衝突の正確性・スケジュール</strong>の 3 点は、コンテスト提出に直結します。</p>
+  </div>
+</section>
+
+<section id="conflicts">
+  <h2>1. 既存仕様との矛盾（リポジトリ反映時に要修正）</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead>
+      <tr><th>#</th><th>項目</th><th>既存仕様</th><th>v0.1</th><th>対応</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="num">1</td>
+        <td><strong>URI の意味</strong></td>
+        <td>保存先ホストを含む（<code>extract_host_from_uri</code>）。セキュリティは <code>allowed_hosts</code> によるホスト検証が核</td>
+        <td>論理識別子。所有ノードは別解決</td>
+        <td><span class="badge b-danger">要書き直し</span>§16 に明記済みだが、<strong>security-requirements.md §4（URI検証・URI暗号化・マルチホスト認証）は前提崩壊で全面改訂が必要</strong>。ホスト検証は「ノード資格証明の検証」に読み替えるか削除</td>
+      </tr>
+      <tr>
+        <td class="num">2</td>
+        <td><strong>シャーディング</strong></td>
+        <td>URI ハッシュ DHT（<code>TrillionScaleObjectManager</code>）</td>
+        <td>空間分割（Region/Chunk）</td>
+        <td><span class="badge b-warn">明記済み・要反映</span>§16 明記済み。architecture §3.1・§3.2 のコードは無効化対象</td>
+      </tr>
+      <tr>
+        <td class="num">3</td>
+        <td><strong>サーバー分割</strong></td>
+        <td>機能別マイクロサービス（データストア / イベントストリーム / エンドポイント）</td>
+        <td>計算系は同一プロセス</td>
+        <td><span class="badge b-warn">要反映</span>§16 明記済み。<strong>README「システム構成」節は未更新のまま残っている</strong></td>
+      </tr>
+      <tr>
+        <td class="num">4</td>
+        <td><strong>イベント管理</strong></td>
+        <td>イベントソーシング + CQRS、URI 連結（前/次のURI）のグローバルな数珠つなぎ</td>
+        <td>Region 単位ログ、全世界連番なし、状態ストリームと分離</td>
+        <td><span class="badge b-danger">用語矛盾</span>「イベントソーシング」（状態をイベントから再構築）と正面から衝突。architecture §1.2・§3.3 の記述を更新</td>
+      </tr>
+      <tr>
+        <td class="num">5</td>
+        <td><strong>定位</strong></td>
+        <td>README タイトル「分散型物理シミュレーション<strong>ゲームエンジン</strong>」</td>
+        <td>「ゲームそのものではなく<strong>基盤</strong>」</td>
+        <td><span class="badge b-warn">要反映</span>README のタイトル・概要の書き換え</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3><span class="badge b-ok">継承 OK</span>既存と整合するもの</h3>
+  <div class="chips">
+    <span class="chip">マスターレス（physics-engine §1.2 に明記あり）</span>
+    <span class="chip">TCP/UDP 通信</span>
+    <span class="chip">Rust 実装</span>
+    <span class="chip">60FPS / 低レイテンシ</span>
+    <span class="chip">イベント駆動</span>
+  </div>
+
+  <h3><span class="badge b-warn">見落とされがちな既存要件</span></h3>
+  <ul>
+    <li>既存 physics-engine.md は<strong>音響に大きな章割き</strong>（音響衝突・ドップラー・音響材質）。v0.1 は P3 + <code>AudioEmitted</code> イベント1種に格下げ。<strong>方針転換として明示しないと「仕様が消えた」</strong>ように見える</li>
+    <li>既存 §3.1 の <code>PhysicsPhenomenon</code> にある<strong>電磁気・熱現象</strong>が v0.1 の優先度表に一切無い。削るなら削ると言明を</li>
+    <li>既存の「マップノードは南北東西の最寄りノードURIを持つ」構造は v0.1 の<strong>隣接 Region グラフに対応する</strong>。継承関係を一文書くと整合が取れる</li>
+  </ul>
+</section>
+
+<section id="risks">
+  <h2>2. v0.1 内部の技術的リスク・未定義事項</h2>
+
+  <div class="risk">
+    <h4><span class="badge b-danger">最重要</span>2.1 決定性（既存にも記述なし）</h4>
+    <p>分散物理で最も難しい論点が「異なるノード間・CPU/GPU 間で同じ結果になるか」で、v0.1 は「別途検証」と一句逃げています。衝突対の列挙順・浮動小数点の積順がノード構成に依存すると、Ghost 同期のたびに微差が増幅され、<strong>境界で Entity が振動・分裂</strong>します。</p>
+    <div class="rec">方針（完全決定性を捨てる / 順序正規化して近似決定性 / 固定小数点）を <strong>v0.2 で明記</strong>しないと、Phase 3 で発覚したときに設計変更になります。</div>
+  </div>
+
+  <div class="risk">
+    <h4><span class="badge b-danger">正確性</span>2.2 境界衝突の正確性</h4>
+    <p>「Entity ID から決定的に担当ノードを選ぶ」は正しい方向ですが、<strong>両ノードの Ghost が同じ Tick の値でなければ判定結果が割れます</strong>。移譲 epoch と組み合わせ、epoch が確定するまで境界判定を保留するプロトコル（5.2 の移譲シーケンスに境界判定を合流させる）の追記が必要です。</p>
+    <div class="rec">図自体が<strong>貼り付け時に壊れています</strong>（mermaid の CSS と「Node BNode A...」が混入）— 修正が必要。</div>
+  </div>
+
+  <div class="risk">
+    <h4><span class="badge b-danger">耐障害性</span>2.3 Tick 同期とパーティション</h4>
+    <p>Neighbor Sync 採用は長期として正しいですが、<strong>パーティション時の挙動（スプリットブレイン、Region 停止の連鎖拡大）が未定義</strong>です。「依存 Region を一時停止して整合性を保つ」は止血としては正しいが、停止が連鎖すると世界全体が止まり得ます。</p>
+    <div class="rec">Global Barrier でもタイムアウト時の挙動は必要。<strong>MVP では Global Barrier 固定</strong>（5.3 の方針とも整合）と明示し、パーティション対策は v0.2 以降と位置づけるのが安全。</div>
+  </div>
+
+  <div class="risk">
+    <h4><span class="badge b-warn">定義曖昧</span>2.4 マスターレスと Raft の用語整理</h4>
+    <p>§6 表の「所有権管理: クォーラムによる合意」と本文の「Raft 等を許容」が併記され、方式が曖昧です。Raft はリーダーを作るためです。</p>
+    <div class="rec"><strong>「マスターレス＝物理計算にマスターがいない / メタデータ管理は Raft を許容」</strong>と定義を明文化（判断自体は正しい）。またクライアント認証・鍵管理・監査は security-requirements.md にあったのに <strong>v0.1 に一切継承されていない</strong> — 「セキュリティ設計」章を v0.2 で追加すべき。</div>
+  </div>
+
+  <div class="risk">
+    <h4><span class="badge b-danger">数値誤り</span>2.5 メモリ試算の表が崩れている</h4>
+    <p>貼り付けた表は列が壊れ、<strong>「64GB / 16GB」がどの Entity 数の値か不明</strong>です。正しくは:</p>
+    <div class="tbl-scroll">
+    <table>
+      <thead><tr><th>Entity 数</th><th>100万</th><th>10億</th><th>1兆</th></tr></thead>
+      <tbody>
+        <tr><td>必要総メモリ（64B/Entity, 4ノード）</td><td>64 MB</td><td>64 GB</td><td><strong>64 TB（16 TB/ノード）</strong></td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>つまり<strong>長期目標「1兆以上」は既存の「数兆規模」とともに、通常のメモリ構成では物理的に不可能</strong>で、v0.1 自身が書いている「休眠・オンデマンド生成・物理LOD」が前提であることを数字で示すべきです。既存 README の「数兆規模」表現は、この試算に基づく要件に書き換えるか、目標から外すかの判断が要ります。</p>
+  </div>
+
+  <div class="risk">
+    <h4><span class="badge b-warn">未定義</span>2.6 その他の未定義トピック</h4>
+    <ul>
+      <li><strong>クライアントへの描画状態配信の中身</strong>: 100万 Entity を UDP で生配信すれば帯域が破綻。何を配るか（Ghost の間引きスナップショットか、Region 単位の差分か）が未記述</li>
+      <li><strong>プレイヤー入力の注入経路</strong>: 「入力と対象 Tick のイベントを取得する」とあるが、入力 → Force の適用先 Region へのルーティングが未定義</li>
+      <li><strong>座標系・単位系、World Origin Rebasing</strong>（位置 f64 + 速度 f32 の構成は妥当だが、原点再設定の話が無い）</li>
+      <li><strong>Scheduler と Region Manager の責務分担</strong>（動的空間分割が実質的な負荷分散で、Scheduler の役割が重複気味）</li>
+      <li><strong>Ghost Entity 数の上限・圧縮</strong>（高密度クラスタが境界に接すると Ghost が表面積比例で爆発し得る）</li>
+      <li><strong>postcard のスキーマ進化</strong>: ヘッダに Protocol Version があるのは良いが、payload の後方互換方針が無い</li>
+    </ul>
+  </div>
+</section>
+
+<section id="schedule">
+  <h2>3. コンテストスケジュールリスク</h2>
+  <div class="card">
+    <p><strong>期限 2027-01-22 まで約 6.5 週間。</strong>Phase 0〜6 のうち <strong>Phase 2〜3（空間分割・通信・境界同期・移譲）が最難所</strong>で、ここに全工数が吸い込まれます。</p>
+    <div class="timeline">
+      <div class="phase"><b>Phase 0</b>ECS・単一ノード</div>
+      <div class="phase"><b>Phase 1</b>粒子・GPU描画</div>
+      <div class="phase crit"><b>Phase 2</b>空間分割・通信</div>
+      <div class="phase crit"><b>Phase 3</b>境界同期・移譲</div>
+      <div class="phase cut"><b>Phase 4</b>動的負荷分散</div>
+      <div class="phase"><b>Phase 5</b>計測・可視化</div>
+      <div class="phase"><b>Phase 6</b>デモ・提出資料</div>
+    </div>
+    <p class="note">赤 = 最難所 / 薄色 = 削除候補</p>
+
+    <div class="callout">
+      <b>推奨:</b> コンテスト版は以下を<strong>明示的にスコープ外/固定</strong>にすることを v0.2 に書く —
+      <ol class="scope">
+        <li><strong>Tick 同期は Global Barrier 固定</strong>（2〜4ノードならボトルネックにならない。Neighbor Sync はデモ動画の「将来」章で説明）</li>
+        <li><strong>Phase 4（動的負荷分散）は削除可</strong>。手動参加・固定 Region 割当で十分「分散」を実証できる</li>
+        <li><strong>決定性は捨てる</strong>（境界の微差は許容・観測可能にする）。完全決定性の追求はスケジュールを壊す</li>
+        <li><strong>P1 以降（万有引力・流体・剛体・音響）は一切実装しない</strong> — 既存ドキュメントの音響・電磁気・熱の記述は「将来の拡張」として退避</li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section id="priority">
+  <h2>4. v0.2 への推奨優先順位</h2>
+  <ol class="priority">
+    <li><strong>決定性の方針</strong>を1節に書く（2.1）</li>
+    <li><strong>境界衝突 + 移譲 epoch の統合プロトコル</strong>を定義し、壊れた図を直す（2.2）</li>
+    <li><strong>メモリ試算表を修正</strong>し、既存の「数兆規模」要件を再定義する（2.5）</li>
+    <li><strong>セキュリティ章を追加</strong>（既存 security-requirements からの継承範囲を明示）（2.4）</li>
+    <li><strong>既存ドキュメント 5 か所の矛盾を反映</strong>（§1 表）— README と security-requirements が最優先</li>
+    <li><strong>コンテスト版スコープの明示</strong>（§3）</li>
+  </ol>
+</section>
+
+</main>
+
+<footer>
+  <div class="inner">
+    Krapition / 設計書 v0.1 比較レビュー — 本レビューは未反映です。修正は docs/*.md に対して行い、この HTML は記録として残します。
+  </div>
+</footer>
+
+</body>
+</html>
