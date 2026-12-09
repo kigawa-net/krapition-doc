@@ -1,8 +1,23 @@
 //! Framed TCP transport: `[u32 len][Header 64B][payload]`.
+//!
+//! Streams are type-erased to [`BoxStream`] so plaintext TCP and TLS
+//! share one framing implementation.
 
 use krapition_protocol::{CodecError, Message, decode_frame, encode_frame, max_frame_bytes};
 use std::io;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+
+/// Any bidirectional byte stream (plaintext TCP or TLS).
+pub trait IoStream: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> IoStream for T {}
+pub type BoxStream = Box<dyn IoStream + Unpin + Send>;
+
+pub fn boxed<S>(s: S) -> BoxStream
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    Box::new(s)
+}
 
 #[derive(Debug)]
 pub enum TransportError {
