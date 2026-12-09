@@ -31,6 +31,7 @@ cargo run --release -p krapition-viewer
 
 ```bash
 cargo test --workspace --exclude krapition-viewer   # 全テスト（GPU不要）
+cargo test -p krapition-cluster                     # TLS含むクラスタテスト
 cargo clippy --all-targets                          # 警告ゼロを維持
 cargo run --release -p krapition-physics --example perf  # ブロードフェーズ比較
 ```
@@ -45,18 +46,14 @@ cargo run --release -p krapition-physics --example perf  # ブロードフェー
 
 ## 5. 提出前チェックリスト
 
-- [ ] `cargo test --workspace` が全緑
+- [ ] `cargo test --workspace --exclude krapition-viewer` が全緑
 - [ ] `cargo clippy --all-targets` が警告ゼロ
 - [ ] `cargo run --release -p krapition-demo` で保全則 OK
-- [ ] ブランチ `wt/phase6` を main にマージ（下記）
+- [ ] `cargo test -p krapition-cluster` で TLS テスト（mesh・複製・不正 CA 隔離）OK
 - [ ] 動画・スライドに数値（entity-steps/s、handoff数、テスト数）を反映
 
-## 6. main への統合
+## 6. 統合状態
 
-```bash
-git -C /home/kigawa/dev/kigawa-net/krapition checkout main
-git -C /home/kigawa/dev/kigawa-net/krapition merge wt/phase6 --no-ff -m "Phase 0-6: 分散物理シミュレーション基盤"
-```
-
-統合内容: 10 crates + viewer + demo + 設計ドキュメント一式（`docs/v0.2-design.md` が正本）。
-旧ドキュメント（architecture.md 等）は v0.1 時点の記録として残し、README から v0.2 への移行を案内する。
+- Phase 0-6 は main に統合済み（マージコミット `180f7c8`）
+- TLS（cluster mTLS）は main に統合済み（マージコミット `bc69cde`、記録は `PHASE-TLS.md`）
+- `origin/main` への push 済み。以降の作業は main から分岐する
