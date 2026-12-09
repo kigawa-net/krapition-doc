@@ -4,7 +4,8 @@
 
 use crate::membership::Membership;
 use crate::node_id::NodeId;
-use crate::transport::{TransportError, read_message};
+use crate::transport::{BoxStream, TransportError, boxed, read_message};
+use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
     ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, OwnershipAckPayload,
@@ -84,6 +85,7 @@ pub struct Node {
     dial_cooldown: Mutex<HashMap<String, std::time::Instant>>,
     shutdown: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    tls: Option<TlsState>,
     inbox_tx: mpsc::UnboundedSender<(NodeId, Message)>,
     // Phase 3: spatial bounds, adjacency, ghost stores, handoff acks.
     pub(crate) bounds: Mutex<HashMap<ChunkId, Bounds>>,
@@ -102,6 +104,28 @@ impl Node {
         bootstrap: Vec<String>,
         hb_interval: Duration,
         dead_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, None).await
+    }
+
+    /// Same as [`Node::start`] but wraps every connection in mutual TLS.
+    pub async fn start_tls(
+        listen: &str,
+        bootstrap: Vec<String>,
+        hb_interval: Duration,
+        dead_timeout: Duration,
+        tls: TlsConfig,
+    ) -> Result<Arc<Self>, String> {
+        let state = TlsState::new(&tls).map_err(|e| format!("tls: {e:?}"))?;
+        Ok(Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, Some(state)).await)
+    }
+
+    async fn start_inner(
+        listen: &str,
+        bootstrap: Vec<String>,
+        hb_interval: Duration,
+        dead_timeout: Duration,
+        tls: Option<TlsState>,
     ) -> Arc<Self> {
         let listener = TcpListener::bind(listen).await.expect("bind");
         let advertise_addr = listener.local_addr().expect("local addr").to_string();
@@ -122,6 +146,7 @@ impl Node {
             dial_cooldown: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            tls,
             inbox_tx,
             bounds: Mutex::new(HashMap::new()),
             neighbors: Mutex::new(HashMap::new()),
@@ -155,7 +180,7 @@ impl Node {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
-                    me.clone().register_connection(stream).await;
+                    me.clone().handle_accept(stream).await;
                 }
             });
             node.tasks.lock().await.push(h);
@@ -467,30 +492,45 @@ impl Node {
         self.dialing.lock().await.remove(&addr);
         let Ok(stream) = res else { return };
         let _ = stream.set_nodelay(true);
+        let mut boxed: BoxStream = if let Some(tls) = self.tls.clone() {
+            let name = Self::tls_server_name(&addr);
+            match tls.connector.connect(name, stream).await {
+                Ok(s) => boxed(s),
+                Err(_) => return,
+            }
+        } else {
+            boxed(stream)
+        };
         // Say hello immediately so the peer learns our id.
         let hello = Message::Heartbeat {
             source: self.id.0,
             payload: self.heartbeat_payload().await,
         };
-        let (reader, mut writer) = stream.into_split();
-        if crate::transport::write_message(&mut writer, self.id.0, 0, 0, &hello)
+        if crate::transport::write_message(&mut boxed, self.id.0, 0, 0, &hello)
             .await
             .is_err()
         {
             return;
         }
-        // Reunite halves under register_connection's framing.
-        let reunited = reader.reunite(writer);
-        let Ok(stream) = reunited else { return };
-        self.clone().register_connection(stream).await;
+        self.register_boxed(boxed).await;
+    }
+
+    async fn handle_accept(self: Arc<Self>, stream: TcpStream) {
+        if let Some(tls) = self.tls.clone() {
+            if let Ok(s) = tls.acceptor.accept(stream).await {
+                self.register_boxed(boxed(s)).await
+            }
+        } else {
+            let _ = stream.set_nodelay(true);
+            self.register_boxed(boxed(stream)).await;
+        }
     }
 
     /// Register one socket: identify the peer from its first message
     /// (the dialer's hello), then pump both directions. Duplicate
     /// connections for a known peer are closed; first wins.
-    async fn register_connection(self: Arc<Self>, stream: TcpStream) {
-        let _ = stream.set_nodelay(true);
-        let (mut reader, mut writer) = stream.into_split();
+    async fn register_boxed(self: Arc<Self>, stream: BoxStream) {
+        let (mut reader, mut writer) = tokio::io::split(stream);
         let first = match tokio::time::timeout(
             Duration::from_secs(5),
             read_message(&mut reader),
@@ -541,6 +581,16 @@ impl Node {
         self.tasks.lock().await.push(write_task);
         self.tasks.lock().await.push(read_task);
     }
+
+fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
+    use std::convert::TryFrom;
+    // Strip port: "host:port" -> "host". IPv6 bracketed not expected on loopback.
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    let host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+    rustls::pki_types::ServerName::try_from(host)
+        .map(|n| n.to_owned())
+        .unwrap_or_else(|_| crate::tls::loopback_server_name())
+}
 
     async fn heartbeat_payload(&self) -> HeartbeatPayload {
         let mut known: Vec<PeerHint> = self
@@ -1214,5 +1264,120 @@ mod tests {
         assert_eq!(before.col_vel(), after.col_vel());
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    fn tls_pair() -> (crate::tls::TlsConfig, crate::tls::TlsConfig) {
+        let (ca_cert, ca_key) = crate::tls::generate_cluster_ca().unwrap();
+        let ca_der = crate::tls::ca_der(&ca_cert);
+        let (c1, k1) = crate::tls::issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let (c2, k2) = crate::tls::issue_node_cert(&ca_cert, &ca_key).unwrap();
+        (
+            crate::tls::TlsConfig {
+                ca_der: ca_der.clone(),
+                cert_der: c1,
+                key_der: k1,
+            },
+            crate::tls::TlsConfig {
+                ca_der,
+                cert_der: c2,
+                key_der: k2,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn tls_mesh_forms() {
+        let (ta, tb) = tls_pair();
+        let a = Node::start_tls("127.0.0.1:0", vec![], HB, DEAD, ta)
+            .await
+            .unwrap();
+        let b = Node::start_tls("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD, tb)
+            .await
+            .unwrap();
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "tls a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "tls b sees a",
+        )
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tls_log_replication_matches_state() {
+        let (ta, tb) = tls_pair();
+        let a = Node::start_tls("127.0.0.1:0", vec![], HB, DEAD, ta)
+            .await
+            .unwrap();
+        let b = Node::start_tls("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD, tb)
+            .await
+            .unwrap();
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "tls a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "tls b sees a",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        for (i, t) in [0.2, 0.5, 0.9].iter().enumerate() {
+            active.push_event(force(i as u64 + 1, *t)).unwrap();
+        }
+        active.step_until(1.0).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+
+        a.flush_chunk_to(7, b.my_id()).await.unwrap();
+        wait_for(|| async { b.chunk_seq(7).await == Some(3) }, 3000, "tls b caught up").await;
+        let wa = a.clone_world(7).await.unwrap();
+        let wb = b.clone_world(7).await.unwrap();
+        assert_eq!(wa.col_pos(), wb.col_pos());
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tls_wrong_ca_cannot_mesh() {
+        let (ta, _) = tls_pair();
+        // Rogue node mints its own CA.
+        let (evil_ca, evil_key) = crate::tls::generate_cluster_ca().unwrap();
+        let (ec, ek) = crate::tls::issue_node_cert(&evil_ca, &evil_key).unwrap();
+        let evil = crate::tls::TlsConfig {
+            ca_der: crate::tls::ca_der(&evil_ca),
+            cert_der: ec,
+            key_der: ek,
+        };
+        let a = Node::start_tls("127.0.0.1:0", vec![], HB, DEAD, ta)
+            .await
+            .unwrap();
+        let r = Node::start_tls(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            HB,
+            DEAD,
+            evil,
+        )
+        .await
+        .unwrap();
+        // Handshakes must fail: no peer visibility either way.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!a.alive_peers().await.contains(&r.my_id()));
+        assert!(!r.alive_peers().await.contains(&a.my_id()));
+        a.shutdown().await;
+        r.shutdown().await;
     }
 }

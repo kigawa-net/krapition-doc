@@ -12,3 +12,6 @@ krapition-physics = { path = "../krapition-physics" }
 krapition-protocol = { path = "../krapition-protocol" }
 krapition-region = { path = "../krapition-region" }
 tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "time", "sync", "macros", "io-util"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rcgen = "0.13"

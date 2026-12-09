@@ -10,6 +10,7 @@ pub mod boundary;
 pub mod membership;
 pub mod node;
 pub mod node_id;
+pub mod tls;
 pub mod transport;
 
 pub use boundary::Neighbor;
