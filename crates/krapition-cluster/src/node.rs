@@ -33,6 +33,17 @@ pub(crate) enum Role {
     Frozen { snapshot: Snapshot, epoch: u64 },
 }
 
+/// v0.2 §6 / v0.3-3: periodic snapshot cadence — an Active chunk takes a
+/// fresh snapshot once it has applied this many log entries past the last
+/// snapshot, then compacts the log to [`COMPACT_KEEP_N`] entries.
+pub const SNAPSHOT_EVERY_N: u64 = 1000;
+/// Log entries retained on the Active side after compaction.
+pub const COMPACT_KEEP_N: usize = 1000;
+/// v0.3-4: default failure-detection timing. Dead timeout is 5x the
+/// heartbeat interval (design §15-4: 3〜5 heartbeat intervals).
+pub const DEFAULT_HB_INTERVAL: Duration = Duration::from_millis(100);
+pub const DEFAULT_DEAD_TIMEOUT: Duration = Duration::from_millis(500);
+
 impl Role {
     fn epoch(&self) -> u64 {
         match self {
@@ -92,6 +103,10 @@ pub struct Node {
     pub(crate) neighbors: Mutex<HashMap<ChunkId, Vec<crate::boundary::Neighbor>>>,
     pub(crate) ghosts: Mutex<HashMap<(ChunkId, ChunkId), Vec<krapition_protocol::GhostEntity>>>,
     pub(crate) pending_handoffs: Mutex<HashMap<(ChunkId, u128), oneshot::Sender<bool>>>,
+    /// Latest periodic snapshot per active chunk (v0.2 §6). Refreshed every
+    /// [`SNAPSHOT_EVERY_N`] applied events by [`Node::step_chunk_until`];
+    /// served to lagging standbys that outran the compacted log.
+    snap_cache: Mutex<HashMap<ChunkId, Snapshot>>,
     msg_sent: Mutex<[u64; 12]>,
     msg_recv: Mutex<[u64; 12]>,
 }
@@ -152,6 +167,7 @@ impl Node {
             neighbors: Mutex::new(HashMap::new()),
             ghosts: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
+            snap_cache: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; 12]),
             msg_recv: Mutex::new([0; 12]),
         });
@@ -210,6 +226,12 @@ impl Node {
             });
         }
         node
+    }
+
+    /// Same as [`Node::start`] with the documented default timing
+    /// ([`DEFAULT_HB_INTERVAL`], [`DEFAULT_DEAD_TIMEOUT`]).
+    pub async fn start_default(listen: &str, bootstrap: Vec<String>) -> Arc<Self> {
+        Self::start(listen, bootstrap, DEFAULT_HB_INTERVAL, DEFAULT_DEAD_TIMEOUT).await
     }
 
     pub fn my_id(&self) -> NodeId {
@@ -280,14 +302,41 @@ impl Node {
 
     /// Advance an active chunk's simulation time (test/simulation driver).
     pub async fn step_chunk_until(&self, chunk_id: ChunkId, t: f64) -> Result<(), NodeError> {
-        let mut roles = self.roles.lock().await;
-        match roles.get_mut(&chunk_id) {
-            Some(Role::Active { chunk, .. }) => {
-                chunk.step_until(t).map_err(|e| NodeError::BadTime(e.to_string()))
+        // Read the snapshot cadence point first so the roles lock is never
+        // held while awaiting the cache lock (lock order: cache, then roles).
+        let cached_seq = self
+            .snap_cache
+            .lock()
+            .await
+            .get(&chunk_id)
+            .map(|s| s.seq)
+            .unwrap_or(0);
+        let (result, snap) = {
+            let mut roles = self.roles.lock().await;
+            match roles.get_mut(&chunk_id) {
+                Some(Role::Active { chunk, .. }) => {
+                    let r = chunk
+                        .step_until(t)
+                        .map_err(|e| NodeError::BadTime(e.to_string()));
+                    let snap = if r.is_ok()
+                        && chunk.seq().saturating_sub(cached_seq) >= SNAPSHOT_EVERY_N
+                    {
+                        let s = chunk.snapshot();
+                        chunk.compact_log(COMPACT_KEEP_N);
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    (r, snap)
+                }
+                Some(_) => (Err(NodeError::NotActive(chunk_id)), None),
+                None => (Err(NodeError::NoRole(chunk_id)), None),
             }
-            Some(_) => Err(NodeError::NotActive(chunk_id)),
-            None => Err(NodeError::NoRole(chunk_id)),
+        };
+        if let Some(s) = snap {
+            self.snap_cache.lock().await.insert(chunk_id, s);
         }
+        result
     }
 
     pub async fn clone_world(&self, chunk_id: ChunkId) -> Option<World> {
@@ -321,55 +370,96 @@ impl Node {
 
     /// Send unsent log entries of an active chunk to one peer.
     /// Returns the new tip (or current tip if nothing was new).
+    ///
+    /// If the peer's next entries were compacted away (v0.3-3), a live
+    /// snapshot goes instead: the standby's forward-only restore plus the
+    /// reset `sent` pointer keep replication moving.
     pub async fn flush_chunk_to(
         &self,
         chunk_id: ChunkId,
         peer: NodeId,
     ) -> Result<u64, NodeError> {
-        let batch: Option<LogBatchPayload> = {
+        enum Flush {
+            Batch(LogBatchPayload),
+            Snapshot { snapshot: Box<Snapshot>, epoch: u64 },
+            Empty,
+        }
+        let flush = {
             let roles = self.roles.lock().await;
             let sent = self.sent.lock().await;
             match roles.get(&chunk_id) {
-                Some(Role::Active { chunk, .. }) => {
+                Some(Role::Active { chunk, epoch }) => {
                     let from = sent.get(&(chunk_id, peer)).copied().unwrap_or(0);
-                    let events: Vec<AppliedEvent> = chunk
-                        .log()
-                        .iter()
-                        .filter(|e| e.seq > from)
-                        .cloned()
-                        .collect();
-                    if events.is_empty() {
-                        None
+                    if from < chunk.log_base() {
+                        Flush::Snapshot {
+                            snapshot: Box::new(chunk.snapshot()),
+                            epoch: *epoch,
+                        }
                     } else {
-                        let from_seq = events[0].seq;
-                        let tip_time = chunk.time();
-                        Some(LogBatchPayload {
-                            chunk: chunk_id,
-                            from_seq,
-                            tip_time,
-                            events,
-                        })
+                        let events: Vec<AppliedEvent> = chunk
+                            .log()
+                            .iter()
+                            .filter(|e| e.seq > from)
+                            .cloned()
+                            .collect();
+                        if events.is_empty() {
+                            Flush::Empty
+                        } else {
+                            let from_seq = events[0].seq;
+                            let tip_time = chunk.time();
+                            Flush::Batch(LogBatchPayload {
+                                chunk: chunk_id,
+                                from_seq,
+                                tip_time,
+                                events,
+                            })
+                        }
                     }
                 }
-                _ => None,
+                _ => return Err(NodeError::NoRole(chunk_id)),
             }
         };
-        let Some(batch) = batch else {
-            return self.chunk_seq(chunk_id).await.ok_or(NodeError::NoRole(chunk_id));
-        };
-        let last = batch.events.last().map(|e| e.seq).unwrap_or(0);
-        self.send_to(
-            peer,
-            0,
-            last,
-            &Message::LogBatch {
-                source: self.id.0,
-                payload: batch,
-            },
-        )
-        .await?;
-        self.sent.lock().await.insert((chunk_id, peer), last);
-        Ok(last)
+        match flush {
+            Flush::Batch(batch) => {
+                let last = batch.events.last().map(|e| e.seq).unwrap_or(0);
+                self.send_to(
+                    peer,
+                    0,
+                    last,
+                    &Message::LogBatch {
+                        source: self.id.0,
+                        payload: batch,
+                    },
+                )
+                .await?;
+                self.sent.lock().await.insert((chunk_id, peer), last);
+                Ok(last)
+            }
+            Flush::Snapshot { snapshot, epoch } => {
+                let seq = snapshot.seq;
+                self.send_to(
+                    peer,
+                    epoch,
+                    seq,
+                    &Message::SnapshotData {
+                        source: self.id.0,
+                        epoch,
+                        payload: Box::new(SnapshotDataPayload {
+                            chunk: chunk_id,
+                            snapshot: (*snapshot).clone(),
+                        }),
+                    },
+                )
+                .await?;
+                self.sent.lock().await.insert((chunk_id, peer), seq);
+                self.snap_cache.lock().await.insert(chunk_id, *snapshot);
+                Ok(seq)
+            }
+            Flush::Empty => self
+                .chunk_seq(chunk_id)
+                .await
+                .ok_or(NodeError::NoRole(chunk_id)),
+        }
     }
 
     /// Freeze an active chunk for migration. Returns its snapshot.
@@ -864,7 +954,15 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         let snap = {
             let roles = self.roles.lock().await;
             match roles.get(&req.chunk) {
-                Some(Role::Active { chunk, epoch }) => Some((chunk.snapshot(), *epoch)),
+                Some(Role::Active { chunk, epoch }) => {
+                    let epoch = *epoch;
+                    // No new events since the periodic snapshot: skip the
+                    // world clone and serve the cache.
+                    match self.snap_cache.lock().await.get(&req.chunk).cloned() {
+                        Some(s) if s.seq == chunk.seq() => Some((s, epoch)),
+                        _ => Some((chunk.snapshot(), epoch)),
+                    }
+                }
                 Some(Role::Frozen { snapshot, epoch }) => Some((snapshot.clone(), *epoch)),
                 _ => None,
             }
@@ -1379,5 +1477,107 @@ mod tests {
         assert!(!r.alive_peers().await.contains(&a.my_id()));
         a.shutdown().await;
         r.shutdown().await;
+    }
+
+    #[test]
+    fn default_timing_is_five_heartbeats() {
+        assert_eq!(DEFAULT_DEAD_TIMEOUT, DEFAULT_HB_INTERVAL * 5);
+    }
+
+    #[tokio::test]
+    async fn start_default_forms_mesh() {
+        let a = Node::start_default("127.0.0.1:0", vec![]).await;
+        let b = Node::start_default("127.0.0.1:0", vec![a.addr().to_string()]).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "default a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            8000,
+            "default b sees a",
+        )
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_policy_compacts_log_and_caches() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        for i in 1..=2500u64 {
+            active.push_event(force(i, i as f64 * 0.001)).unwrap();
+        }
+        a.add_active_chunk(7, active, 1).await;
+        // Apply through the stepping path in slices (500 events each).
+        for step in 1..=5u64 {
+            a.step_chunk_until(7, step as f64 * 0.5).await.unwrap();
+        }
+        assert_eq!(a.chunk_seq(7).await, Some(2500));
+        // Refresh fired at seq 1000 and 2000; the log holds only the tail.
+        let (len, base) = {
+            let roles = a.roles.lock().await;
+            match roles.get(&7) {
+                Some(Role::Active { chunk, .. }) => (chunk.log().len(), chunk.log_base()),
+                _ => panic!("chunk 7 must be active"),
+            }
+        };
+        assert!(len <= COMPACT_KEEP_N + SNAPSHOT_EVERY_N as usize, "log len {len}");
+        assert!(base > 0, "compaction must have run");
+        let cached = a.snap_cache.lock().await.get(&7).map(|s| s.seq);
+        assert_eq!(cached, Some(2000));
+        a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn flush_after_compaction_resyncs_from_snapshot() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        for i in 1..=2600u64 {
+            active.push_event(force(i, i as f64 * 0.001)).unwrap();
+        }
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        // Park the sent pointer early, then drive the active log past the
+        // compaction point without flushing.
+        a.step_chunk_until(7, 0.5).await.unwrap();
+        a.flush_chunk_to(7, b.my_id()).await.unwrap();
+        wait_for(|| async { b.chunk_seq(7).await == Some(500) }, 3000, "caught up").await;
+        a.step_chunk_until(7, 2.6).await.unwrap();
+        assert_eq!(a.chunk_seq(7).await, Some(2600));
+        // The parked pointer (500) now points into compacted history, so
+        // this flush must take the snapshot path and land the standby.
+        let tip = a.flush_chunk_to(7, b.my_id()).await.unwrap();
+        assert_eq!(tip, 2600);
+        wait_for(
+            || async { b.chunk_seq(7).await == Some(2600) },
+            3000,
+            "snapshot resync",
+        )
+        .await;
+        let wa = a.clone_world(7).await.unwrap();
+        let wb = b.clone_world(7).await.unwrap();
+        assert_eq!(wa.col_pos(), wb.col_pos());
+        assert_eq!(wa.col_vel(), wb.col_vel());
+        a.shutdown().await;
+        b.shutdown().await;
     }
 }

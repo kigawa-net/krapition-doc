@@ -39,6 +39,9 @@ pub struct Chunk {
     seq: u64,
     gravity: [f64; 3],
     log: Vec<AppliedEvent>,
+    /// seq of the newest compacted-away entry (0 = nothing compacted).
+    /// `log[i].seq == log_base + i + 1` always holds.
+    log_base: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +70,7 @@ impl Chunk {
             seq: 0,
             gravity,
             log: Vec::new(),
+            log_base: 0,
         }
     }
 
@@ -84,6 +88,24 @@ impl Chunk {
     }
     pub fn log(&self) -> &[AppliedEvent] {
         &self.log
+    }
+    /// seq of the newest entry dropped by [`Chunk::compact_log`]
+    /// (0 when the log still starts at seq 1).
+    pub fn log_base(&self) -> u64 {
+        self.log_base
+    }
+
+    /// Drop oldest log entries, keeping the newest `keep`. Records
+    /// `log_base` so seq-indexed readers can detect the compaction gap.
+    /// No-op when the log already fits.
+    pub fn compact_log(&mut self, keep: usize) {
+        if self.log.len() > keep {
+            let drop_n = self.log.len() - keep;
+            let base = self.log[drop_n - 1].seq;
+            debug_assert!(base > self.log_base);
+            self.log.drain(..drop_n);
+            self.log_base = base;
+        }
     }
 
     pub fn push_event(&mut self, event: Event) -> Result<(), crate::queue::QueueError> {
@@ -159,7 +181,9 @@ impl Chunk {
         self.seq = snap.seq;
         self.world = snap.world.clone();
         self.gravity = snap.gravity;
-        self.log.truncate(snap.seq as usize);
+        // Log indexes shift under compaction: log[i].seq == log_base + i + 1.
+        let keep = snap.seq.saturating_sub(self.log_base) as usize;
+        self.log.truncate(keep.min(self.log.len()));
         // Drop any queued events at or before the restored time; the caller
         // re-queues the corrected event set (rollback + replay protocol).
         let mut kept = EventQueue::new();
@@ -336,5 +360,66 @@ mod tests {
         let mut c = Chunk::new(genesis(), [0.0, 0.0, 0.0]);
         c.step_until(1.0).unwrap();
         assert!(c.advance_to(0.5).is_err());
+    }
+
+    fn force_at(id: u64, t: f64) -> Event {
+        Event {
+            time: t,
+            id: EventId(id),
+            kind: EventKind::Force {
+                entity: EntityId(1),
+                impulse: [1.0, 0.0, 0.0],
+            },
+        }
+    }
+
+    #[test]
+    fn compact_log_keeps_newest_and_records_base() {
+        let mut c = Chunk::new(genesis(), [0.0, 0.0, 0.0]);
+        for i in 1..=10u64 {
+            c.push_event(force_at(i, i as f64 * 0.1)).unwrap();
+        }
+        c.step_until(2.0).unwrap();
+        assert_eq!(c.seq(), 10);
+        c.compact_log(4);
+        assert_eq!(c.log_base(), 6);
+        assert_eq!(c.log().len(), 4);
+        assert_eq!(c.log()[0].seq, 7);
+        assert_eq!(c.log()[3].seq, 10);
+        // No-op when it fits.
+        c.compact_log(4);
+        assert_eq!(c.log_base(), 6);
+        assert_eq!(c.log().len(), 4);
+    }
+
+    #[test]
+    fn restore_after_compaction_truncates_by_base() {
+        let mut c = Chunk::new(genesis(), [0.0, 0.0, 0.0]);
+        for i in 1..=10u64 {
+            c.push_event(force_at(i, i as f64 * 0.1)).unwrap();
+        }
+        c.step_until(2.0).unwrap();
+        let full = c.snapshot();
+        assert_eq!(full.seq, 10);
+        c.compact_log(4); // base 6, keeps seqs 7..10.
+        // Roll back to the pre-compaction tip: keeps everything.
+        c.restore(&full);
+        assert_eq!(c.log().len(), 4);
+        // A snapshot older than the compaction base clears the log safely.
+        let mut c2 = Chunk::new(genesis(), [0.0, 0.0, 0.0]);
+        for i in 1..=3u64 {
+            c2.push_event(force_at(i, i as f64 * 0.1)).unwrap();
+        }
+        c2.step_until(1.0).unwrap();
+        let old = c2.snapshot();
+        assert_eq!(old.seq, 3);
+        for i in 4..=10u64 {
+            c2.push_event(force_at(i, 1.0 + i as f64 * 0.1)).unwrap();
+        }
+        c2.step_until(3.0).unwrap();
+        c2.compact_log(4); // base 6.
+        c2.restore(&old); // seq 3 <= base 6: nothing retained, no panic.
+        assert!(c2.log().is_empty());
+        assert_eq!(c2.seq(), 3);
     }
 }
