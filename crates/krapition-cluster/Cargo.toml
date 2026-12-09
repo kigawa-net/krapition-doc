@@ -1,0 +1,14 @@
+[package]
+name = "krapition-cluster"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_cluster"
+
+[dependencies]
+krapition-ecs = { path = "../krapition-ecs" }
+krapition-physics = { path = "../krapition-physics" }
+krapition-protocol = { path = "../krapition-protocol" }
+krapition-region = { path = "../krapition-region" }
+tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "time", "sync", "macros", "io-util"] }

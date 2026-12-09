@@ -1,0 +1,331 @@
+//! ECS storage for Krapition Phase 0.
+//!
+//! v0.2-design.md §6: data is ECS / SoA. The physics loop uses fixed-size
+//! IDs and local indices, never URI strings.
+
+use std::collections::HashMap;
+
+/// Stable entity identifier (v0.1 §7.1: `EntityId(pub u128)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct EntityId(pub u128);
+
+/// Position (f64) + orientation quaternion (f32), per v0.1 §7.1.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Transform {
+    pub position: [f64; 3],
+    pub rotation: [f32; 4],
+}
+
+/// Linear + angular velocity (f32), per v0.1 §7.1.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Velocity {
+    pub linear: [f32; 3],
+    pub angular: [f32; 3],
+}
+
+/// Mass and contact properties (v0.1 §7.1). Zero `inverse_mass` = static.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct RigidBody {
+    pub inverse_mass: f32,
+    pub friction: f32,
+    pub restitution: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    Duplicate(EntityId),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnError::Duplicate(id) => write!(f, "duplicate entity {:?}", id.0),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
+/// Structure-of-Arrays world: one column per attribute, indexed by slot.
+/// Slots are densely packed via swap-remove; `EntityId -> slot` map stays valid.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct World {
+    ids: Vec<EntityId>,
+    index: HashMap<EntityId, usize>,
+    pos: Vec<[f64; 3]>,
+    rot: Vec<[f32; 4]>,
+    vel: Vec<[f32; 3]>,
+    ang: Vec<[f32; 3]>,
+    inv_mass: Vec<f32>,
+    restitution: Vec<f32>,
+    radius: Vec<f32>,
+    alive: Vec<bool>,
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn spawn(
+        &mut self,
+        id: EntityId,
+        transform: Transform,
+        velocity: Velocity,
+        body: RigidBody,
+        radius: f32,
+    ) -> Result<(), SpawnError> {
+        if self.index.contains_key(&id) {
+            return Err(SpawnError::Duplicate(id));
+        }
+        let slot = self.ids.len();
+        self.ids.push(id);
+        self.index.insert(id, slot);
+        self.pos.push(transform.position);
+        self.rot.push(transform.rotation);
+        self.vel.push(velocity.linear);
+        self.ang.push(velocity.angular);
+        self.inv_mass.push(body.inverse_mass);
+        self.restitution.push(body.restitution);
+        self.radius.push(radius);
+        self.alive.push(true);
+        Ok(())
+    }
+
+    pub fn despawn(&mut self, id: EntityId) -> bool {
+        let Some(&slot) = self.index.get(&id) else {
+            return false;
+        };
+        let last = self.ids.len() - 1;
+        self.ids.swap_remove(slot);
+        self.pos.swap_remove(slot);
+        self.rot.swap_remove(slot);
+        self.vel.swap_remove(slot);
+        self.ang.swap_remove(slot);
+        self.inv_mass.swap_remove(slot);
+        self.restitution.swap_remove(slot);
+        self.radius.swap_remove(slot);
+        self.alive.swap_remove(slot);
+        self.index.remove(&id);
+        if slot != last {
+            let moved = self.ids[slot];
+            self.index.insert(moved, slot);
+        }
+        true
+    }
+
+    pub fn slot_of(&self, id: EntityId) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn alive_count(&self) -> usize {
+        self.alive.iter().filter(|&&a| a).count()
+    }
+
+    pub fn is_slot_alive(&self, slot: usize) -> bool {
+        self.alive[slot]
+    }
+
+    pub fn id_at(&self, slot: usize) -> EntityId {
+        self.ids[slot]
+    }
+
+    // Column accessors for the physics loop (SoA traversal).
+    pub fn col_pos(&self) -> &[[f64; 3]] {
+        &self.pos
+    }
+    pub fn col_vel(&self) -> &[[f32; 3]] {
+        &self.vel
+    }
+    pub fn col_vel_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.vel
+    }
+    pub fn col_inv_mass(&self) -> &[f32] {
+        &self.inv_mass
+    }
+    pub fn col_restitution(&self) -> &[f32] {
+        &self.restitution
+    }
+    pub fn col_radius(&self) -> &[f32] {
+        &self.radius
+    }
+    pub fn col_alive(&self) -> &[bool] {
+        &self.alive
+    }
+
+    pub fn inv_mass_at(&self, slot: usize) -> f32 {
+        self.inv_mass[slot]
+    }
+
+    pub fn restitution_at(&self, slot: usize) -> f32 {
+        self.restitution[slot]
+    }
+
+    /// One-sided impulse against an external (ghost) body: only this
+    /// entity moves. Both sides compute the same impulse from shared
+    /// inputs, so the outcome matches within float tolerance (v0.2 §5.1).
+    /// `ext` carries the ghost's inverse mass, velocity and restitution.
+    pub fn resolve_vs_external(
+        &mut self,
+        slot: usize,
+        ext_inv_mass: f32,
+        ext_vel: [f32; 3],
+        ext_restitution: f32,
+        normal: [f64; 3],
+        penetration: f64,
+    ) {
+        if slot >= self.ids.len() || !self.alive[slot] {
+            return;
+        }
+        let ima = self.inv_mass[slot] as f64;
+        let imb = ext_inv_mass as f64;
+        let total = ima + imb;
+        if total <= 0.0 {
+            return;
+        }
+        let rvx = self.vel[slot][0] as f64 - ext_vel[0] as f64;
+        let rvy = self.vel[slot][1] as f64 - ext_vel[1] as f64;
+        let rvz = self.vel[slot][2] as f64 - ext_vel[2] as f64;
+        let vn = rvx * normal[0] + rvy * normal[1] + rvz * normal[2];
+        if vn > 0.0 {
+            let e = self.restitution[slot].min(ext_restitution) as f64;
+            let jimp = (1.0 + e) * vn / total;
+            self.vel[slot][0] = (self.vel[slot][0] as f64 - jimp * normal[0] * ima) as f32;
+            self.vel[slot][1] = (self.vel[slot][1] as f64 - jimp * normal[1] * ima) as f32;
+            self.vel[slot][2] = (self.vel[slot][2] as f64 - jimp * normal[2] * ima) as f32;
+        }
+        let corr = (penetration * 0.8) / total;
+        self.pos[slot][0] -= normal[0] * corr * ima;
+        self.pos[slot][1] -= normal[1] * corr * ima;
+        self.pos[slot][2] -= normal[2] * corr * ima;
+    }
+
+    /// Semi-implicit Euler integration of all live entities:
+    /// v += g·dt, then x += v_new·dt. Static entities still drift with
+    /// their current velocity but ignore gravity.
+    pub fn integrate(&mut self, dt: f64, gravity: [f64; 3]) {
+        let (gx, gy, gz) = (gravity[0], gravity[1], gravity[2]);
+        for i in 0..self.ids.len() {
+            if !self.alive[i] {
+                continue;
+            }
+            if self.inv_mass[i] != 0.0 {
+                self.vel[i][0] = (self.vel[i][0] as f64 + gx * dt) as f32;
+                self.vel[i][1] = (self.vel[i][1] as f64 + gy * dt) as f32;
+                self.vel[i][2] = (self.vel[i][2] as f64 + gz * dt) as f32;
+            }
+            self.pos[i][0] += self.vel[i][0] as f64 * dt;
+            self.pos[i][1] += self.vel[i][1] as f64 * dt;
+            self.pos[i][2] += self.vel[i][2] as f64 * dt;
+        }
+    }
+
+    /// Instantaneous impulse: v += impulse · inverse_mass. No-op for
+    /// static or dead slots (caller checks liveness; double-guarded here).
+    pub fn apply_impulse(&mut self, slot: usize, impulse: [f32; 3]) {
+        if slot < self.ids.len() && self.alive[slot] {
+            let inv = self.inv_mass[slot];
+            if inv != 0.0 {
+                self.vel[slot][0] += impulse[0] * inv;
+                self.vel[slot][1] += impulse[1] * inv;
+                self.vel[slot][2] += impulse[2] * inv;
+            }
+        }
+    }
+
+    /// Impulse + split positional correction for one contact.
+    /// `normal` points from A to B; bodies approach iff
+    /// ((vA - vB) . normal) > 0. Static entities (`inverse_mass == 0`)
+    /// are never moved.
+    pub fn resolve_contact(&mut self, a: usize, b: usize, normal: [f64; 3], penetration: f64) {
+        let ima = self.inv_mass[a] as f64;
+        let imb = self.inv_mass[b] as f64;
+        let total = ima + imb;
+        if total <= 0.0 {
+            return;
+        }
+        let rvx = self.vel[a][0] as f64 - self.vel[b][0] as f64;
+        let rvy = self.vel[a][1] as f64 - self.vel[b][1] as f64;
+        let rvz = self.vel[a][2] as f64 - self.vel[b][2] as f64;
+        let vn = rvx * normal[0] + rvy * normal[1] + rvz * normal[2];
+        if vn > 0.0 {
+            let e = self.restitution[a].min(self.restitution[b]) as f64;
+            let jimp = (1.0 + e) * vn / total;
+            let (jx, jy, jz) = (jimp * normal[0], jimp * normal[1], jimp * normal[2]);
+            self.vel[a][0] = (self.vel[a][0] as f64 - jx * ima) as f32;
+            self.vel[a][1] = (self.vel[a][1] as f64 - jy * ima) as f32;
+            self.vel[a][2] = (self.vel[a][2] as f64 - jz * ima) as f32;
+            self.vel[b][0] = (self.vel[b][0] as f64 + jx * imb) as f32;
+            self.vel[b][1] = (self.vel[b][1] as f64 + jy * imb) as f32;
+            self.vel[b][2] = (self.vel[b][2] as f64 + jz * imb) as f32;
+        }
+        let corr = (penetration * 0.8) / total;
+        self.pos[a][0] -= normal[0] * corr * ima;
+        self.pos[a][1] -= normal[1] * corr * ima;
+        self.pos[a][2] -= normal[2] * corr * ima;
+        self.pos[b][0] += normal[0] * corr * imb;
+        self.pos[b][1] += normal[1] * corr * imb;
+        self.pos[b][2] += normal[2] * corr * imb;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(id: u128) -> (EntityId, Transform, Velocity, RigidBody) {
+        (
+            EntityId(id),
+            Transform {
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            Velocity {
+                linear: [0.0; 3],
+                angular: [0.0; 3],
+            },
+            RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.0,
+                restitution: 0.5,
+            },
+        )
+    }
+
+    #[test]
+    fn spawn_and_lookup() {
+        let mut w = World::new();
+        let (id, t, v, b) = sample(7);
+        w.spawn(id, t, v, b, 1.0).unwrap();
+        assert_eq!(w.slot_of(id), Some(0));
+        assert_eq!(w.alive_count(), 1);
+    }
+
+    #[test]
+    fn duplicate_spawn_fails() {
+        let mut w = World::new();
+        let (id, t, v, b) = sample(7);
+        w.spawn(id, t, v, b, 1.0).unwrap();
+        assert_eq!(w.spawn(id, t, v, b, 1.0), Err(SpawnError::Duplicate(id)));
+    }
+
+    #[test]
+    fn despawn_swap_keeps_index_valid() {
+        let mut w = World::new();
+        for id in 1..=3u128 {
+            let (_, t, v, b) = sample(id);
+            w.spawn(EntityId(id), t, v, b, 1.0).unwrap();
+        }
+        assert!(w.despawn(EntityId(1)));
+        assert_eq!(w.slot_of(EntityId(1)), None);
+        assert_eq!(w.alive_count(), 2);
+        // Moved entity still resolves to a live slot with a valid id.
+        let slot = w.slot_of(EntityId(3)).unwrap();
+        assert!(w.is_slot_alive(slot));
+        assert_eq!(w.id_at(slot), EntityId(3));
+    }
+}

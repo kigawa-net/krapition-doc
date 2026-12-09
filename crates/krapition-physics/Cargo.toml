@@ -1,0 +1,12 @@
+[package]
+name = "krapition-physics"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_physics"
+
+[dependencies]
+krapition-ecs = { path = "../krapition-ecs" }
+krapition-collision = { path = "../krapition-collision" }
+serde = { version = "1", features = ["derive"] }

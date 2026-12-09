@@ -1,0 +1,10 @@
+[package]
+name = "krapition-ecs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_ecs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

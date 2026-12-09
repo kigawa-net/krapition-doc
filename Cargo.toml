@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/krapition-ecs",
+    "crates/krapition-physics",
+    "crates/krapition-collision",
+    "crates/krapition-generator",
+    "crates/krapition-renderer",
+    "crates/krapition-protocol",
+    "crates/krapition-cluster",
+    "crates/krapition-region",
+    "crates/krapition-metrics",
+    "apps/krapition-viewer",
+    "apps/krapition-demo",
+]

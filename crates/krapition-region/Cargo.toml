@@ -1,0 +1,12 @@
+[package]
+name = "krapition-region"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "krapition_region"
+
+[dependencies]
+krapition-ecs = { path = "../krapition-ecs" }
+krapition-physics = { path = "../krapition-physics" }
+krapition-protocol = { path = "../krapition-protocol" }
