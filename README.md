@@ -59,6 +59,7 @@ cargo run --release -p krapition-viewer             # GPUビューア（要GPU�
 
 `docs/architecture.md` / `docs/physics-engine.md` / `docs/security-requirements.md` は v0.1 時点の記録です。
 v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバー分割の見直し等）は [`docs/v0.2-design.md`](./docs/v0.2-design.md) §14 に整理しています。
+セキュリティの現行判断は [`docs/security-v0.2.md`](./docs/security-v0.2.md)（v0.1 からの継承表つき）を参照してください。
 
 ## ライセンス
 
