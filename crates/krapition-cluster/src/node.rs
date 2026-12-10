@@ -114,6 +114,16 @@ pub struct Node {
     snap_cache: Mutex<HashMap<ChunkId, Snapshot>>,
     msg_sent: Mutex<[u64; 12]>,
     msg_recv: Mutex<[u64; 12]>,
+    tls_failures: Mutex<TlsFailures>,
+}
+
+/// TLS handshake failure counters (security-v0.2 §3 audit hook).
+/// `accept` counts failed server-side accepts, `dial` failed client-side
+/// connects. Plaintext nodes never increment these.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsFailures {
+    pub accept: u64,
+    pub dial: u64,
 }
 
 impl Node {
@@ -176,6 +186,7 @@ impl Node {
             snap_cache: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; 12]),
             msg_recv: Mutex::new([0; 12]),
+            tls_failures: Mutex::new(TlsFailures::default()),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -592,7 +603,10 @@ impl Node {
             let name = Self::tls_server_name(&addr);
             match tls.connector.connect(name, stream).await {
                 Ok(s) => boxed(s),
-                Err(_) => return,
+                Err(_) => {
+                    self.tls_failures.lock().await.dial += 1;
+                    return;
+                }
             }
         } else {
             boxed(stream)
@@ -613,8 +627,11 @@ impl Node {
 
     async fn handle_accept(self: Arc<Self>, stream: TcpStream) {
         if let Some(tls) = self.tls.clone() {
-            if let Ok(s) = tls.acceptor.accept(stream).await {
-                self.register_boxed(boxed(s)).await
+            match tls.acceptor.accept(stream).await {
+                Ok(s) => self.register_boxed(boxed(s)).await,
+                Err(_) => {
+                    self.tls_failures.lock().await.accept += 1;
+                }
             }
         } else {
             let _ = stream.set_nodelay(true);
@@ -790,6 +807,11 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// Per-message-type counters ([sent, received]), indexed by MsgType discriminant.
     pub async fn message_stats(&self) -> ([u64; 12], [u64; 12]) {
         (*self.msg_sent.lock().await, *self.msg_recv.lock().await)
+    }
+
+    /// TLS handshake failures (audit hook, security-v0.2 §3).
+    pub async fn tls_failure_stats(&self) -> TlsFailures {
+        *self.tls_failures.lock().await
     }
 
     async fn handle_message(self: Arc<Self>, msg: Message) {
@@ -1481,8 +1503,51 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!a.alive_peers().await.contains(&r.my_id()));
         assert!(!r.alive_peers().await.contains(&a.my_id()));
+        // Both sides observed the failure (audit hook, security-v0.2 §3):
+        // the rogue's dial failed and the honest accept rejected it.
+        wait_for(
+            || async { a.tls_failure_stats().await.accept > 0 },
+            3000,
+            "honest accept failures",
+        )
+        .await;
+        wait_for(
+            || async { r.tls_failure_stats().await.dial > 0 },
+            3000,
+            "rogue dial failures",
+        )
+        .await;
         a.shutdown().await;
         r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn healthy_tls_and_plaintext_record_no_failures() {
+        // TLS mesh with a shared CA: handshakes succeed, counters stay zero.
+        let (ta, tb) = tls_pair();
+        let a = Node::start_tls("127.0.0.1:0", vec![], HB, DEAD, ta)
+            .await
+            .unwrap();
+        let b = Node::start_tls("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD, tb)
+            .await
+            .unwrap();
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "tls a sees b",
+        )
+        .await;
+        let fa = a.tls_failure_stats().await;
+        let fb = b.tls_failure_stats().await;
+        assert_eq!((fa.accept, fa.dial), (0, 0));
+        assert_eq!((fb.accept, fb.dial), (0, 0));
+        // Plaintext nodes never touch the TLS counters either.
+        let p = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let fp = p.tls_failure_stats().await;
+        assert_eq!((fp.accept, fp.dial), (0, 0));
+        a.shutdown().await;
+        b.shutdown().await;
+        p.shutdown().await;
     }
 
     #[test]

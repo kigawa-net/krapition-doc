@@ -45,8 +45,10 @@
 
 ## 3. 監査
 
-- 現状: 専用の監査ログはない。観測可能なものは以下に限る
+- 現状: 専用監査ログは未整備だが、観測可能なものは以下
   - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、12 種）
+  - TLS handshake 失敗カウンタ（`Node::tls_failure_stats` → `TlsFailures { accept, dial }`。
+    不正 CA の dial 側・accept 側双方で進むことをテスト済み。失敗内訳の分類は将来）
   - インメモリ計測レジストリの Prometheus 出力（`krapition-metrics`）
 - 監査対象にすべきイベント（最小実装方針。未実装）:
   1. TLS handshake 失敗（rogue CA・期限切れ・SAN 不一致の検知）
@@ -86,9 +88,10 @@
 
 ## 6. 残課題チェックリスト
 
+- [x] handshake 失敗カウンタ（`TlsFailures`、PHASE-AUDIT。失敗内訳の分類は将来）
 - [ ] 失効手段（CRL/OCSP または CA ローテーション手順）
 - [ ] 本番 SAN 運用ルール（dial 可能アドレスとの一致検証）
 - [ ] leaf ローテーションの無停止手順と epoch との整合
-- [ ] §3 の監査 5 イベントの実装（handshake 失敗カウンタから着手が安い）
+- [ ] §3 の監査イベント残り 4 件の実装（所有権変更・failover・migration・分断検出）
 - [ ] 秘密鍵の保管要件（権限・マウント）
 - [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う
