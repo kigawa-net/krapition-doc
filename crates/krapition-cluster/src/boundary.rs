@@ -117,6 +117,17 @@ impl Node {
             if nb.owner == self.my_id() {
                 continue; // local neighbor: no ghost traffic needed.
             }
+            // Static border: the neighbor already holds this exact set.
+            let unchanged = self
+                .ghost_baseline
+                .lock()
+                .await
+                .get(&(chunk_id, nb.chunk))
+                .map(|prev| krapition_region::ghosts_unchanged(prev, &ghosts))
+                .unwrap_or(false);
+            if unchanged {
+                continue;
+            }
             self.send_to(
                 nb.owner,
                 0,
@@ -132,6 +143,10 @@ impl Node {
                 },
             )
             .await?;
+            self.ghost_baseline
+                .lock()
+                .await
+                .insert((chunk_id, nb.chunk), ghosts.clone());
             ghosts_sent += 1;
         }
         // Route exits one by one (each is independently atomic).
@@ -541,6 +556,41 @@ mod tests {
         let wb = b.clone_world(2).await.unwrap();
         let slot = wb.slot_of(EntityId(1)).unwrap();
         assert!((wb.col_pos()[slot][0] - 115.0).abs() < 1e-6);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn static_border_suppresses_ghost_resend() {
+        let (a, b) = pair().await;
+        // Static entity inside the ghost margin: no events, never moves.
+        let mut w1 = World::new();
+        spawn(&mut w1, 1, 99.0, 0.0);
+        a.add_active_chunk(1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+
+        // First round sends (no baseline yet) and delivers.
+        let r1 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r1.ghosts_sent, 1);
+        wait_for(
+            || async { !b.ghosts_for(2, 1).await.is_empty() },
+            3000,
+            "ghosts delivered",
+        )
+        .await;
+        // Clock advance alone resends nothing: state is identical.
+        a.step_chunk_until(1, 1.0).await.unwrap();
+        let r2 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r2.ghosts_sent, 0);
+        // Motion resumes sending: same entity, now drifting (stays inside
+        // the half-open bounds, so no handoff interferes).
+        let mut w1 = World::new();
+        spawn(&mut w1, 1, 99.0, 2.0);
+        a.add_active_chunk(1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+        let r3 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r3.ghosts_sent, 1);
+        a.step_chunk_until(1, 0.25).await.unwrap();
+        let r4 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r4.ghosts_sent, 1);
         a.shutdown().await;
         b.shutdown().await;
     }
