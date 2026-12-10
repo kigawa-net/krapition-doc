@@ -49,6 +49,10 @@
   - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、12 種）
   - TLS handshake 失敗カウンタ（`Node::tls_failure_stats` → `TlsFailures { accept, dial }`。
     不正 CA の dial 側・accept 側双方で進むことをテスト済み。失敗内訳の分類は将来）
+  - 所有権・liveness イベントカウンタ（`Node::role_event_stats` →
+    `RoleEvents { claims_accepted, claims_rejected, failover_promotions,
+    migrations_completed, partitions_observed }`。failover・migration・
+    stale claim 拒否の計数をテスト済み）
   - インメモリ計測レジストリの Prometheus 出力（`krapition-metrics`）
 - 監査対象にすべきイベント（最小実装方針。未実装）:
   1. TLS handshake 失敗（rogue CA・期限切れ・SAN 不一致の検知）
@@ -92,6 +96,8 @@
 - [ ] 失効手段（CRL/OCSP または CA ローテーション手順）
 - [ ] 本番 SAN 運用ルール（dial 可能アドレスとの一致検証）
 - [ ] leaf ローテーションの無停止手順と epoch との整合
-- [ ] §3 の監査イベント残り 4 件の実装（所有権変更・failover・migration・分断検出）
+- [x] §3 の監査イベントの実装: handshake 失敗（PHASE-AUDIT）、
+  所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）。
+  集約・改ざん検知・保持期間は将来
 - [ ] 秘密鍵の保管要件（権限・マウント）
 - [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う
