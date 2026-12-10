@@ -282,4 +282,49 @@ mod tests {
         let back: Event = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.id, EventId(8));
     }
+
+    fn ghost(id: u128) -> GhostEntity {
+        use krapition_physics::krapition_ecs::EntityId;
+        GhostEntity {
+            id: EntityId(id),
+            position: [98.0, 50.0, 50.0],
+            velocity: [2.0, 0.0, 0.0],
+            radius: 0.5,
+            inverse_mass: 1.0,
+            restitution: 0.3,
+            time: 1.0,
+        }
+    }
+
+    fn ghost_batch(n: u128) -> GhostBatchPayload {
+        GhostBatchPayload {
+            from_chunk: 7,
+            to_chunk: 8,
+            ghosts: (0..n).map(ghost).collect(),
+            time: 1.0,
+        }
+    }
+
+    /// Measured wire sizes backing the bandwidth table in
+    /// `docs/delivery-v0.2.md`. Frame = 4B len + 64B header + payload.
+    #[test]
+    fn ghost_batch_wire_sizes() {
+        let s0 = postcard::to_allocvec(&ghost_batch(0)).unwrap().len();
+        let s1 = postcard::to_allocvec(&ghost_batch(1)).unwrap().len();
+        let s100 = postcard::to_allocvec(&ghost_batch(100)).unwrap().len();
+        let s1000 = postcard::to_allocvec(&ghost_batch(1000)).unwrap().len();
+        eprintln!("ghost batch postcard bytes: n=0:{s0} n=1:{s1} n=100:{s100} n=1000:{s1000}");
+        // Marginal cost per ghost stays flat (varint ids stay small).
+        let per_ghost = (s1000 - s1) as f64 / 999.0;
+        eprintln!("marginal bytes per ghost: {per_ghost:.1}");
+        assert!(per_ghost < 96.0, "per-ghost cost blew up: {per_ghost}");
+        assert!(s100 > s1 && s1000 > s100);
+        // Full frame for 100 ghosts fits comfortably in one frame.
+        let frame = crate::encode_frame([0u8; 32], 0, 0, &crate::Message::GhostBatch {
+            source: [0u8; 32],
+            payload: ghost_batch(100),
+        })
+        .unwrap();
+        assert_eq!(frame.len(), 4 + crate::HEADER_LEN + s100);
+    }
 }
