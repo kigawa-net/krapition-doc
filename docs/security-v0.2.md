@@ -38,10 +38,15 @@
   本番は正式な CA 運用（外部 PKI・HSM・ファイル権限）に差し替え可能な形状に
   してある。テスト・ローカル用に `generate_cluster_ca` / `issue_node_cert`
   （rcgen）を提供するが、本番 CA として使わないこと
+- 読込: `TlsConfig::load_from_files(ca, cert, key)`（DER）。両 config を
+  即時構築するため不良バイトは読込時に落ちる（初回 dial まで持ち越さない）
+- 権限: 秘密鍵ファイルは owner-only を要求（Unix: `mode & 0o077 != 0` を拒否）。
+  CA・leaf（秘密を含まない）は 0644 可。非 Unix は mode 検査不可のため素通し
+  （運用側で担保すること）
 - 未実装（将来）:
   - ローテーション手順（leaf 更新時の無停止切り替え、 epoch との整合）
   - 有効期限ポリシー（現行のテスト CA/leaf に期限方針なし）
-  - 秘密鍵の保管要件（ファイル権限・マウント・メモリ保持）
+  - 秘密鍵の保管残件（メモリ保持・マウント。ファイル権限は実装済み）
 
 ## 3. 監査
 
@@ -99,5 +104,6 @@
 - [x] §3 の監査イベントの実装: handshake 失敗（PHASE-AUDIT）、
   所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）。
   集約・改ざん検知・保持期間は将来
-- [ ] 秘密鍵の保管要件（権限・マウント）
+- [x] 秘密鍵のファイル権限検査（`load_from_files`、owner-only 要求。PHASE-KEYFILES。
+  メモリ保持・マウントは将来）
 - [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う

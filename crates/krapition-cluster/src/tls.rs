@@ -130,6 +130,80 @@ impl TlsState {
     }
 }
 
+/// Loading a [`TlsConfig`] from DER files failed.
+#[derive(Debug)]
+pub enum LoadError {
+    /// File read failed (missing file, I/O error).
+    Io(std::io::Error),
+    /// Private key file is readable beyond its owner (security-v0.2 §2).
+    KeyPermissions { path: String, mode: u32 },
+    /// Bytes are not a usable CA/leaf/key triple.
+    InvalidIdentity(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "tls file: {e}"),
+            LoadError::KeyPermissions { path, mode } => write!(
+                f,
+                "private key {path} is group/other-readable (mode {mode:o}); chmod 600"
+            ),
+            LoadError::InvalidIdentity(e) => write!(f, "invalid tls identity: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl TlsConfig {
+    /// Load a cluster identity from DER files (security-v0.2 §2: production
+    /// CA workflow shape). The private key file must be owner-only
+    /// (mode `& 0o077 == 0` on Unix); both configs are built immediately so
+    /// bad bytes fail here, not at first dial.
+    pub fn load_from_files(
+        ca_path: impl AsRef<std::path::Path>,
+        cert_path: impl AsRef<std::path::Path>,
+        key_path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, LoadError> {
+        let ca_der = std::fs::read(ca_path.as_ref()).map_err(LoadError::Io)?;
+        let cert_der = std::fs::read(cert_path.as_ref()).map_err(LoadError::Io)?;
+        let key_der = std::fs::read(key_path.as_ref()).map_err(LoadError::Io)?;
+        check_key_permissions(key_path.as_ref())?;
+        let cfg = Self {
+            ca_der,
+            cert_der,
+            key_der,
+        };
+        server_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
+        client_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(unix)]
+fn check_key_permissions(path: &std::path::Path) -> Result<(), LoadError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .map_err(LoadError::Io)?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(LoadError::KeyPermissions {
+            path: path.display().to_string(),
+            mode,
+        });
+    }
+    Ok(())
+}
+
+/// Non-Unix platforms have no mode bits to check; deployment guidance
+/// (security-v0.2 §2) still applies to the operator.
+#[cfg(not(unix))]
+fn check_key_permissions(_path: &std::path::Path) -> Result<(), LoadError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +231,92 @@ mod tests {
         };
         server_config(&cfg).unwrap();
         client_config(&cfg).unwrap();
+    }
+
+    fn test_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "krapition-tls-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn write_mode(path: &std::path::Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_files_roundtrips_with_owner_only_key() {
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let (cert_der, key_der) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let ca_p = test_file("ca.der");
+        let cert_p = test_file("cert.der");
+        let key_p = test_file("key.der");
+        write_mode(&ca_p, &ca_der(&ca_cert), 0o644);
+        write_mode(&cert_p, &cert_der, 0o644);
+        write_mode(&key_p, &key_der, 0o600);
+        let cfg = TlsConfig::load_from_files(&ca_p, &cert_p, &key_p).unwrap();
+        assert_eq!(cfg.cert_der, cert_der);
+        assert_eq!(cfg.key_der, key_der);
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_files_rejects_group_readable_key() {
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let (cert_der, key_der) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let ca_p = test_file("ca.der");
+        let cert_p = test_file("cert.der");
+        let key_p = test_file("key.der");
+        write_mode(&ca_p, &ca_der(&ca_cert), 0o644);
+        write_mode(&cert_p, &cert_der, 0o644);
+        write_mode(&key_p, &key_der, 0o640);
+        match TlsConfig::load_from_files(&ca_p, &cert_p, &key_p) {
+            Err(LoadError::KeyPermissions { mode, .. }) => assert_ne!(mode & 0o077, 0),
+            other => panic!("expected KeyPermissions, got {other:?}"),
+        }
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn load_from_files_rejects_missing_and_corrupt_input() {
+        let missing = test_file("nope.der");
+        let _ = std::fs::remove_file(&missing);
+        match TlsConfig::load_from_files(&missing, &missing, &missing) {
+            Err(LoadError::Io(_)) => {}
+            other => panic!("expected Io, got {other:?}"),
+        }
+        // Readable files, unusable bytes: fail fast as InvalidIdentity.
+        let ca_p = test_file("ca.der");
+        let cert_p = test_file("cert.der");
+        let key_p = test_file("key.der");
+        std::fs::write(&ca_p, b"not a cert").unwrap();
+        std::fs::write(&cert_p, b"not a cert").unwrap();
+        std::fs::write(&key_p, b"not a key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match TlsConfig::load_from_files(&ca_p, &cert_p, &key_p) {
+            Err(LoadError::InvalidIdentity(_)) => {}
+            other => panic!("expected InvalidIdentity, got {other:?}"),
+        }
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[tokio::test]
