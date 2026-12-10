@@ -6,6 +6,10 @@ Krapitionは、**仮想世界を実行するための分散コンピューティ
 単一のコンピューターでは処理しきれない仮想世界を、複数のコンピューターによって生成・維持します。
 
 **設計文書の正本:** [`docs/v0.2-design.md`](./docs/v0.2-design.md)（設計判断の経緯は `docs/review-v0.1.html` / `docs/design-decisions.html` / `docs/v0.2-event-driven.html` / `docs/chunk-flow.html`）
+分野別の現行文書: セキュリティ [`docs/security-v0.2.md`](./docs/security-v0.2.md) /
+配信間引き [`docs/delivery-v0.2.md`](./docs/delivery-v0.2.md) /
+URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
+デモ手順 [`docs/DEMO.md`](./docs/DEMO.md)
 
 **主要方針:**
 

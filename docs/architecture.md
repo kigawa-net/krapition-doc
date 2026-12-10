@@ -1,5 +1,11 @@
 # アーキテクチャ設計
 
+> **v0.1 時点の記録（参考・実装に使わないこと）**。
+> v0.2 で前提が変わった（URIハッシュ→空間分割、Tick廃止、サーバー分割の見直し）。
+> 現行は [`v0.2-design.md`](./v0.2-design.md)（正本）、経緯は
+> `review-v0.1.html` / `design-decisions.html` / `v0.2-event-driven.html` /
+> `chunk-flow.html` を参照。
+
 ## 1. アーキテクチャ概要
 
 ### 1.1 設計原則
