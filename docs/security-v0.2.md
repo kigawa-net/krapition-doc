@@ -51,7 +51,8 @@
 ## 3. 監査
 
 - 現状: 専用監査ログは未整備だが、観測可能なものは以下
-  - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、12 種）
+  - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、全種。
+    配列は `MsgType::COUNT` 連動で、新種追加時の脱落・panic をテストで検知）
   - TLS handshake 失敗カウンタ（`Node::tls_failure_stats` → `TlsFailures { accept, dial }`。
     不正 CA の dial 側・accept 側双方で進むことをテスト済み。失敗内訳の分類は将来）
   - 所有権・liveness イベントカウンタ（`Node::role_event_stats` →
