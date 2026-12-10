@@ -7,4 +7,6 @@ pub mod bounds;
 pub mod ghosts;
 
 pub use bounds::Bounds;
-pub use ghosts::{entity_state, exiting, export_ghosts, resolve_with_ghosts};
+pub use ghosts::{
+    entity_state, exiting, export_ghosts, ghosts_unchanged, resolve_with_ghosts,
+};

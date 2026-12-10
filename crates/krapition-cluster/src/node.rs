@@ -102,6 +102,11 @@ pub struct Node {
     pub(crate) bounds: Mutex<HashMap<ChunkId, Bounds>>,
     pub(crate) neighbors: Mutex<HashMap<ChunkId, Vec<crate::boundary::Neighbor>>>,
     pub(crate) ghosts: Mutex<HashMap<(ChunkId, ChunkId), Vec<krapition_protocol::GhostEntity>>>,
+    /// Last ghost set sent per (mine, neighbor) chunk (v0.3-1). A sync round
+    /// skips the GhostBatch when the border is static; the receiver's
+    /// replace-semantics store stays valid because only identical resends
+    /// are suppressed.
+    pub(crate) ghost_baseline: Mutex<HashMap<(ChunkId, ChunkId), Vec<krapition_protocol::GhostEntity>>>,
     pub(crate) pending_handoffs: Mutex<HashMap<(ChunkId, u128), oneshot::Sender<bool>>>,
     /// Latest periodic snapshot per active chunk (v0.2 §6). Refreshed every
     /// [`SNAPSHOT_EVERY_N`] applied events by [`Node::step_chunk_until`];
@@ -166,6 +171,7 @@ impl Node {
             bounds: Mutex::new(HashMap::new()),
             neighbors: Mutex::new(HashMap::new()),
             ghosts: Mutex::new(HashMap::new()),
+            ghost_baseline: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
             snap_cache: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; 12]),

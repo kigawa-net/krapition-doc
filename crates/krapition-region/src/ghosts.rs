@@ -56,6 +56,28 @@ pub fn export_ghosts(
     ghosts
 }
 
+/// True when `next` carries no meaningful change over the previously sent
+/// `prev` ghost set: same entities in the same (id-sorted) order, every
+/// position within 1cm, every velocity within 1cm/s, identical static
+/// properties. `time` is intentionally ignored — the clock advances every
+/// round even when nothing moves.
+///
+/// Used by the sync path to skip GhostBatch sends on a static border
+/// (v0.2 §10 bandwidth direction, v0.3-1 thresholds).
+pub fn ghosts_unchanged(prev: &[GhostEntity], next: &[GhostEntity]) -> bool {
+    if prev.len() != next.len() {
+        return false;
+    }
+    prev.iter().zip(next.iter()).all(|(p, n)| {
+        p.id == n.id
+            && krapition_physics::converged(p.position, n.position)
+            && krapition_physics::converged_vel(p.velocity, n.velocity)
+            && p.radius == n.radius
+            && p.inverse_mass == n.inverse_mass
+            && p.restitution == n.restitution
+    })
+}
+
 /// Snapshot an entity's full state for handoff.
 pub fn entity_state(
     world: &krapition_physics::krapition_ecs::World,
@@ -248,5 +270,61 @@ mod tests {
         let st = entity_state(&w, EntityId(1)).unwrap();
         assert_eq!(st.transform.position, [98.0, 50.0, 50.0]);
         assert!(entity_state(&w, EntityId(404)).is_none());
+    }
+
+    fn ghost_one() -> GhostEntity {
+        GhostEntity {
+            id: EntityId(1),
+            position: [98.0, 50.0, 50.0],
+            velocity: [2.0, 0.0, 0.0],
+            radius: 0.5,
+            inverse_mass: 1.0,
+            restitution: 0.3,
+            time: 1.0,
+        }
+    }
+
+    #[test]
+    fn unchanged_ignores_clock_but_catches_motion() {
+        use std::slice::from_ref;
+        let base = ghost_one();
+        // Same state, later clock: unchanged.
+        let later = GhostEntity { time: 2.0, ..base.clone() };
+        assert!(ghosts_unchanged(from_ref(&base), from_ref(&later)));
+        // Sub-threshold drift (5mm, 5mm/s): unchanged.
+        let drift = GhostEntity {
+            position: [98.005, 50.0, 50.0],
+            velocity: [2.005, 0.0, 0.0],
+            time: 3.0,
+            ..base.clone()
+        };
+        assert!(ghosts_unchanged(from_ref(&base), from_ref(&drift)));
+        // 5cm move: changed.
+        let moved = GhostEntity {
+            position: [98.05, 50.0, 50.0],
+            ..base.clone()
+        };
+        assert!(!ghosts_unchanged(from_ref(&base), from_ref(&moved)));
+        // 0.5 m/s velocity change: changed.
+        let sped = GhostEntity {
+            velocity: [2.0, 0.5, 0.0],
+            ..base.clone()
+        };
+        assert!(!ghosts_unchanged(from_ref(&base), from_ref(&sped)));
+        // Membership changes: changed.
+        assert!(!ghosts_unchanged(from_ref(&base), &[]));
+        assert!(!ghosts_unchanged(&[], from_ref(&base)));
+        let other_id = GhostEntity {
+            id: EntityId(2),
+            ..base.clone()
+        };
+        assert!(!ghosts_unchanged(from_ref(&base), from_ref(&other_id)));
+        // Static property change: changed.
+        let heavy = GhostEntity {
+            inverse_mass: 0.5,
+            ..base
+        };
+        let base2 = ghost_one();
+        assert!(!ghosts_unchanged(from_ref(&base2), from_ref(&heavy)));
     }
 }
