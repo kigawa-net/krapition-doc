@@ -1,8 +1,22 @@
 //! Time-ordered event queue with deterministic tie-breaking.
+//!
+//! v0.3-2: push times are snapped to a [`TIME_QUANTUM`] grid before ordering.
+//! Float paths that differ by less than half a quantum (e.g. accumulated
+//! `t += dt` vs `t = n * dt` across nodes) then share one order key, and the
+//! hash tiebreak decides deterministically instead of fp noise.
 
 use crate::event::{Event, hash_event_id};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+
+/// Order-key grid spacing (1 microsecond of simulation time).
+pub const TIME_QUANTUM: f64 = 1e-6;
+
+/// Snap `t` to the [`TIME_QUANTUM`] grid. Idempotent: quantizing twice
+/// yields the same value, so sender and standby always agree.
+pub fn quantize_time(t: f64) -> f64 {
+    (t / TIME_QUANTUM).round() * TIME_QUANTUM
+}
 
 /// Queue entry ordered by `(time, hash(id))`. `BinaryHeap` is a max-heap,
 /// so entries are wrapped in `Reverse` at the use site.
@@ -64,8 +78,16 @@ impl EventQueue {
         if !event.time.is_finite() {
             return Err(QueueError::NonFiniteTime);
         }
+        // Order (and later log/replay) on the quantized time so all nodes
+        // agree even when their float paths round differently.
+        let time = quantize_time(event.time);
+        if !time.is_finite() {
+            return Err(QueueError::NonFiniteTime);
+        }
+        let mut event = event;
+        event.time = time;
         self.heap.push(Reverse(QueuedEvent {
-            time: event.time,
+            time,
             tiebreak: hash_event_id(event.id.0),
             event,
         }));
@@ -146,5 +168,44 @@ mod tests {
             Err(QueueError::NonFiniteTime)
         );
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn quantize_snaps_to_grid_and_is_idempotent() {
+        assert_eq!(quantize_time(1.0), 1.0);
+        assert_eq!(quantize_time(0.0), 0.0);
+        // 2.5 quanta rounds half away from zero.
+        assert_eq!(quantize_time(2.5e-6), 3e-6);
+        assert_eq!(quantize_time(2.4e-6), 2e-6);
+        for t in [0.1, 1.0 / 60.0, 123.456789, -0.3000000004] {
+            let once = quantize_time(t);
+            assert_eq!(quantize_time(once), once, "not idempotent at {t}");
+            assert!((once - t).abs() <= TIME_QUANTUM / 2.0 + f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn near_simultaneous_times_share_one_order_key() {
+        // Two float paths to "the same" instant, differing by fp noise.
+        let t_accum = 0.1f64 + 0.2f64; // 0.30000000000000004
+        let t_exact = 0.3f64;
+        assert_ne!(t_accum, t_exact);
+        assert_eq!(quantize_time(t_accum), quantize_time(t_exact));
+        // Both insertion orders pop identically: quantized time ties fall
+        // through to the hash tiebreak.
+        let mut a = EventQueue::new();
+        a.push(ev(t_accum, 5)).unwrap();
+        a.push(ev(t_exact, 9)).unwrap();
+        let mut b = EventQueue::new();
+        b.push(ev(t_exact, 9)).unwrap();
+        b.push(ev(t_accum, 5)).unwrap();
+        let pa: Vec<u64> = std::iter::from_fn(|| a.pop()).map(|e| e.id.0).collect();
+        let pb: Vec<u64> = std::iter::from_fn(|| b.pop()).map(|e| e.id.0).collect();
+        assert_eq!(pa, pb);
+        assert_eq!(pa.len(), 2);
+        // Logged event times are the quantized values, so replicas agree.
+        let mut c = EventQueue::new();
+        c.push(ev(t_accum, 5)).unwrap();
+        assert_eq!(c.pop().unwrap().time, quantize_time(t_exact));
     }
 }
