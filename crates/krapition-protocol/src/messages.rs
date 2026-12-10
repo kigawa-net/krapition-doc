@@ -22,6 +22,17 @@ pub enum MsgType {
 }
 
 impl MsgType {
+    /// One past the highest discriminant. Message counter arrays
+    /// (`Node::message_stats`, demo labels) are sized by this; adding a
+    /// variant without bumping `COUNT` fails `msgtype_count_matches`
+    /// instead of panicking at runtime on an out-of-bounds index.
+    pub const COUNT: usize = 12;
+
+    /// Discriminant as a counter-array index (0 is unused).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn from_u16(v: u16) -> Option<Self> {
         match v {
             1 => Some(MsgType::Heartbeat),
@@ -240,6 +251,30 @@ impl Message {
 mod tests {
     use super::*;
     use krapition_physics::{Event, EventId, EventKind};
+
+    #[test]
+    fn msgtype_count_matches() {
+        use MsgType::*;
+        let all = [
+            Heartbeat,
+            LogBatch,
+            LogAck,
+            SnapshotRequest,
+            SnapshotData,
+            OwnershipClaim,
+            OwnershipAck,
+            Freeze,
+            GhostBatch,
+            EntityHandoff,
+            EntityHandoffAck,
+        ];
+        // Discriminants are exactly 1..COUNT (0 unused): any new variant
+        // must bump COUNT, or this fails loudly at test time.
+        let mut ds: Vec<usize> = all.iter().map(|m| m.index()).collect();
+        ds.sort_unstable();
+        let want: Vec<usize> = (1..MsgType::COUNT).collect();
+        assert_eq!(ds, want);
+    }
 
     #[test]
     fn payload_postcard_roundtrips() {

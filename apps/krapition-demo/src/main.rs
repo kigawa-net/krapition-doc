@@ -157,6 +157,9 @@ async fn main() {
         "entity_handoff",
         "entity_handoff_ack",
     ];
+    // Labels track MsgType discriminants 1:1 (index 0 unused); a new
+    // message type must extend this table, not just MsgType::COUNT.
+    assert_eq!(names.len(), krapition_protocol::MsgType::COUNT);
     for (i, name) in names.iter().enumerate() {
         if sent[i] + recv[i] > 0 {
             metrics.counter(&format!("node_a_sent_{name}"), sent[i]);

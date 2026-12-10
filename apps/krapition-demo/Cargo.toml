@@ -12,6 +12,7 @@ krapition-ecs = { path = "../../crates/krapition-ecs" }
 krapition-physics = { path = "../../crates/krapition-physics" }
 krapition-generator = { path = "../../crates/krapition-generator" }
 krapition-cluster = { path = "../../crates/krapition-cluster" }
+krapition-protocol = { path = "../../crates/krapition-protocol" }
 krapition-region = { path = "../../crates/krapition-region" }
 krapition-metrics = { path = "../../crates/krapition-metrics" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }

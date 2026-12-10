@@ -8,8 +8,9 @@ use crate::transport::{BoxStream, TransportError, boxed, read_message};
 use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
-    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, OwnershipAckPayload,
-    OwnershipClaimPayload, PeerHint, SnapshotDataPayload, SnapshotRequestPayload,
+    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, MsgType,
+    OwnershipAckPayload, OwnershipClaimPayload, PeerHint, SnapshotDataPayload,
+    SnapshotRequestPayload,
 };
 use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
@@ -112,8 +113,8 @@ pub struct Node {
     /// [`SNAPSHOT_EVERY_N`] applied events by [`Node::step_chunk_until`];
     /// served to lagging standbys that outran the compacted log.
     snap_cache: Mutex<HashMap<ChunkId, Snapshot>>,
-    msg_sent: Mutex<[u64; 12]>,
-    msg_recv: Mutex<[u64; 12]>,
+    msg_sent: Mutex<[u64; MsgType::COUNT]>,
+    msg_recv: Mutex<[u64; MsgType::COUNT]>,
     tls_failures: Mutex<TlsFailures>,
     role_events: Mutex<RoleEvents>,
 }
@@ -197,8 +198,8 @@ impl Node {
             ghost_baseline: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
             snap_cache: Mutex::new(HashMap::new()),
-            msg_sent: Mutex::new([0; 12]),
-            msg_recv: Mutex::new([0; 12]),
+            msg_sent: Mutex::new([0; MsgType::COUNT]),
+            msg_recv: Mutex::new([0; MsgType::COUNT]),
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
         });
@@ -586,7 +587,7 @@ impl Node {
         };
         let frame = krapition_protocol::encode_frame(self.id.0, epoch, seq, msg)
             .map_err(|_| NodeError::ShutDown)?;
-        self.msg_sent.lock().await[msg.msg_type() as usize] += 1;
+        self.msg_sent.lock().await[msg.msg_type().index()] += 1;
         tx.send(frame).map_err(|_| NodeError::ShutDown)?;
         Ok(())
     }
@@ -824,7 +825,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     }
 
     /// Per-message-type counters ([sent, received]), indexed by MsgType discriminant.
-    pub async fn message_stats(&self) -> ([u64; 12], [u64; 12]) {
+    pub async fn message_stats(&self) -> ([u64; MsgType::COUNT], [u64; MsgType::COUNT]) {
         (*self.msg_sent.lock().await, *self.msg_recv.lock().await)
     }
 
@@ -839,7 +840,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     }
 
     async fn handle_message(self: Arc<Self>, msg: Message) {
-        self.msg_recv.lock().await[msg.msg_type() as usize] += 1;
+        self.msg_recv.lock().await[msg.msg_type().index()] += 1;
         match msg {
             Message::Heartbeat { source, payload } => {
                 let peer = NodeId(source);
