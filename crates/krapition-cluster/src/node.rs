@@ -115,6 +115,7 @@ pub struct Node {
     msg_sent: Mutex<[u64; 12]>,
     msg_recv: Mutex<[u64; 12]>,
     tls_failures: Mutex<TlsFailures>,
+    role_events: Mutex<RoleEvents>,
 }
 
 /// TLS handshake failure counters (security-v0.2 §3 audit hook).
@@ -124,6 +125,18 @@ pub struct Node {
 pub struct TlsFailures {
     pub accept: u64,
     pub dial: u64,
+}
+
+/// Ownership/liveness event counters (security-v0.2 §3 audit hook).
+/// Each maps 1:1 to an auditable event: claim verdicts, failover
+/// promotions, completed voluntary migrations, peers observed dead.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoleEvents {
+    pub claims_accepted: u64,
+    pub claims_rejected: u64,
+    pub failover_promotions: u64,
+    pub migrations_completed: u64,
+    pub partitions_observed: u64,
 }
 
 impl Node {
@@ -187,6 +200,7 @@ impl Node {
             msg_sent: Mutex::new([0; 12]),
             msg_recv: Mutex::new([0; 12]),
             tls_failures: Mutex::new(TlsFailures::default()),
+            role_events: Mutex::new(RoleEvents::default()),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -552,6 +566,7 @@ impl Node {
             .map_err(|_| NodeError::Timeout)?;
         if accepted {
             self.roles.lock().await.remove(&chunk_id);
+            self.role_events.lock().await.migrations_completed += 1;
         }
         Ok(accepted)
     }
@@ -760,6 +775,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         // Prune + failover.
         let dead = self.membership.lock().await.prune();
         if !dead.is_empty() {
+            self.role_events.lock().await.partitions_observed += dead.len() as u64;
             self.clone().on_peers_dead(dead).await;
         }
     }
@@ -785,6 +801,9 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                     promotions.push((id, new_epoch, from_seq));
                 }
             }
+        }
+        if !promotions.is_empty() {
+            self.role_events.lock().await.failover_promotions += promotions.len() as u64;
         }
         for (chunk_id, epoch, from_seq) in promotions {
             self.broadcast(
@@ -812,6 +831,11 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// TLS handshake failures (audit hook, security-v0.2 §3).
     pub async fn tls_failure_stats(&self) -> TlsFailures {
         *self.tls_failures.lock().await
+    }
+
+    /// Ownership/liveness events (audit hook, security-v0.2 §3).
+    pub async fn role_event_stats(&self) -> RoleEvents {
+        *self.role_events.lock().await
     }
 
     async fn handle_message(self: Arc<Self>, msg: Message) {
@@ -1136,6 +1160,11 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 }
             }
         };
+        if accepted {
+            self.role_events.lock().await.claims_accepted += 1;
+        } else {
+            self.role_events.lock().await.claims_rejected += 1;
+        }
         let _ = self
             .send_to(
                 source,
@@ -1349,6 +1378,10 @@ mod tests {
         a.shutdown().await;
         wait_for(|| async { b.is_active(7).await }, 5000, "b promoted").await;
         assert_eq!(b.role_epoch(7).await, Some(2));
+        // Audit: one dead owner observed, one promotion performed.
+        let ev = b.role_event_stats().await;
+        assert_eq!(ev.failover_promotions, 1);
+        assert!(ev.partitions_observed >= 1);
         a.shutdown().await;
         b.shutdown().await;
     }
@@ -1388,6 +1421,26 @@ mod tests {
         let after = b.clone_world(7).await.unwrap();
         assert_eq!(before.col_pos(), after.col_pos());
         assert_eq!(before.col_vel(), after.col_vel());
+        // Audit: sender completed one migration, receiver accepted one claim.
+        let ea = a.role_event_stats().await;
+        let eb = b.role_event_stats().await;
+        assert_eq!(ea.migrations_completed, 1);
+        assert_eq!(eb.claims_accepted, 1);
+        assert_eq!(eb.claims_rejected, 0);
+        // A stale claim (epoch 1 < current 2) is rejected and counted.
+        b.handle_claim(
+            a.my_id(),
+            1,
+            OwnershipClaimPayload {
+                chunk: 7,
+                epoch: 1,
+                from_seq: 0,
+            },
+        )
+        .await;
+        let eb = b.role_event_stats().await;
+        assert_eq!(eb.claims_accepted, 1);
+        assert_eq!(eb.claims_rejected, 1);
         a.shutdown().await;
         b.shutdown().await;
     }

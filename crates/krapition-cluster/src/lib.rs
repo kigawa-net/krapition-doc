@@ -16,5 +16,5 @@ pub mod transport;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
-pub use node::{Node, TlsFailures};
+pub use node::{Node, RoleEvents, TlsFailures};
 pub use node_id::NodeId;
