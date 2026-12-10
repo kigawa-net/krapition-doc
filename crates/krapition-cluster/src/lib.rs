@@ -4,7 +4,8 @@
 //! packet header, heartbeat gossip mesh, per-chunk Active/Standby roles,
 //! ordered log replication, timeout-based failover (stop, never split
 //! brain), and voluntary migration (freeze + snapshot + claim).
-//! TLS and dynamic repartitioning are later phases.
+//! Optional mutual TLS (PHASE-TLS) wraps the same framing; dynamic
+//! repartitioning is a later phase.
 
 pub mod boundary;
 pub mod membership;
@@ -15,5 +16,5 @@ pub mod transport;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
-pub use node::Node;
+pub use node::{Node, TlsFailures};
 pub use node_id::NodeId;
