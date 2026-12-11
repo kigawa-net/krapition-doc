@@ -1,6 +1,6 @@
 # PHASE-VALIDITY 作業記録 — 証明書の有効期限検証
 
-ブランチ: `wt/validity`（main `1ad6cdb` から分岐）
+ブランチ: `wt/validity`（main `b5d8ee9` から分岐）
 
 ## 背景
 
