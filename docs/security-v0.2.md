@@ -28,8 +28,8 @@
   平文 `Node::start` はデモ・既存テスト用に残すが、本番経路は `start_tls` とする
 - 未実装（将来）:
   - 失効（CRL/OCSP）。CA 差し替え＝全ノード再発行が現行の失効手段
-  - SAN 運用ルール（現行 leaf は `localhost` + `127.0.0.1` のみ。本番は
-    ノードの dial 可能アドレスと一致させること）
+  - SAN 運用ルール（leaf は dial 可能アドレスと一致させること。
+    検証は `check_san_coverage` で行う。ロールアウト時の CI ゲート化は将来）
   - セッション再開・0-RTT の可否判断（現行は既定のまま）
 
 ## 2. 鍵管理
@@ -115,7 +115,8 @@
 
 - [x] handshake 失敗カウンタ（`TlsFailures`、PHASE-AUDIT。失敗内訳の分類は将来）
 - [ ] 失効手段（CRL/OCSP または CA ローテーション手順）
-- [ ] 本番 SAN 運用ルール（dial 可能アドレスとの一致検証）
+- [x] 本番 SAN 運用ルールと検証ヘルパー（`check_san_coverage`、完全一致＋
+  DNS 大文字小文字無視。PHASE-SAN。CI ゲート化は将来）
 - [ ] leaf ローテーションの無停止手順と epoch との整合
 - [x] §3 の監査イベントの実装: handshake 失敗（PHASE-AUDIT）、
   所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）。

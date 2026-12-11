@@ -198,6 +198,93 @@ impl TlsConfig {
     }
 }
 
+/// SAN coverage failure (security-v0.2 operational rule: the leaf must
+/// cover every address peers may dial).
+#[derive(Debug)]
+pub enum SanError {
+    /// Certificate bytes (or its SAN extension) unparsable.
+    Parse(String),
+    /// At least one dial address has no matching SAN entry.
+    Uncovered { addr: String, sans: Vec<String> },
+}
+
+impl std::fmt::Display for SanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SanError::Parse(e) => write!(f, "cannot parse certificate SANs: {e}"),
+            SanError::Uncovered { addr, sans } => write!(
+                f,
+                "dial address {addr} not covered by leaf SANs {sans:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SanError {}
+
+fn bytes_to_ip(b: &[u8]) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match b.len() {
+        4 => Some(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))),
+        16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(b);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+/// Verify a leaf certificate covers every address peers may dial
+/// (security-v0.2 §2 operational rule). Exact match only, no wildcards:
+/// IP literals match IP SANs, anything else matches DNS SANs
+/// case-insensitively (like WebPKI). Deployment/CI hook: run against the
+/// production dial addresses before rollout. An empty `addrs` list
+/// trivially passes.
+pub fn check_san_coverage(cert_der: &[u8], addrs: &[&str]) -> Result<(), SanError> {
+    use std::net::IpAddr;
+    use x509_parser::extensions::GeneralName;
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|e| SanError::Parse(format!("{e:?}")))?;
+    let ext = cert
+        .subject_alternative_name()
+        .map_err(|e| SanError::Parse(format!("{e:?}")))?;
+    let mut dns = Vec::new();
+    let mut ips = Vec::new();
+    let mut sans = Vec::new();
+    if let Some(ext) = ext {
+        for name in &ext.value.general_names {
+            match name {
+                GeneralName::DNSName(s) => {
+                    sans.push((*s).to_string());
+                    dns.push(s.to_lowercase());
+                }
+                GeneralName::IPAddress(b) => match bytes_to_ip(b) {
+                    Some(ip) => {
+                        sans.push(ip.to_string());
+                        ips.push(ip);
+                    }
+                    None => sans.push(format!("invalid-ip({b:?})")),
+                },
+                other => sans.push(format!("{other:?}")),
+            }
+        }
+    }
+    for addr in addrs {
+        let covered = match addr.parse::<IpAddr>() {
+            Ok(ip) => ips.contains(&ip),
+            Err(_) => dns.iter().any(|d| d == &addr.to_lowercase()),
+        };
+        if !covered {
+            return Err(SanError::Uncovered {
+                addr: addr.to_string(),
+                sans,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Reject certificates outside their validity window now, with a clear
 /// error instead of a mysterious handshake failure later.
 fn check_validity(der: &[u8], which: &str) -> Result<(), LoadError> {
@@ -620,6 +707,48 @@ mod tests {
         match cfg.expiry_status() {
             Err(LoadError::InvalidIdentity(_)) => {}
             other => panic!("expected InvalidIdentity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn san_coverage_accepts_minted_sans() {
+        let now = time::OffsetDateTime::now_utc();
+        let (_, cert_der, _) = mint_leaf(
+            now - time::Duration::hours(1),
+            now + time::Duration::days(30),
+        );
+        // Exact SANs from issue path: localhost + 127.0.0.1.
+        check_san_coverage(&cert_der, &["localhost", "127.0.0.1"]).unwrap();
+        // DNS matching ignores case, like WebPKI.
+        check_san_coverage(&cert_der, &["LOCALHOST"]).unwrap();
+        // Empty list trivially passes.
+        check_san_coverage(&cert_der, &[]).unwrap();
+    }
+
+    #[test]
+    fn san_coverage_rejects_undialable_or_bare_identities() {
+        let now = time::OffsetDateTime::now_utc();
+        let (_, cert_der, _) = mint_leaf(
+            now - time::Duration::hours(1),
+            now + time::Duration::days(30),
+        );
+        match check_san_coverage(&cert_der, &["192.168.0.1"]) {
+            Err(SanError::Uncovered { addr, sans }) => {
+                assert_eq!(addr, "192.168.0.1");
+                assert!(sans.iter().any(|s| s == "127.0.0.1"), "{sans:?}");
+            }
+            other => panic!("expected Uncovered, got {other:?}"),
+        }
+        // The test CA mints no SANs at all: nothing is covered.
+        let (ca_cert, _) = generate_cluster_ca().unwrap();
+        match check_san_coverage(&ca_der(&ca_cert), &["localhost"]) {
+            Err(SanError::Uncovered { sans, .. }) => assert!(sans.is_empty()),
+            other => panic!("expected Uncovered, got {other:?}"),
+        }
+        // Garbage bytes fail to parse, not as Uncovered.
+        match check_san_coverage(b"not a cert", &["localhost"]) {
+            Err(SanError::Parse(_)) => {}
+            other => panic!("expected Parse, got {other:?}"),
         }
     }
 }
