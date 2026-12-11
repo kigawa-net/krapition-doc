@@ -44,6 +44,16 @@ pub const COMPACT_KEEP_N: usize = 1000;
 /// heartbeat interval (design §15-4: 3〜5 heartbeat intervals).
 pub const DEFAULT_HB_INTERVAL: Duration = Duration::from_millis(100);
 pub const DEFAULT_DEAD_TIMEOUT: Duration = Duration::from_millis(500);
+/// v0.3-4 (continued): operation timeouts. All are generous upper bounds,
+/// an order of magnitude above failure detection, so transient stalls take
+/// the local-fallback path instead of hanging a task forever:
+/// - `FIRST_MESSAGE_TIMEOUT`: new socket must deliver the hello (peer id)
+/// - `CLAIM_ACK_TIMEOUT` / `HANDOFF_ACK_TIMEOUT`: ownership/handoff round trips
+/// - `DIAL_COOLDOWN`: minimum gap between redials of the same address
+pub const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CLAIM_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DIAL_COOLDOWN: Duration = Duration::from_secs(1);
 
 impl Role {
     fn epoch(&self) -> u64 {
@@ -561,7 +571,7 @@ impl Node {
             self.pending_claims.lock().await.remove(&(chunk_id, new_epoch));
             return Err(e);
         }
-        let accepted = tokio::time::timeout(Duration::from_secs(5), rx)
+        let accepted = tokio::time::timeout(CLAIM_ACK_TIMEOUT, rx)
             .await
             .map_err(|_| NodeError::Timeout)?
             .map_err(|_| NodeError::Timeout)?;
@@ -661,7 +671,7 @@ impl Node {
     async fn register_boxed(self: Arc<Self>, stream: BoxStream) {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let first = match tokio::time::timeout(
-            Duration::from_secs(5),
+            FIRST_MESSAGE_TIMEOUT,
             read_message(&mut reader),
         )
         .await
@@ -762,7 +772,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 .lock()
                 .await
                 .get(&addr)
-                .map(|t| t.elapsed() < Duration::from_secs(1))
+                .map(|t| t.elapsed() < DIAL_COOLDOWN)
                 .unwrap_or(false);
             if cooled {
                 continue;
@@ -1607,6 +1617,21 @@ mod tests {
     #[test]
     fn default_timing_is_five_heartbeats() {
         assert_eq!(DEFAULT_DEAD_TIMEOUT, DEFAULT_HB_INTERVAL * 5);
+    }
+
+    #[test]
+    fn operation_timeouts_dwarf_failure_detection() {
+        // Transient stalls take the local-fallback path, never hang a task:
+        // every wait is an order of magnitude above dead-timeout failover.
+        for t in [
+            FIRST_MESSAGE_TIMEOUT,
+            CLAIM_ACK_TIMEOUT,
+            HANDOFF_ACK_TIMEOUT,
+        ] {
+            assert!(t >= DEFAULT_DEAD_TIMEOUT * 10, "{t:?}");
+        }
+        // Redial cooling stays well above one heartbeat round.
+        assert!(DIAL_COOLDOWN > DEFAULT_HB_INTERVAL * 5);
     }
 
     #[tokio::test]

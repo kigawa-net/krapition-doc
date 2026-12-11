@@ -12,7 +12,6 @@ use krapition_protocol::{
     GhostEntity, Message,
 };
 use krapition_region::Bounds;
-use std::time::Duration;
 
 /// A neighboring chunk: who owns it and where it is.
 #[derive(Debug, Clone)]
@@ -326,7 +325,7 @@ impl Node {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_handoffs.lock().await.insert((to, id.0), tx);
-        let accepted = tokio::time::timeout(Duration::from_secs(5), rx)
+        let accepted = tokio::time::timeout(crate::node::HANDOFF_ACK_TIMEOUT, rx)
             .await
             .ok()
             .and_then(|r| r.ok())
