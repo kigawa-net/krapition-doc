@@ -43,9 +43,12 @@
 - 権限: 秘密鍵ファイルは owner-only を要求（Unix: `mode & 0o077 != 0` を拒否）。
   CA・leaf（秘密を含まない）は 0644 可。非 Unix は mode 検査不可のため素通し
   （運用側で担保すること）
+- 有効期限: `load_from_files` が CA・leaf の validity window を現在時刻と照合し、
+  範囲外は読込時に `LoadError::OutsideValidity` で拒否する
+  （期限切れ証明書が謎の handshake 失敗になることを防ぐ）。
+  期限の監視・更新アラートは将来（検証は読込時のみ）
 - 未実装（将来）:
   - ローテーション手順（leaf 更新時の無停止切り替え、 epoch との整合）
-  - 有効期限ポリシー（現行のテスト CA/leaf に期限方針なし）
   - 秘密鍵の保管残件（メモリ保持・マウント。ファイル権限は実装済み）
 
 ## 3. 監査
@@ -107,4 +110,7 @@
   集約・改ざん検知・保持期間は将来
 - [x] 秘密鍵のファイル権限検査（`load_from_files`、owner-only 要求。PHASE-KEYFILES。
   メモリ保持・マウントは将来）
+- [x] 有効期限の検証（`load_from_files` が CA・leaf の window を照合。
+  期限切れ・未発効を `OutsideValidity` で拒否。PHASE-VALIDITY。
+  監視・更新アラートは将来）
 - [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う

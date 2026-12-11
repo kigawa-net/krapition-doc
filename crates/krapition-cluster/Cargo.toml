@@ -15,3 +15,7 @@ tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "time", "sy
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rcgen = "0.13"
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+time = "0.3.55"
