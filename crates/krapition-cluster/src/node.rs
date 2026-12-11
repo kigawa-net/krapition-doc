@@ -716,6 +716,7 @@ impl Node {
                 }
             }
             me2.peers_tx.lock().await.remove(&peer);
+            me2.invalidate_ghost_baselines_for(peer).await;
         });
         self.tasks.lock().await.push(write_task);
         self.tasks.lock().await.push(read_task);
@@ -1729,5 +1730,113 @@ mod tests {
         assert_eq!(wa.col_vel(), wb.col_vel());
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    fn static_world_at(x: f64) -> krapition_physics::krapition_ecs::World {
+        let mut w = krapition_physics::krapition_ecs::World::new();
+        w.spawn(
+            EntityId(1),
+            Transform {
+                position: [x, 50.0, 50.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            Velocity {
+                linear: [0.0; 3],
+                angular: [0.0; 3],
+            },
+            RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.0,
+                restitution: 1.0,
+            },
+            0.5,
+        )
+        .unwrap();
+        w
+    }
+
+    fn pair_bounds() -> (krapition_region::Bounds, krapition_region::Bounds) {
+        (
+            krapition_region::Bounds {
+                min: [0.0, 0.0, 0.0],
+                max: [100.0, 100.0, 100.0],
+            },
+            krapition_region::Bounds {
+                min: [100.0, 0.0, 0.0],
+                max: [200.0, 100.0, 100.0],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn restarted_neighbor_gets_ghosts_again() {
+        use crate::boundary::Neighbor;
+        let (b1, b2) = pair_bounds();
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "mesh",
+        )
+        .await;
+        a.add_active_chunk(1, Chunk::new(static_world_at(99.0), [0.0; 3]), 1)
+            .await;
+        a.set_bounds(1, b1).await;
+        a.add_neighbor(
+            1,
+            Neighbor {
+                chunk: 2,
+                owner: b.my_id(),
+                bounds: b2,
+            },
+        )
+        .await;
+
+        // Static border: first round sends, second is suppressed.
+        assert_eq!(a.sync_round(1, 5.0).await.unwrap().ghosts_sent, 1);
+        wait_for(
+            || async { !b.ghosts_for(2, 1).await.is_empty() },
+            3000,
+            "delivered",
+        )
+        .await;
+        assert_eq!(a.sync_round(1, 5.0).await.unwrap().ghosts_sent, 0);
+
+        // B dies and restarts with an empty ghost store. A must notice the
+        // dropped connection and forget the baseline, or the restarted
+        // neighbor stays blind forever on a static border.
+        b.shutdown().await;
+        wait_for(
+            || async { a.peers_tx.lock().await.is_empty() },
+            3000,
+            "a drops b",
+        )
+        .await;
+        let c = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&c.my_id()) },
+            3000,
+            "remesh",
+        )
+        .await;
+        {
+            let mut nb = a.neighbors.lock().await;
+            for n in nb.get_mut(&1).into_iter().flatten() {
+                if n.chunk == 2 {
+                    n.owner = c.my_id();
+                }
+            }
+        }
+        let r = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r.ghosts_sent, 1, "restarted neighbor must be resent");
+        wait_for(
+            || async { !c.ghosts_for(2, 1).await.is_empty() },
+            3000,
+            "redelivered",
+        )
+        .await;
+        a.shutdown().await;
+        c.shutdown().await;
     }
 }
