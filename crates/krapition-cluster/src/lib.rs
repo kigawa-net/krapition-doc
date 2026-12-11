@@ -13,8 +13,10 @@ pub mod node;
 pub mod node_id;
 pub mod tls;
 pub mod transport;
+pub mod uri;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
 pub use node::{Node, RoleEvents, TlsFailures};
+pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next};
 pub use node_id::NodeId;

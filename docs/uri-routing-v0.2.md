@@ -107,8 +107,10 @@ return Unknown   # TTL 切れ
 
 ## 7. 実装チェックリスト（将来）
 
-- [ ] URI parse/format（`krapition://{cluster}/{chunk}/{entity}`、十進）
-- [ ] 解決応答型（Found / Hints / Unknown）と問合せ窓口
-- [ ] クライアント側反復解決（visited + TTL 16）
+- [x] URI parse/format（`krapition://{cluster}/{chunk}/{entity}`、十進。
+  `EntityUri`、PHASE-URI-TYPES）
+- [x] 解決語彙と純粋 next-hop 選択（`ResolveOutcome`、`choose_next`。
+  問合せ窓口なしで使える部分）
+- [ ] 問合せ窓口（解決面）
 - [ ] epoch 付き利用と stale 時再解決の呼び出し側規約
 - [ ] §5 の gossip 拡張（必要になったら）
