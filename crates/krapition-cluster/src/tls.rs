@@ -751,4 +751,58 @@ mod tests {
             other => panic!("expected Parse, got {other:?}"),
         }
     }
+
+    /// Measures the evaluated default (security-v0.2 §1): the stock configs
+    /// produce full handshakes every time — no session resumption.
+    /// rustls 0.23 defaults the server ticketer to NeverProducesTickets and
+    /// max_tls13_tickets to 0, so reconnects always pay the full handshake.
+    /// This test pins that behavior: if a dependency upgrade starts
+    /// resuming, revisit the §1 decision explicitly.
+    #[tokio::test]
+    async fn handshakes_are_full_without_ticket_producer() {
+        use rustls::HandshakeKind;
+        use tokio::net::{TcpListener, TcpStream};
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let ca_der = ca_der(&ca_cert);
+        let (s_cert, s_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let (c_cert, c_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let server_cfg = TlsConfig {
+            ca_der: ca_der.clone(),
+            cert_der: s_cert,
+            key_der: s_key,
+        };
+        let client_cfg = TlsConfig {
+            ca_der,
+            cert_der: c_cert,
+            key_der: c_key,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let acceptor =
+                tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&server_cfg).unwrap()));
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                acceptor.accept(stream).await.unwrap();
+            }
+        });
+        // One client connector for both dials, as Node reuses its TlsState:
+        // a shared resumption store is the precondition for resuming.
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(client_config(&client_cfg).unwrap()));
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(loopback_server_name(), stream)
+                .await
+                .unwrap();
+            kinds.push(tls.get_ref().1.handshake_kind());
+        }
+        server.await.unwrap();
+        assert_eq!(
+            kinds,
+            vec![Some(HandshakeKind::Full), Some(HandshakeKind::Full)]
+        );
+    }
 }
