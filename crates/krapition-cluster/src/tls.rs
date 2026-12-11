@@ -214,6 +214,41 @@ fn check_validity(der: &[u8], which: &str) -> Result<(), LoadError> {
     })
 }
 
+/// Remaining lifetime of one certificate in whole days (negative = expired).
+/// Monitoring hook for expiry alerting (security-v0.2 §2): poll
+/// [`TlsConfig::expiry_status`] and alert below your rotation lead time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertExpiry {
+    /// `"ca"` or `"leaf"`.
+    pub which: &'static str,
+    pub not_after: String,
+    pub days_left: i64,
+}
+
+impl TlsConfig {
+    /// Parse CA and leaf validity windows and report remaining days.
+    /// Parse failures surface as [`LoadError::InvalidIdentity`].
+    pub fn expiry_status(&self) -> Result<Vec<CertExpiry>, LoadError> {
+        [("ca", &self.ca_der), ("leaf", &self.cert_der)]
+            .into_iter()
+            .map(|(which, der)| {
+                let (_, cert) = x509_parser::parse_x509_certificate(der)
+                    .map_err(|e| LoadError::InvalidIdentity(format!("{which}: {e:?}")))?;
+                let v = cert.validity();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                Ok(CertExpiry {
+                    which,
+                    not_after: v.not_after.to_string(),
+                    days_left: (v.not_after.timestamp() - now) / 86400,
+                })
+            })
+            .collect()
+    }
+}
+
 #[cfg(unix)]
 fn check_key_permissions(path: &std::path::Path) -> Result<(), LoadError> {
     use std::os::unix::fs::PermissionsExt;
@@ -433,19 +468,14 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn write_identity(
-        tag: &str,
+    /// Mint a leaf with an explicit validity window. Not file-related,
+    /// so this helper is available on all platforms.
+    fn mint_leaf(
         not_before: time::OffsetDateTime,
         not_after: time::OffsetDateTime,
-    ) -> (
-        std::path::PathBuf,
-        std::path::PathBuf,
-        std::path::PathBuf,
-    ) {
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
         use std::net::IpAddr;
-        use std::os::unix::fs::PermissionsExt;
         let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params.subject_alt_names.push(SanType::IpAddress(
@@ -459,12 +489,31 @@ mod tests {
         params.not_after = not_after;
         let key = KeyPair::generate().unwrap();
         let leaf = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+        (
+            ca_der(&ca_cert),
+            leaf.der().to_vec(),
+            key.serialize_der(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_identity(
+        tag: &str,
+        not_before: time::OffsetDateTime,
+        not_after: time::OffsetDateTime,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let (ca, cert, key) = mint_leaf(not_before, not_after);
         let ca_p = test_file(&format!("{tag}-ca.der"));
         let cert_p = test_file(&format!("{tag}-cert.der"));
         let key_p = test_file(&format!("{tag}-key.der"));
-        std::fs::write(&ca_p, ca_der(&ca_cert)).unwrap();
-        std::fs::write(&cert_p, leaf.der()).unwrap();
-        std::fs::write(&key_p, key.serialize_der()).unwrap();
+        std::fs::write(&ca_p, ca).unwrap();
+        std::fs::write(&cert_p, cert).unwrap();
+        std::fs::write(&key_p, key).unwrap();
         std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600)).unwrap();
         (ca_p, cert_p, key_p)
     }
@@ -518,6 +567,59 @@ mod tests {
         assert!(!cfg.cert_der.is_empty());
         for p in [&ca_p, &cert_p, &key_p] {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn expiry_status_reports_remaining_days() {
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_der, cert_der, key_der) = mint_leaf(
+            now - time::Duration::hours(1),
+            now + time::Duration::days(10),
+        );
+        let cfg = TlsConfig {
+            ca_der,
+            cert_der,
+            key_der,
+        };
+        let st = cfg.expiry_status().unwrap();
+        assert_eq!(st.len(), 2);
+        let leaf = st.iter().find(|s| s.which == "leaf").unwrap();
+        // 10-day window, truncated: robust to the seconds between mint and check.
+        assert!((9..=10).contains(&leaf.days_left), "{leaf:?}");
+        assert!(!leaf.not_after.is_empty());
+    }
+
+    #[test]
+    fn expiry_status_flags_expired_leaf() {
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_der, cert_der, key_der) = mint_leaf(
+            now - time::Duration::days(2),
+            now - time::Duration::days(1),
+        );
+        let cfg = TlsConfig {
+            ca_der,
+            cert_der,
+            key_der,
+        };
+        let st = cfg.expiry_status().unwrap();
+        let leaf = st.iter().find(|s| s.which == "leaf").unwrap();
+        assert!(leaf.days_left < 0, "{leaf:?}");
+        // The CA itself is fresh: only the leaf is negative.
+        let ca = st.iter().find(|s| s.which == "ca").unwrap();
+        assert!(ca.days_left > 0, "{ca:?}");
+    }
+
+    #[test]
+    fn expiry_status_rejects_unparsable_bytes() {
+        let cfg = TlsConfig {
+            ca_der: b"not a cert".to_vec(),
+            cert_der: vec![],
+            key_der: vec![],
+        };
+        match cfg.expiry_status() {
+            Err(LoadError::InvalidIdentity(_)) => {}
+            other => panic!("expected InvalidIdentity, got {other:?}"),
         }
     }
 }

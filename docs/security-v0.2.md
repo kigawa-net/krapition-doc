@@ -45,8 +45,20 @@
   （運用側で担保すること）
 - 有効期限: `load_from_files` が CA・leaf の validity window を現在時刻と照合し、
   範囲外は読込時に `LoadError::OutsideValidity` で拒否する
-  （期限切れ証明書が謎の handshake 失敗になることを防ぐ）。
-  期限の監視・更新アラートは将来（検証は読込時のみ）
+  （期限切れ証明書が謎の handshake 失敗になることを防ぐ）
+- 期限の監視: `TlsConfig::expiry_status()` が CA・leaf の残日数
+  （`CertExpiry { which, not_after, days_left }`、負数 = 期限切れ）を返す。
+  ポーリングして自前の更新リードタイムを下回ったらアラートすること。
+  検証はポーリング時のみ（常駐監視スレッドは持たない）
+- ローテーション手順（無停止。既存 API の組み合わせ）:
+  1. 更新対象ノードの各 Active chunk を `migrate_chunk_to(chunk, peer)` で
+     peer に移譲する（freeze + snapshot + claim + ack。epoch は引継がれる）
+  2. 空になったノードを停止する（役割なしのため failover 対象もない）
+  3. 新 leaf（同一 CA）で `start_tls` し直し、bootstrap addr から再参加する。
+     NodeId は起動ごとに採番されるため、新旧の取り違えは起きない
+  4. 必要なら chunk を移し戻す（通常の voluntary migration）
+  注意: CA 自体の差し替えは全ノード再発行が必要（失効基盤なしの代償。
+  CA 期限は leaf より十分長く取っておくこと）
 - 未実装（将来）:
   - ローテーション手順（leaf 更新時の無停止切り替え、 epoch との整合）
   - 秘密鍵の保管残件（メモリ保持・マウント。ファイル権限は実装済み）
@@ -110,7 +122,9 @@
   集約・改ざん検知・保持期間は将来
 - [x] 秘密鍵のファイル権限検査（`load_from_files`、owner-only 要求。PHASE-KEYFILES。
   メモリ保持・マウントは将来）
-- [x] 有効期限の検証（`load_from_files` が CA・leaf の window を照合。
-  期限切れ・未発効を `OutsideValidity` で拒否。PHASE-VALIDITY。
-  監視・更新アラートは将来）
+- [x] 有効期限の検証と監視フック（`load_from_files` が CA・leaf の window を照合。
+  期限切れ・未発効を `OutsideValidity` で拒否。残日数は `expiry_status()` で
+  ポーリング。PHASE-VALIDITY / PHASE-CERTLIFE）
+- [x] leaf ローテーションの手順書（migrate による drain＋再参加。PHASE-CERTLIFE。
+  無停止切替の自動化・CA 差し替えは将来）
 - [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う
