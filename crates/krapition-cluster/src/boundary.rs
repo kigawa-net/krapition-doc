@@ -12,6 +12,7 @@ use krapition_protocol::{
     GhostEntity, Message,
 };
 use krapition_region::Bounds;
+use std::collections::HashSet;
 
 /// A neighboring chunk: who owns it and where it is.
 #[derive(Debug, Clone)]
@@ -45,7 +46,38 @@ impl Node {
     }
 
     pub async fn add_neighbor(&self, chunk: ChunkId, neighbor: Neighbor) {
-        self.neighbors.lock().await.entry(chunk).or_default().push(neighbor);
+        // One entry per neighbor chunk: re-adding (e.g. after an ownership
+        // change) replaces instead of duplicating sends.
+        let mut map = self.neighbors.lock().await;
+        let list = map.entry(chunk).or_default();
+        if let Some(pos) = list.iter().position(|n| n.chunk == neighbor.chunk) {
+            list[pos] = neighbor;
+        } else {
+            list.push(neighbor);
+        }
+    }
+
+    /// Drop ghost baselines served to `peer`. A reconnected peer may have
+    /// lost its ghost store (restart), and replace-semantics mean a skipped
+    /// resend would leave it blind forever on a static border.
+    pub(crate) async fn invalidate_ghost_baselines_for(&self, peer: NodeId) {
+        let owned: HashSet<ChunkId> = {
+            self.neighbors
+                .lock()
+                .await
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|n| n.owner == peer)
+                .map(|n| n.chunk)
+                .collect()
+        };
+        if owned.is_empty() {
+            return;
+        }
+        self.ghost_baseline
+            .lock()
+            .await
+            .retain(|(_, nb), _| !owned.contains(nb));
     }
 
     /// Read-only ghost copies currently stored for (`chunk`, `neighbor`).
@@ -632,6 +664,31 @@ mod tests {
         let vb = wb.col_vel()[wb.slot_of(EntityId(2)).unwrap()][0];
         assert!((va - -2.0).abs() < 1e-4, "a vel = {va}");
         assert!((vb - 2.0).abs() < 1e-4, "b vel = {vb}");
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn readding_neighbor_replaces_instead_of_duplicating() {
+        let (a, b) = pair().await;
+        // pair() registers chunk 2 once; re-adding the same chunk (e.g. after
+        // an ownership change) must replace, not duplicate sends.
+        a.add_neighbor(
+            1,
+            Neighbor {
+                chunk: 2,
+                owner: b.my_id(),
+                bounds: bounds2(),
+            },
+        )
+        .await;
+        let n = a.neighbors.lock().await.get(&1).cloned().unwrap_or_default();
+        assert_eq!(n.iter().filter(|x| x.chunk == 2).count(), 1);
+        // Static entity: one send on the first round, none after.
+        let mut w1 = World::new();
+        spawn(&mut w1, 1, 99.0, 0.0);
+        a.add_active_chunk(1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+        assert_eq!(a.sync_round(1, 5.0).await.unwrap().ghosts_sent, 1);
         a.shutdown().await;
         b.shutdown().await;
     }
