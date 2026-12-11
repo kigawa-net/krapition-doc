@@ -137,6 +137,13 @@ pub enum LoadError {
     Io(std::io::Error),
     /// Private key file is readable beyond its owner (security-v0.2 §2).
     KeyPermissions { path: String, mode: u32 },
+    /// A CA or leaf certificate is outside its validity window now.
+    /// `which` is `"ca"` or `"leaf"`.
+    OutsideValidity {
+        which: String,
+        not_before: String,
+        not_after: String,
+    },
     /// Bytes are not a usable CA/leaf/key triple.
     InvalidIdentity(String),
 }
@@ -148,6 +155,14 @@ impl std::fmt::Display for LoadError {
             LoadError::KeyPermissions { path, mode } => write!(
                 f,
                 "private key {path} is group/other-readable (mode {mode:o}); chmod 600"
+            ),
+            LoadError::OutsideValidity {
+                which,
+                not_before,
+                not_after,
+            } => write!(
+                f,
+                "{which} certificate outside validity window ({not_before}..{not_after})"
             ),
             LoadError::InvalidIdentity(e) => write!(f, "invalid tls identity: {e}"),
         }
@@ -170,6 +185,8 @@ impl TlsConfig {
         let cert_der = std::fs::read(cert_path.as_ref()).map_err(LoadError::Io)?;
         let key_der = std::fs::read(key_path.as_ref()).map_err(LoadError::Io)?;
         check_key_permissions(key_path.as_ref())?;
+        check_validity(&ca_der, "ca")?;
+        check_validity(&cert_der, "leaf")?;
         let cfg = Self {
             ca_der,
             cert_der,
@@ -179,6 +196,22 @@ impl TlsConfig {
         client_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
         Ok(cfg)
     }
+}
+
+/// Reject certificates outside their validity window now, with a clear
+/// error instead of a mysterious handshake failure later.
+fn check_validity(der: &[u8], which: &str) -> Result<(), LoadError> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der)
+        .map_err(|e| LoadError::InvalidIdentity(format!("{which}: {e:?}")))?;
+    let v = cert.validity();
+    if v.is_valid() {
+        return Ok(());
+    }
+    Err(LoadError::OutsideValidity {
+        which: which.to_string(),
+        not_before: v.not_before.to_string(),
+        not_after: v.not_after.to_string(),
+    })
 }
 
 #[cfg(unix)]
@@ -398,5 +431,93 @@ mod tests {
             client.is_err() || server_res.is_err(),
             "rogue CA must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    fn write_identity(
+        tag: &str,
+        not_before: time::OffsetDateTime,
+        not_after: time::OffsetDateTime,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
+        use std::net::IpAddr;
+        use std::os::unix::fs::PermissionsExt;
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.subject_alt_names.push(SanType::IpAddress(
+            "127.0.0.1".parse::<IpAddr>().unwrap(),
+        ));
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.not_before = not_before;
+        params.not_after = not_after;
+        let key = KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+        let ca_p = test_file(&format!("{tag}-ca.der"));
+        let cert_p = test_file(&format!("{tag}-cert.der"));
+        let key_p = test_file(&format!("{tag}-key.der"));
+        std::fs::write(&ca_p, ca_der(&ca_cert)).unwrap();
+        std::fs::write(&cert_p, leaf.der()).unwrap();
+        std::fs::write(&key_p, key.serialize_der()).unwrap();
+        std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (ca_p, cert_p, key_p)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_files_rejects_expired_leaf() {
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_p, cert_p, key_p) = write_identity(
+            "expired",
+            now - time::Duration::days(2),
+            now - time::Duration::days(1),
+        );
+        match TlsConfig::load_from_files(&ca_p, &cert_p, &key_p) {
+            Err(LoadError::OutsideValidity { which, .. }) => assert_eq!(which, "leaf"),
+            other => panic!("expected OutsideValidity, got {other:?}"),
+        }
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_files_rejects_not_yet_valid_leaf() {
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_p, cert_p, key_p) = write_identity(
+            "future",
+            now + time::Duration::days(1),
+            now + time::Duration::days(2),
+        );
+        match TlsConfig::load_from_files(&ca_p, &cert_p, &key_p) {
+            Err(LoadError::OutsideValidity { which, .. }) => assert_eq!(which, "leaf"),
+            other => panic!("expected OutsideValidity, got {other:?}"),
+        }
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_files_accepts_fresh_identity() {
+        let now = time::OffsetDateTime::now_utc();
+        let (ca_p, cert_p, key_p) = write_identity(
+            "fresh",
+            now - time::Duration::hours(1),
+            now + time::Duration::days(30),
+        );
+        let cfg = TlsConfig::load_from_files(&ca_p, &cert_p, &key_p).unwrap();
+        assert!(!cfg.cert_der.is_empty());
+        for p in [&ca_p, &cert_p, &key_p] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
