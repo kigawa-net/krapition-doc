@@ -166,6 +166,23 @@ async fn main() {
             metrics.counter(&format!("node_a_recv_{name}"), recv[i]);
         }
     }
+    // Audit signals (security-v0.2 §3), node A side. Emitted unconditionally
+    // so the exposition documents the available signals even when zero.
+    let tf = a.tls_failure_stats().await;
+    metrics.counter("node_a_tls_accept_failures", tf.accept);
+    metrics.counter("node_a_tls_dial_failures", tf.dial);
+    let re = a.role_event_stats().await;
+    metrics.gauge("node_a_claims_accepted", re.claims_accepted as f64);
+    metrics.gauge("node_a_claims_rejected", re.claims_rejected as f64);
+    metrics.gauge("node_a_failover_promotions", re.failover_promotions as f64);
+    metrics.gauge(
+        "node_a_migrations_completed",
+        re.migrations_completed as f64,
+    );
+    metrics.gauge(
+        "node_a_partitions_observed",
+        re.partitions_observed as f64,
+    );
     println!("--- prometheus ---\n{}", metrics.render_prometheus());
 
     // Conservation: no loss, no duplication across the migration.

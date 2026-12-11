@@ -13,7 +13,9 @@ cargo run --release -p krapition-demo
 - `entities: 2000 (started 2000)` — 保全則成立
 - `handoffs A->B: 600前後` — 境界通過が発生
 - `wall time: <1s`、`throughput: 1千万 entity-steps/s級`
-- Prometheus exposition が出力される
+- Prometheus exposition が出力される（メッセージ送受信数＋監査カウンタ
+  `tls_*_failures` / `claims_*` / `failover_promotions` /
+  `migrations_completed` / `partitions_observed`）
 
 `unrouted: {"no owner": N}` は遠方壁外に漂う粒子（所有者なし・保持）の件数であり、異常ではない。
 
