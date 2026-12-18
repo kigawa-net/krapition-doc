@@ -119,6 +119,18 @@ loop {
    heartbeat 頻度は変わらない
 2. 解決面のキャッシュ＋epoch 無効化（`ghost_baseline` と同型。
    鍵は `(chunk, epoch)`、epoch 遷移で破棄）
+   **→ 評価して見送り（2026-12-19、PHASE-RESOLVE-CACHE 記録）**:
+   - ノード側 `resolve_chunk` の内部参照は Hash lookup 級で軽く、
+     キャッシュの便益が小さい
+   - `Found` の成立要件は owner の **direct alive 確認**であり、その鮮度は
+     heartbeat 毎に変わる。キャッシュすると dead owner に `Found` を返し
+     続けることになり、§4「推測しない」と矛盾する（epoch は owner の
+     dead 判定と独立に進まないため、epoch 鍵だけでは無効化しきれない）
+   - client 側キャッシュも同様に、利用前に alive 確認が要り結局
+     resolve と同コスト。addr 単体なら epoch とセットで不変なので
+     保存価値は低い
+   - 再検討条件: resolve の呼び出し頻度が上がり、かつ alive を含まない
+     応答（例: addr と epoch のみ）を許す要件が出たとき
 3. Byzantine（正しい署名で嘘の所有を主張）への検証つき所有宣言。
    現行は crash-stop 仮定（security-v0.2 §4）
 
@@ -142,4 +154,5 @@ loop {
 - [x] epoch 付き利用と stale 時再解決の呼び出し側規約（§4 に
   `resolve_loop` と retry パターンを明文化。PHASE-CLIENTLOOP）
 - [x] §5 の gossip 拡張（§5-1 所有マップは PHASE-GOSHIPOWN で実装。
-  §5-2 解決キャッシュ・§5-3 検証つき宣言は将来）
+  §5-2 キャッシュは評価して見送り〔理由は §5-2〕、§5-3 検証つき宣言は
+  将来）
