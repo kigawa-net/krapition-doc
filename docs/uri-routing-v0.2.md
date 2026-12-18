@@ -112,9 +112,11 @@ loop {
 現行設計で足りないのは「隣接外の所有者を 1 ホップで知る」手段である。
 必要になったら以下を検討する（いずれも本書の手順と両立する）:
 
-1. gossip に chunk 所有マップを載せる（`PeerHint` の拡張）。
-   所有権変更（epoch 遷移）で版数を上げ、古い版を無視する。
-   トラフィックは所有変更時のみで、定常 heartbeat は増やさない
+1. ~~gossip に chunk 所有マップを載せる（`PeerHint` の拡張）~~ → 実装済み
+   （PHASE-GOSHIPOWN）。`HeartbeatPayload.owned`（`OwnedHint` =
+   chunk + epoch + owner）、`PROTOCOL_VERSION = 2`。受信側は最高 epoch を
+   採用し、自役割を持つ chunk はスキップ。所有権変更時のみ内容が変わるため
+   heartbeat 頻度は変わらない
 2. 解決面のキャッシュ＋epoch 無効化（`ghost_baseline` と同型。
    鍵は `(chunk, epoch)`、epoch 遷移で破棄）
 3. Byzantine（正しい署名で嘘の所有を主張）への検証つき所有宣言。
@@ -139,4 +141,5 @@ loop {
   確認して Found、neighbor 由来は Hints、手がかりなしなら Unknown）
 - [x] epoch 付き利用と stale 時再解決の呼び出し側規約（§4 に
   `resolve_loop` と retry パターンを明文化。PHASE-CLIENTLOOP）
-- [ ] §5 の gossip 拡張（必要になったら）
+- [x] §5 の gossip 拡張（§5-1 所有マップは PHASE-GOSHIPOWN で実装。
+  §5-2 解決キャッシュ・§5-3 検証つき宣言は将来）

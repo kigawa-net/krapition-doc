@@ -510,7 +510,7 @@ mod tests {
         let src = [1u8; 32];
         let out = Message::Heartbeat {
             source: src,
-            payload: krapition_protocol::HeartbeatPayload { known_peers: vec![] },
+            payload: krapition_protocol::HeartbeatPayload { known_peers: vec![], owned: vec![] },
         };
         write_message(&mut tls, src, 0, 0, &out).await.unwrap();
         let back = server.await.unwrap();

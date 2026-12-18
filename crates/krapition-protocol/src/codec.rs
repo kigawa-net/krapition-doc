@@ -154,7 +154,7 @@ mod tests {
         let msgs = vec![
             Message::Heartbeat {
                 source: src,
-                payload: HeartbeatPayload { known_peers: vec![] },
+                payload: HeartbeatPayload { known_peers: vec![], owned: vec![] },
             },
             Message::LogAck {
                 source: src,
@@ -213,7 +213,7 @@ mod tests {
             0,
             &Message::Heartbeat {
                 source: src,
-                payload: HeartbeatPayload { known_peers: vec![] },
+                payload: HeartbeatPayload { known_peers: vec![], owned: vec![] },
             },
         )
         .unwrap();

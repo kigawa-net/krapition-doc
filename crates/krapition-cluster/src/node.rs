@@ -9,7 +9,7 @@ use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
     ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, MsgType,
-    OwnershipAckPayload, OwnershipClaimPayload, PeerHint, SnapshotDataPayload,
+    OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, SnapshotDataPayload,
     SnapshotRequestPayload,
 };
 use krapition_region::Bounds;
@@ -123,6 +123,9 @@ pub struct Node {
     /// [`SNAPSHOT_EVERY_N`] applied events by [`Node::step_chunk_until`];
     /// served to lagging standbys that outran the compacted log.
     snap_cache: Mutex<HashMap<ChunkId, Snapshot>>,
+    /// Gossiped ownership facts (uri-routing-v0.2 §5-1): highest epoch seen
+    /// per chunk, minus chunks I manage myself (my roles win).
+    ownership: Mutex<HashMap<ChunkId, (NodeId, u64)>>,
     msg_sent: Mutex<[u64; MsgType::COUNT]>,
     msg_recv: Mutex<[u64; MsgType::COUNT]>,
     tls_failures: Mutex<TlsFailures>,
@@ -208,6 +211,7 @@ impl Node {
             ghost_baseline: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
             snap_cache: Mutex::new(HashMap::new()),
+            ownership: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; MsgType::COUNT]),
             msg_recv: Mutex::new([0; MsgType::COUNT]),
             tls_failures: Mutex::new(TlsFailures::default()),
@@ -764,6 +768,23 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             // the client should retry rather than guess.
             return ResolveOutcome::Unknown;
         }
+        // 1.5. Ownership gossip (uri-routing-v0.2 §5-1): a chunk I neither
+        //      own nor neighbor may still be resolvable from heartbeats.
+        let gossiped = {
+            let owned = self.ownership.lock().await;
+            owned.get(&chunk).copied()
+        };
+        if let Some((owner, epoch)) = gossiped {
+            if owner != self.id {
+                if let Some(addr) = self.addr_of(owner).await {
+                    if self.is_peer_alive(owner).await {
+                        return ResolveOutcome::Found { addr, epoch };
+                    }
+                }
+                // Owner known but unobserved alive (or address not learned
+                // yet): fall through to the neighbor table, then Unknown.
+            }
+        }
         // 2. Neighbor table: candidate owners of a chunk I do not hold.
         //    Collect under the neighbors lock, then look up addresses one
         //    by one (membership has its own lock; never nest the two).
@@ -817,7 +838,51 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             id: self.id.0,
             addr: self.advertise_addr.clone(),
         });
-        HeartbeatPayload { known_peers: known }
+        // Ownership gossip (uri-routing-v0.2 §5-1): my Active chunks with
+        // epochs. Content changes only on ownership transitions.
+        let owned: Vec<OwnedHint> = {
+            let roles = self.roles.lock().await;
+            roles
+                .iter()
+                .filter_map(|(chunk, role)| match role {
+                    Role::Active { epoch, .. } => Some(OwnedHint {
+                        chunk: *chunk,
+                        epoch: *epoch,
+                        owner: self.id.0,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+        HeartbeatPayload {
+            known_peers: known,
+            owned,
+        }
+    }
+
+    /// Adopt gossiped ownership facts, keeping the highest epoch per chunk.
+    /// Chunks I manage myself are skipped: my roles are authoritative
+    /// (a stale peer must not overwrite my own view of my chunks).
+    pub(crate) async fn note_ownership(&self, hints: &[OwnedHint]) {
+        if hints.is_empty() {
+            return;
+        }
+        let mine: HashSet<ChunkId> = {
+            let roles = self.roles.lock().await;
+            roles.keys().copied().collect()
+        };
+        let mut map = self.ownership.lock().await;
+        for h in hints {
+            if mine.contains(&h.chunk) {
+                continue;
+            }
+            match map.get(&h.chunk) {
+                Some((_, epoch)) if *epoch >= h.epoch => {} // stale or duplicate
+                _ => {
+                    map.insert(h.chunk, (NodeId(h.owner), h.epoch));
+                }
+            }
+        }
     }
 
     async fn heartbeat_round(self: Arc<Self>) {
@@ -954,6 +1019,8 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                         me.dial(dial_addr).await;
                     }
                 }
+                // Ownership gossip (uri-routing-v0.2 §5-1).
+                self.note_ownership(&payload.owned).await;
             }
             Message::LogBatch { source, payload } => {
                 self.handle_log_batch(NodeId(source), payload).await;
@@ -1711,6 +1778,56 @@ mod tests {
         a.add_active_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1)
             .await;
         (a, b)
+    }
+
+    #[tokio::test]
+    async fn gossip_spreads_ownership_for_resolve() {
+        use crate::uri::ResolveOutcome;
+        let (a, b) = pair_for_resolve().await; // a owns chunk 1 (active)
+        // B holds no role and no neighbor for chunk 1: only heartbeats can
+        // teach it. Liveness and ownership adoption happen in the same
+        // handler but not atomically, so poll until the gossip lands.
+        wait_for(
+            || async { matches!(b.resolve_chunk(1).await, ResolveOutcome::Found { .. }) },
+            3000,
+            "ownership gossip lands",
+        )
+        .await;
+        match b.resolve_chunk(1).await {
+            ResolveOutcome::Found { addr, epoch } => {
+                assert_eq!(addr, a.addr());
+                assert_eq!(epoch, 1);
+            }
+            other => panic!("expected Found via ownership gossip, got {other:?}"),
+        }
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ownership_gossip_keeps_highest_epoch_and_own_roles() {
+        let n = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        // I own chunk 5 myself: gossip must not overwrite my view.
+        n.add_active_chunk(5, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 9)
+            .await;
+        let peer = NodeId([9u8; 32]);
+        let mk = |chunk: u64, epoch: u64| OwnedHint {
+            chunk,
+            epoch,
+            owner: peer.0,
+        };
+        n.note_ownership(&[mk(5, 1), mk(7, 3)]).await;
+        {
+            let map = n.ownership.lock().await;
+            assert!(!map.contains_key(&5), "own role must win over gossip");
+            assert_eq!(map.get(&7).map(|(o, e)| (*o, *e)), Some((peer, 3)));
+        }
+        // Stale version (epoch 1 < 3) is ignored; newer (7) is adopted.
+        n.note_ownership(&[mk(7, 1)]).await;
+        assert_eq!(n.ownership.lock().await.get(&7).map(|(_, e)| *e), Some(3));
+        n.note_ownership(&[mk(7, 7)]).await;
+        assert_eq!(n.ownership.lock().await.get(&7).map(|(_, e)| *e), Some(7));
+        n.shutdown().await;
     }
 
     #[tokio::test]
