@@ -117,6 +117,10 @@ struct App {
     follow: bool,
     /// デモ撮影用: 表示モードを自動で切り替える周期[秒]（KRAPITION_CYCLE_SEC、0で無効）
     cycle_sec: f64,
+    /// デモ撮影用: 追従カメラをゆるく周回させる（KRAPITION_ORBIT=1）
+    orbit: bool,
+    /// デモ撮影用: 加算ブレンド（KRAPITION_GLOW=1）
+    glow: bool,
 }
 
 impl App {
@@ -145,6 +149,8 @@ impl App {
             last_contacts: 0,
             last_step_ms: 0.0,
             follow: std::env::var("KRAPITION_FOLLOW").map(|v| v != "0").unwrap_or(false),
+            orbit: std::env::var("KRAPITION_ORBIT").map(|v| v == "1").unwrap_or(false),
+            glow: std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false),
             cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
@@ -182,16 +188,28 @@ impl App {
         // デモ撮影用: 落下していく雲の重心・広がりにカメラを合わせる
         if self.follow {
             if let Some((c, spread)) = cloud_stats(chunk.world()) {
-                let dir = (self.camera.eye - self.camera.target).normalize();
                 let dist = 30.0f32.max(spread * 2.6);
                 self.camera.target = Vec3::new(c[0], c[1], c[2]);
-                self.camera.eye = self.camera.target + dir * dist;
+                if self.orbit {
+                    // 追従しつつゆるく周回する（シミュレーション時間を位相に使う）
+                    let ang = (self.sim_time as f32) * 0.16;
+                    self.camera.eye = self.camera.target
+                        + Vec3::new(ang.cos() * dist, dist * 0.45, ang.sin() * dist);
+                } else {
+                    let dir = (self.camera.eye - self.camera.target).normalize();
+                    self.camera.eye = self.camera.target + dir * dist;
+                }
             }
         }
 
         let vp = self.camera.view_proj();
         let mut instances = pack_instances(chunk.world(), &self.camera, entity_count());
         colorize(&mut instances, self.mode, self.camera.eye, self.camera.far);
+        if self.glow {
+            for inst in instances.iter_mut() {
+                inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
+            }
+        }
         let fwd = (self.camera.target - self.camera.eye).normalize();
         let right = fwd.cross(self.camera.up).normalize();
         let up = right.cross(fwd).normalize();
