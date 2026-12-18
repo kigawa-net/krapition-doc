@@ -130,6 +130,8 @@ pub struct Node {
     msg_recv: Mutex<[u64; MsgType::COUNT]>,
     tls_failures: Mutex<TlsFailures>,
     role_events: Mutex<RoleEvents>,
+    /// Optional append-only audit sink (security-v0.2 §3); set at runtime.
+    audit: Mutex<Option<crate::audit::AuditLog>>,
 }
 
 /// TLS handshake failure counters (security-v0.2 §3 audit hook).
@@ -216,6 +218,7 @@ impl Node {
             msg_recv: Mutex::new([0; MsgType::COUNT]),
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
+            audit: Mutex::new(None),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -582,6 +585,13 @@ impl Node {
         if accepted {
             self.roles.lock().await.remove(&chunk_id);
             self.role_events.lock().await.migrations_completed += 1;
+            self.audit_event(
+                "migration_completed",
+                Some(chunk_id),
+                Some(new_epoch),
+                format!("to {}", peer.0.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            )
+            .await;
         }
         Ok(accepted)
     }
@@ -633,8 +643,10 @@ impl Node {
             let name = Self::tls_server_name(&addr);
             match tls.connector.connect(name, stream).await {
                 Ok(s) => boxed(s),
-                Err(_) => {
+                Err(e) => {
                     self.tls_failures.lock().await.dial += 1;
+                    self.audit_event("tls_dial_failure", None, None, format!("{addr}: {e}"))
+                        .await;
                     return;
                 }
             }
@@ -659,8 +671,10 @@ impl Node {
         if let Some(tls) = self.tls.clone() {
             match tls.acceptor.accept(stream).await {
                 Ok(s) => self.register_boxed(boxed(s)).await,
-                Err(_) => {
+                Err(e) => {
                     self.tls_failures.lock().await.accept += 1;
+                    self.audit_event("tls_accept_failure", None, None, format!("{e}"))
+                        .await;
                 }
             }
         } else {
@@ -925,6 +939,16 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         let dead = self.membership.lock().await.prune();
         if !dead.is_empty() {
             self.role_events.lock().await.partitions_observed += dead.len() as u64;
+            self.audit_event(
+                "peers_dead",
+                None,
+                None,
+                dead.iter()
+                    .map(|p| p.0.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .await;
             self.clone().on_peers_dead(dead).await;
         }
     }
@@ -953,6 +977,15 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         }
         if !promotions.is_empty() {
             self.role_events.lock().await.failover_promotions += promotions.len() as u64;
+            for (chunk_id, epoch, _) in &promotions {
+                self.audit_event(
+                    "failover_promotion",
+                    Some(*chunk_id),
+                    Some(*epoch),
+                    format!("dead peers: {dead:?}"),
+                )
+                .await;
+            }
         }
         for (chunk_id, epoch, from_seq) in promotions {
             self.broadcast(
@@ -985,6 +1018,28 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// Ownership/liveness events (audit hook, security-v0.2 §3).
     pub async fn role_event_stats(&self) -> RoleEvents {
         *self.role_events.lock().await
+    }
+
+    /// Enable the append-only audit log (hash-chained, tamper-evident).
+    /// Recording failures are swallowed: an unwritable disk must not stop
+    /// the node (security-v0.2 §3).
+    pub async fn set_audit_log(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let log = crate::audit::AuditLog::open(path)?;
+        *self.audit.lock().await = Some(log);
+        Ok(())
+    }
+
+    async fn audit_event(
+        &self,
+        kind: &str,
+        chunk: Option<ChunkId>,
+        epoch: Option<u64>,
+        detail: String,
+    ) {
+        let guard = self.audit.lock().await;
+        if let Some(log) = guard.as_ref() {
+            let _ = log.record(self.id.0, kind, chunk, epoch, detail);
+        }
     }
 
     async fn handle_message(self: Arc<Self>, msg: Message) {
@@ -1316,6 +1371,13 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         } else {
             self.role_events.lock().await.claims_rejected += 1;
         }
+        self.audit_event(
+            if accepted { "claim_accepted" } else { "claim_rejected" },
+            Some(claim.chunk),
+            Some(epoch),
+            format!("from {}", source.0.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        )
+        .await;
         let _ = self
             .send_to(
                 source,
@@ -1778,6 +1840,50 @@ mod tests {
         a.add_active_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1)
             .await;
         (a, b)
+    }
+
+    #[tokio::test]
+    async fn audit_log_records_role_events() {
+        use krapition_protocol::OwnershipClaimPayload;
+        let p = std::env::temp_dir().join(format!(
+            "krapition-node-audit-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        let (a, b) = pair_for_resolve().await; // a owns chunk 1 at epoch 1
+        a.set_audit_log(&p).await.unwrap();
+        // A stale claim (epoch 0 < current 1) is rejected and audited.
+        a.handle_claim(
+            b.my_id(),
+            0,
+            OwnershipClaimPayload {
+                chunk: 1,
+                epoch: 0,
+                from_seq: 0,
+            },
+        )
+        .await;
+        // The rejection is synchronous inside handle_claim, but the file
+        // write happens under the audit lock; poll for the line anyway.
+        let text = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    if t.contains("claim_rejected") {
+                        break t;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("audit line lands");
+        assert!(text.contains("claim_rejected"));
+        // The chain over the recorded events must verify.
+        let last = crate::audit::AuditLog::verify_chain(&p).expect("chain intact");
+        assert!(!last.is_empty());
+        a.shutdown().await;
+        b.shutdown().await;
+        let _ = std::fs::remove_file(&p);
     }
 
     #[tokio::test]
