@@ -69,6 +69,9 @@ return Unknown   # TTL 切れ
 
 - TTL 16 hop・visited 集合でループを止める。クラスタは 2〜4 ノード
   （§13）が当面の想定で、16 は十分な余裕
+- ノード側の応答窓口は `Node::resolve_chunk`（PHASE-RESOLVE 実装済み）:
+  自ノードの roles / neighbors / membership から `ResolveOutcome` を返す。
+  owner は direct alive 確認時のみ `Found`、それ以外は `Hints` か `Unknown`
 - 分断時は止める（v0.2 §9 と整合）。`Unknown` はエラーであり、
   推測の所有者を作らない（スプリットブレイン防止）
 - 各 hop は mTLS 内の既存接続を使う。新規ソケット・新メッセージ型は不要
@@ -111,6 +114,9 @@ return Unknown   # TTL 切れ
   `EntityUri`、PHASE-URI-TYPES）
 - [x] 解決語彙と純粋 next-hop 選択（`ResolveOutcome`、`choose_next`。
   問合せ窓口なしで使える部分）
-- [ ] 問合せ窓口（解決面）
+- [x] 問合せ窓口（`Node::resolve_chunk`、PHASE-RESOLVE。自ノードの
+  Active/Frozen は自 addr で Found、Standby は owner を direct alive で
+  確認して Found、neighbor 由来は Hints、手がかりなしなら Unknown）
 - [ ] epoch 付き利用と stale 時再解決の呼び出し側規約
+  （Found は epoch を返す。利用側 retry ループは将来）
 - [ ] §5 の gossip 拡張（必要になったら）

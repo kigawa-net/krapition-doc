@@ -732,6 +732,78 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         .unwrap_or_else(|_| crate::tls::loopback_server_name())
 }
 
+    /// Resolve who owns `chunk` for a client (uri-routing-v0.2 §3):
+    /// `Found` when the owner is determined and observed alive,
+    /// `Hints` from the neighbor table when not determined here,
+    /// `Unknown` when there is no trail (fail-stop, never guess).
+    pub async fn resolve_chunk(&self, chunk: ChunkId) -> crate::uri::ResolveOutcome {
+        use crate::uri::{NodeHint, ResolveOutcome};
+        // 1. My own roles: I may be the owner (Active/Frozen) or hold the
+        //    authoritative owner id (Standby).
+        let standby_owner = {
+            let roles = self.roles.lock().await;
+            match roles.get(&chunk) {
+                Some(Role::Active { epoch, .. }) | Some(Role::Frozen { epoch, .. }) => {
+                    return ResolveOutcome::Found {
+                        addr: self.advertise_addr.clone(),
+                        epoch: *epoch,
+                    };
+                }
+                Some(Role::Standby { epoch, owner, .. }) => Some((*owner, *epoch)),
+                None => None,
+            }
+        };
+        if let Some((owner, epoch)) = standby_owner {
+            let addr = self.addr_of(owner).await;
+            if let Some(addr) = addr {
+                if self.is_peer_alive(owner).await {
+                    return ResolveOutcome::Found { addr, epoch };
+                }
+            }
+            // Owner known but unobserved alive: failover will promote us;
+            // the client should retry rather than guess.
+            return ResolveOutcome::Unknown;
+        }
+        // 2. Neighbor table: candidate owners of a chunk I do not hold.
+        //    Collect under the neighbors lock, then look up addresses one
+        //    by one (membership has its own lock; never nest the two).
+        let candidates: Vec<(NodeId, ChunkId)> = {
+            let neighbors = self.neighbors.lock().await;
+            neighbors
+                .values()
+                .flatten()
+                .filter(|n| n.chunk == chunk)
+                .map(|n| (n.owner, n.chunk))
+                .collect()
+        };
+        let mut hints = Vec::new();
+        for (owner, c) in candidates {
+            hints.push(NodeHint {
+                addr: self.addr_of(owner).await,
+                chunk: Some(c),
+            });
+        }
+        if hints.is_empty() {
+            ResolveOutcome::Unknown
+        } else {
+            ResolveOutcome::Hints { nodes: hints }
+        }
+    }
+
+    /// Dialable address of `peer`, if membership has learned one.
+    async fn addr_of(&self, peer: NodeId) -> Option<String> {
+        let m = self.membership.lock().await;
+        m.known_peers()
+            .into_iter()
+            .find(|(id, _)| *id == peer)
+            .map(|(_, a)| a)
+    }
+
+    /// Membership liveness: direct-heartbeat observation only.
+    async fn is_peer_alive(&self, peer: NodeId) -> bool {
+        self.membership.lock().await.is_alive(&peer)
+    }
+
     async fn heartbeat_payload(&self) -> HeartbeatPayload {
         let mut known: Vec<PeerHint> = self
             .membership
@@ -1618,6 +1690,79 @@ mod tests {
     #[test]
     fn default_timing_is_five_heartbeats() {
         assert_eq!(DEFAULT_DEAD_TIMEOUT, DEFAULT_HB_INTERVAL * 5);
+    }
+
+    /// Two-node mesh with chunk 1 active on `a` (for resolve tests).
+    async fn pair_for_resolve() -> (std::sync::Arc<Node>, std::sync::Arc<Node>) {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
+        a.add_active_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1)
+            .await;
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn resolve_chunk_reports_found_hints_unknown() {
+        use crate::uri::ResolveOutcome;
+        let (a, b) = pair_for_resolve().await; // a owns chunk 1 (active), b chunk 2
+        // Owner knows itself: Found with its own addr and epoch.
+        match a.resolve_chunk(1).await {
+            ResolveOutcome::Found { addr, epoch } => {
+                assert_eq!(addr, a.addr());
+                assert_eq!(epoch, 1);
+            }
+            other => panic!("expected Found for own active chunk, got {other:?}"),
+        }
+        // A Standby holds the authoritative owner id: Found with that addr.
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        match b.resolve_chunk(7).await {
+            ResolveOutcome::Found { addr, epoch } => {
+                assert_eq!(addr, a.addr());
+                assert_eq!(epoch, 1);
+            }
+            other => panic!("expected Found via standby, got {other:?}"),
+        }
+        // A chunk I only know as a neighbor: Hints with the owner's addr.
+        a.add_neighbor(
+            99,
+            crate::boundary::Neighbor {
+                chunk: 99,
+                owner: b.my_id(),
+                bounds: krapition_region::Bounds {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 1.0, 1.0],
+                },
+            },
+        )
+        .await;
+        match a.resolve_chunk(99).await {
+            ResolveOutcome::Hints { nodes } => {
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(nodes[0].addr.as_deref(), Some(b.addr()));
+                assert_eq!(nodes[0].chunk, Some(99));
+            }
+            other => panic!("expected Hints, got {other:?}"),
+        }
+        // No role, no neighbor: fail-stop, never guess.
+        assert!(matches!(
+            a.resolve_chunk(12345).await,
+            ResolveOutcome::Unknown
+        ));
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     #[test]
