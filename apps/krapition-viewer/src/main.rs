@@ -5,13 +5,19 @@
 //! binary (`cargo check -p krapition-viewer`).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::Vec3;
+use krapition_cluster::{Neighbor, Node};
 use krapition_generator::{ParticleSpec, generate_particles, populate};
 use krapition_metrics::Registry;
 use krapition_physics::{Chunk, detect_collisions, resolve_contacts};
-use krapition_renderer::{Camera, Instance, gpu::EguiFrame, gpu::Renderer, pack_instances};
+use krapition_region::Bounds;
+use krapition_renderer::{
+    Camera, Frustum, Instance, OffscreenRenderer,
+    gpu::EguiFrame, gpu::Renderer,
+    pack_instances,
+};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -362,9 +368,421 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // KRAPITION_CAPTURE=<dir> で画面なしの撮影モード（GPU があれば GPU で描画する）
+    if std::env::var("KRAPITION_CAPTURE").map(|v| !v.is_empty()).unwrap_or(false) {
+        return run_capture();
+    }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+// ===== 画面なし撮影モード + ローカルクラスタ（複数ノード色分け） =====
+
+/// 2ノードのスナップショット（撮影スレッド → 描画側へ渡す最新状態）。
+#[derive(Default, Clone)]
+struct ClusterSnap {
+    a: Vec<[f32; 3]>,
+    b: Vec<[f32; 3]>,
+    handoffs: usize,
+    step: usize,
+}
+
+/// ローカルクラスタ（2ノード・localhost TCP）を別スレッドで動かし、
+/// 粒子位置と所有者をスナップショットへ書き続ける。デモと同じ構成。
+fn spawn_cluster_thread(
+    entities_per_chunk: usize,
+    snap: std::sync::Arc<std::sync::RwLock<ClusterSnap>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            let metrics = krapition_metrics::Registry::new();
+            let hb = Duration::from_millis(20);
+            let dead = Duration::from_millis(500);
+            let a = Node::start("127.0.0.1:0", vec![], hb, dead).await;
+            let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], hb, dead).await;
+            // デモと同じメッシュ確立待ち
+            let start = Instant::now();
+            loop {
+                if a.alive_peers().await.contains(&b.my_id())
+                    && b.alive_peers().await.contains(&a.my_id())
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "mesh timeout");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut w1 = krapition_ecs::World::new();
+            populate(
+                &mut w1,
+                &generate_particles(
+                    0xDE00_0001,
+                    &ParticleSpec {
+                        count: entities_per_chunk,
+                        bounds: ([5.0, 10.0, 10.0], [90.0, 90.0, 90.0]),
+                        speed: (2.0, 6.0),
+                        radius: 0.5,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            for v in w1.col_vel_mut() {
+                v[0] = v[0].abs() + 2.0;
+            }
+            const C1: u64 = 1;
+            const C2: u64 = 2;
+            let b1 = Bounds { min: [0.0, 0.0, 0.0], max: [100.0, 100.0, 100.0] };
+            let b2 = Bounds { min: [100.0, 0.0, 0.0], max: [200.0, 100.0, 100.0] };
+            a.add_active_chunk(C1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+            a.set_bounds(C1, b1).await;
+            b.add_active_chunk(C2, Chunk::new(krapition_ecs::World::new(), [0.0, 0.0, 0.0]), 1).await;
+            b.set_bounds(C2, b2).await;
+            a.add_neighbor(C1, Neighbor { chunk: C2, owner: b.my_id(), bounds: b2 }).await;
+            b.add_neighbor(C2, Neighbor { chunk: C1, owner: a.my_id(), bounds: b1 }).await;
+
+            let dt = 1.0 / 60.0;
+            // 物理が追いつく限り最大速度で進める（撮影はスローモーションになっても
+            // handoff の進行がよく見える）。CPU 負荷は 1ステップあたり十数 ms。
+            let mut t = 0.0f64;
+            let mut handoffs = 0usize;
+            let mut step = 0usize;
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                t += dt;
+                step += 1;
+                let _ = a.step_chunk_until(C1, t).await;
+                if let Ok(rep) = a.sync_round(C1, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                let _ = b.step_chunk_until(C2, t).await;
+                if let Ok(rep) = b.sync_round(C2, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                let mut s = ClusterSnap { handoffs, step, ..Default::default() };
+                if let Some(w) = a.clone_world(C1).await {
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.a.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                        }
+                    }
+                }
+                if let Some(w) = b.clone_world(C2).await {
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.b.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                        }
+                    }
+                }
+                *snap.write().unwrap() = s;
+                metrics.counter("sync_rounds", 2);
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+        });
+    })
+}
+
+/// 所有者色つきインスタンスを作る（フラスタムカリング＋距離順）。
+fn pack_owner_instances(
+    a: &[[f32; 3]],
+    b: &[[f32; 3]],
+    camera: &Camera,
+    max_each: usize,
+    glow: bool,
+) -> Vec<Instance> {
+    let frustum = Frustum::from_view_proj(camera.view_proj());
+    let eye = camera.eye;
+    let mut items: Vec<(f32, Instance, bool)> = Vec::with_capacity(a.len() + b.len());
+    let mut push = |pts: &[[f32; 3]], owner_a: bool, items: &mut Vec<(f32, Instance, bool)>| {
+        let col: [f32; 3] = if owner_a { [1.0, 0.55, 0.2] } else { [0.3, 0.8, 1.0] };
+        for p in pts {
+            let c = Vec3::new(p[0], p[1], p[2]);
+            if !frustum.sphere_visible(c, 0.5) {
+                continue;
+            }
+            items.push((
+                c.distance_squared(eye),
+                Instance { pos: [c.x, c.y, c.z], scale: 0.5, color: col, _pad: 0.0 },
+                owner_a,
+            ));
+        }
+    };
+    push(a, true, &mut items);
+    push(b, false, &mut items);
+    items.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<Instance> = Vec::new();
+    let mut na = 0usize;
+    let mut nb = 0usize;
+    for (_, inst, owner_a) in items {
+        if owner_a {
+            if na >= max_each { continue; }
+            na += 1;
+        } else {
+            if nb >= max_each { continue; }
+            nb += 1;
+        }
+        out.push(inst);
+    }
+    if glow {
+        for inst in out.iter_mut() {
+            inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
+        }
+    }
+    out
+}
+
+/// 画面なし撮影モード: KRAPITION_CAPTURE=<dir> で呼ばれる。
+/// 出力: <dir>/capture.bgra（1280x720 BGRA、30fps 前提）と capture.log
+fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::var("KRAPITION_CAPTURE").unwrap();
+    let frames: usize = std::env::var("KRAPITION_CAPTURE_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
+    let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
+    let follow = std::env::var("KRAPITION_FOLLOW").map(|v| v != "0").unwrap_or(false);
+    let orbit = std::env::var("KRAPITION_ORBIT").map(|v| v == "1").unwrap_or(false);
+    std::fs::create_dir_all(&dir)?;
+
+    pollster::block_on(async move {
+        let mut r = OffscreenRenderer::new(1280, 720).await.expect("offscreen renderer");
+        let egui_ctx = Renderer::egui_context();
+        let mut camera = Camera {
+            eye: Vec3::new(100.0, 120.0, 190.0),
+            target: Vec3::new(100.0, 45.0, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 1.0,
+            aspect: 16.0 / 9.0,
+            near: 0.1,
+            far: 1200.0,
+        };
+        let mut sim_time = 0f64;
+        let mut last_frame = Instant::now();
+        let mut frames_done = 0u64;
+        let mut fps_frames = 0u64;
+        let mut last_fps = 0.0f64;
+        let start = Instant::now();
+
+        if cluster {
+            // --- 2ノード（ローカルクラスタ、所有者色分け） ---
+            let snap = std::sync::Arc::new(std::sync::RwLock::new(ClusterSnap::default()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = spawn_cluster_thread(entity_count(), snap.clone(), stop.clone());
+            let cap = std::fs::File::create(format!("{dir}/capture.bgra"))?;
+            let mut file = std::io::BufWriter::new(cap);
+            while frames_done < frames as u64 {
+                sim_time += 1.0 / 60.0;
+                let t0 = Instant::now();
+                let (sa, sb, handoffs, step) = {
+                    let s = snap.read().unwrap();
+                    (s.a.clone(), s.b.clone(), s.handoffs, s.step)
+                };
+                if follow {
+                    let n = (sa.len() + sb.len()) as f32;
+                    if n > 0.0 {
+                        let mut c = [0f32; 3];
+                        for p in &sa { for k in 0..3 { c[k] += p[k] / n; } }
+                        for p in &sb { for k in 0..3 { c[k] += p[k] / n; } }
+                        let mut spread = 0f32;
+                        for p in &sa { for k in 0..3 { spread += (p[k] - c[k]).powi(2); } }
+                        for p in &sb { for k in 0..3 { spread += (p[k] - c[k]).powi(2); } }
+                        let spread = (spread / n).sqrt();
+                        let dist = 110.0f32.max(spread * 2.2);
+                        camera.target = Vec3::new(c[0], c[1], c[2]);
+                        if orbit {
+                            let ang = (sim_time as f32) * 0.16;
+                            camera.eye = camera.target
+                                + Vec3::new(ang.cos() * dist, dist * 0.45, ang.sin() * dist);
+                        } else {
+                            let dir = (camera.eye - camera.target).normalize();
+                            camera.eye = camera.target + dir * dist;
+                        }
+                    }
+                }
+                let mut instances =
+                    pack_owner_instances(&sa, &sb, &camera, entity_count(), glow);
+                if orbit {
+                    // ゆるく周回していることを分かりやすくするため target は固定
+                }
+                let vp = camera.view_proj();
+                let fwd = (camera.target - camera.eye).normalize();
+                let right = fwd.cross(camera.up).normalize();
+                let up = right.cross(fwd).normalize();
+                let cols = vp.to_cols_array_2d();
+                let elapsed = last_frame.elapsed().as_secs_f64();
+                if elapsed >= 1.0 {
+                    last_fps = fps_frames as f64 / elapsed;
+                    fps_frames = 0;
+                    last_frame = Instant::now();
+                }
+                let (fps_v, sim_v) = (last_fps, sim_time);
+                let (na, nb) = (sa.len(), sb.len());
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    time: Some(sim_time),
+                    ..Default::default()
+                };
+                let full_output = egui_ctx.run(raw_input, |ui| {
+                    egui::Window::new("Krapition").show(ui, |ui| {
+                        ui.label(format!("entities: {} (2 nodes)", na + nb));
+                        ui.label(format!("  node A: {na} / node B: {nb}"));
+                        ui.label(format!("handoffs: {handoffs}"));
+                        ui.label(format!("fps: {fps_v:.0}"));
+                        ui.label(format!("sim time: {sim_v:.2}s / step: {step}"));
+                        ui.separator();
+                        ui.label("色 = 所有ノード (A=橙 / B=青)");
+                    });
+                });
+                let paint_jobs = egui_ctx.tessellate(full_output.shapes, 1.0);
+                let frame = krapition_renderer::gpu::EguiFrame {
+                    jobs: &paint_jobs,
+                    textures_delta: &full_output.textures_delta,
+                    screen: egui_wgpu::ScreenDescriptor {
+                        size_in_pixels: [1280, 720],
+                        pixels_per_point: 1.0,
+                    },
+                };
+                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+                use std::io::Write;
+                file.write_all(&bytes)?;
+                frames_done += 1;
+                fps_frames += 1;
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = handle.join();
+        } else {
+            // --- 単一チャンク（既存の挙動を画面なしで） ---
+            let mut world = krapition_ecs::World::new();
+            populate(
+                &mut world,
+                &generate_particles(
+                    0xC0F6_EE42_5EED_0001,
+                    &ParticleSpec {
+                        count: entity_count(),
+                        bounds: ([-60.0, 0.0, -60.0], [60.0, 80.0, 60.0]),
+                        speed: (0.0, 6.0),
+                        radius: 0.5,
+                        mass: 1.0,
+                        restitution: 0.4,
+                    },
+                ),
+            );
+            let mut chunk = Chunk::new(world, [0.0, -9.81, 0.0]);
+            let cap = std::fs::File::create(format!("{dir}/capture.bgra"))?;
+            let mut file = std::io::BufWriter::new(cap);
+            let mut mode_i = 0usize;
+            let modes = DisplayMode::all();
+            while frames_done < frames as u64 {
+                sim_time += 1.0 / 60.0;
+                let t0 = Instant::now();
+                let _ = chunk.step_until(sim_time);
+                let contacts = detect_collisions(chunk.world(), 2.0);
+                resolve_contacts(chunk.world_mut(), &contacts);
+                if follow {
+                    if let Some((c, spread)) = cloud_stats(chunk.world()) {
+                        let dist = 30.0f32.max(spread * 2.6);
+                        camera.target = Vec3::new(c[0], c[1], c[2]);
+                        if orbit {
+                            let ang = (sim_time as f32) * 0.16;
+                            camera.eye = camera.target
+                                + Vec3::new(ang.cos() * dist, dist * 0.45, ang.sin() * dist);
+                        } else {
+                            let dir = (camera.eye - camera.target).normalize();
+                            camera.eye = camera.target + dir * dist;
+                        }
+                    }
+                }
+                let mut instances = pack_instances(chunk.world(), &camera, entity_count());
+                colorize(&mut instances, modes[mode_i], camera.eye, camera.far);
+                if glow {
+                    for inst in instances.iter_mut() {
+                        inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
+                    }
+                }
+                let vp = camera.view_proj();
+                let fwd = (camera.target - camera.eye).normalize();
+                let right = fwd.cross(camera.up).normalize();
+                let up = right.cross(fwd).normalize();
+                let cols = vp.to_cols_array_2d();
+                let entities = chunk.world().alive_count();
+                let contacts_n = contacts.len();
+                let elapsed = last_frame.elapsed().as_secs_f64();
+                if elapsed >= 1.0 {
+                    last_fps = fps_frames as f64 / elapsed;
+                    fps_frames = 0;
+                    last_frame = Instant::now();
+                }
+                let (fps_v, sim_v) = (last_fps, sim_time);
+                let mode_name = modes[mode_i].name();
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    time: Some(sim_time),
+                    ..Default::default()
+                };
+                let full_output = egui_ctx.run(raw_input, |ui| {
+                    egui::Window::new("Krapition").show(ui, |ui| {
+                        ui.label(format!("entities: {entities}"));
+                        ui.label(format!("fps: {fps_v:.0}"));
+                        ui.label(format!("sim time: {sim_v:.2}s"));
+                        ui.label(format!("step: {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0));
+                        ui.label(format!("contacts: {contacts_n}"));
+                        ui.separator();
+                        ui.label(format!("Display mode: {mode_name}"));
+                    });
+                });
+                let paint_jobs = egui_ctx.tessellate(full_output.shapes, 1.0);
+                let frame = krapition_renderer::gpu::EguiFrame {
+                    jobs: &paint_jobs,
+                    textures_delta: &full_output.textures_delta,
+                    screen: egui_wgpu::ScreenDescriptor {
+                        size_in_pixels: [1280, 720],
+                        pixels_per_point: 1.0,
+                    },
+                };
+                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+                use std::io::Write;
+                file.write_all(&bytes)?;
+                frames_done += 1;
+                fps_frames += 1;
+                // モード自動切替（6秒ごと）
+                if sim_time % 6.0 < 1.0 / 60.0 {
+                    mode_i = (mode_i + 1) % modes.len();
+                }
+            }
+        }
+        println!(
+            "capture done: {frames} frames in {:.1}s -> {dir}/capture.bgra",
+            start.elapsed().as_secs_f64()
+        );
+        Ok(())
+    })
 }

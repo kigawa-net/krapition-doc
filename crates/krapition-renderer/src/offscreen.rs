@@ -1,0 +1,329 @@
+//! オフスクリーン描画（画面なしでフレームを書き出す）。
+//!
+//! GPU があれば Vulkan など何でも使える（X11 / WSI に依存しない）。
+//! KRAPITION_CAPTURE を指定した viewer が、このモジュールでレンダリングして
+//! BGRA 生データを書き出し、ffmpeg の rawvideo で mp4 にする。
+
+use bytemuck::Pod;
+use wgpu::TextureView;
+
+use super::gpu::{EguiFrame, GpuError, SHADER};
+use super::instances::Instance;
+
+pub struct OffscreenRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    quad_vb: wgpu::Buffer,
+    uniform_buf: wgpu::Buffer,
+    uniform_bg: wgpu::BindGroup,
+    instance_buf: wgpu::Buffer,
+    instance_cap: usize,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+impl OffscreenRenderer {
+    /// 指定サイズのオフスクリーンレンダラを作る。アダプタは surface なしで選ぶので
+    /// ヘッドレスでも動く（GPU があれば GPU を使う）。
+    pub async fn new(width: u32, height: u32) -> Result<Self, GpuError> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or(GpuError::NoAdapter)?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("krapition-offscreen-device"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(GpuError::Device)?;
+
+        // 表面と同じ見た目にするため sRGB を使う
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("krapition-instances"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera-uniform"),
+            size: std::mem::size_of::<super::gpu::Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("krapition-offscreen-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let quad: [[f32; 2]; 6] = [
+            [-0.5, -0.5],
+            [0.5, -0.5],
+            [0.5, 0.5],
+            [-0.5, -0.5],
+            [0.5, 0.5],
+            [-0.5, 0.5],
+        ];
+        let quad_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quad"),
+            size: (quad.len() * 8) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&quad_vb, 0, bytemuck::cast_slice(&quad));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("krapition-offscreen-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    },
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4],
+                    },
+                ],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    // KRAPITION_GLOW=1 で加算ブレンド（発光風）。既定は REPLACE。
+                    blend: Some(
+                        if std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false) {
+                            wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }
+                        } else {
+                            wgpu::BlendState::REPLACE
+                        },
+                    ),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let instance_cap = 4096;
+        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: (instance_cap * std::mem::size_of::<Instance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            quad_vb,
+            uniform_buf,
+            uniform_bg,
+            instance_buf,
+            instance_cap,
+            format,
+            width,
+            height,
+            egui_renderer,
+        })
+    }
+
+    /// 1 フレーム描画して BGRA 生データを返す（ffmpeg の rawvideo で読める）。
+    pub fn render(
+        &mut self,
+        vp: [[f32; 4]; 4],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        instances: &[Instance],
+        egui: Option<EguiFrame<'_>>,
+    ) -> Result<Vec<u8>, GpuError> {
+        if instances.len() > self.instance_cap {
+            self.instance_cap = instances.len().next_power_of_two();
+            self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("instances"),
+                size: (self.instance_cap * std::mem::size_of::<Instance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        let uniforms = super::gpu::Uniforms {
+            vp,
+            cam_right: [cam_right[0], cam_right[1], cam_right[2], 0.0],
+            cam_up: [cam_up[0], cam_up[1], cam_up[2], 0.0],
+            _pad: [0.0; 4],
+        };
+        self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        if !instances.is_empty() {
+            self.queue
+                .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
+        }
+
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen-color"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view: TextureView = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        if let Some(egui) = &egui {
+            for (id, delta) in &egui.textures_delta.set {
+                self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if let Some(egui) = &egui {
+            let _ = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                egui.jobs,
+                &egui.screen,
+            );
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("krapition-offscreen-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.02,
+                            g: 0.03,
+                            b: 0.05,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.uniform_bg, &[]);
+            pass.set_vertex_buffer(0, self.quad_vb.slice(..));
+            if !instances.is_empty() {
+                pass.set_vertex_buffer(
+                    1,
+                    self.instance_buf
+                        .slice(..std::mem::size_of_val(instances) as u64),
+                );
+                pass.draw(0..6, 0..instances.len() as u32);
+            }
+            if let Some(egui) = &egui {
+                let mut egui_pass = pass.forget_lifetime();
+                self.egui_renderer.render(&mut egui_pass, egui.jobs, &egui.screen);
+            }
+        }
+
+        // 読み戻し（1280x720x4 は 256 の倍数なので行パディングは発生しない）
+        let bytes_per_row = self.width * 4;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen-readback"),
+            size: (bytes_per_row * self.height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &out_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(egui) = &egui {
+            for id in &egui.textures_delta.free {
+                self.egui_renderer.free_texture(id);
+            }
+        }
+        let (sender, rx) = std::sync::mpsc::channel();
+        out_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = sender.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().expect("map result").map_err(GpuError::Readback)?;
+        let data = out_buf.slice(..).get_mapped_range().to_vec();
+        out_buf.unmap();
+        Ok(data)
+    }
+}

@@ -13,9 +13,12 @@ krapition-physics = { path = "../../crates/krapition-physics" }
 krapition-generator = { path = "../../crates/krapition-generator" }
 krapition-renderer = { path = "../../crates/krapition-renderer" }
 krapition-metrics = { path = "../../crates/krapition-metrics" }
+krapition-cluster = { path = "../../crates/krapition-cluster" }
+krapition-region = { path = "../../crates/krapition-region" }
 glam = "0.34"
 winit = "0.30"
 pollster = "1.0"
 egui = "0.31"
 egui-winit = "0.31"
 egui-wgpu = "0.31"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }

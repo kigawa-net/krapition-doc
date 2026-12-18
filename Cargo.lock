@@ -1340,12 +1340,15 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam",
+ "krapition-cluster",
  "krapition-ecs",
  "krapition-generator",
  "krapition-metrics",
  "krapition-physics",
+ "krapition-region",
  "krapition-renderer",
  "pollster",
+ "tokio",
  "winit",
 ]
 

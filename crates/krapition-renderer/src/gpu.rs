@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::Instance;
 
-const SHADER: &str = r#"
+pub(crate) const SHADER: &str = r#"
 struct Uniforms {
     vp: mat4x4<f32>,
     cam_right: vec4<f32>,
@@ -57,6 +57,7 @@ pub enum GpuError {
     NoSurface,
     Device(wgpu::RequestDeviceError),
     Surface(wgpu::CreateSurfaceError),
+    Readback(wgpu::BufferAsyncError),
 }
 
 impl std::fmt::Display for GpuError {
@@ -66,6 +67,7 @@ impl std::fmt::Display for GpuError {
             GpuError::NoSurface => write!(f, "surface not configured"),
             GpuError::Device(e) => write!(f, "device request failed: {e}"),
             GpuError::Surface(e) => write!(f, "surface creation failed: {e}"),
+            GpuError::Readback(e) => write!(f, "readback failed: {e}"),
         }
     }
 }
@@ -96,7 +98,28 @@ pub struct EguiFrame<'a> {
 impl Renderer {
     /// Egui paint entry point (viewer drives input via egui-winit).
     pub fn egui_context() -> egui::Context {
-        egui::Context::default()
+        let ctx = egui::Context::default();
+        // 日本語フォールバック（システムの Noto Sans CJK があれば使う。無ければ豆腐になる）
+        for p in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/home/kigawa/dev/tools/fonts/NotoSansCJK-Regular.ttc",
+        ] {
+            if let Ok(data) = std::fs::read(p) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "noto_cjk".into(),
+                    std::sync::Arc::new(egui::FontData::from_owned(data)),
+                );
+                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    if let Some(list) = fonts.families.get_mut(&fam) {
+                        list.push("noto_cjk".into());
+                    }
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+        ctx
     }    pub async fn new(window: Arc<winit::window::Window>) -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
