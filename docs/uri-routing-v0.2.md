@@ -87,6 +87,26 @@ return Unknown   # TTL 切れ
 - キャッシュする場合の無効化条件は「epoch 変化」のみ。
   TTL による推測的無効化はしない（分断時に古い所有者を信じる危険がある）
 
+呼び出し側規約（`resolve_loop` 実装済み、PHASE-CLIENTLOOP）:
+
+```text
+loop {
+    match resolve_loop(entry, 16, |node| query(node)).await? {
+        Found { addr, epoch } => {
+            use addr with epoch guard;          // claim / snapshot / read
+            if rejected_as_stale { continue; }  // epoch moved on: re-resolve
+            return Ok(());
+        }
+        Unknown => return Err(NoOwner),         // fail-stop, do not guess
+    }
+}
+```
+
+- `resolve_loop(entry, ttl, query)` が §3 の反復（visited 破棄・TTL 16）を実装。
+  `query` は hop ごとの問合せ（`Node::resolve_chunk` を mTLS 経由で呼ぶ想定）
+- 1 回の解決で stale 判定を受けたら**同じ URI**でループを回す。
+  所有権変更は頻度が低く、再解決のコストは 1〜数 hop
+
 ## 5. 将来拡張（プロトコル変更を伴うもの）
 
 現行設計で足りないのは「隣接外の所有者を 1 ホップで知る」手段である。
@@ -117,6 +137,6 @@ return Unknown   # TTL 切れ
 - [x] 問合せ窓口（`Node::resolve_chunk`、PHASE-RESOLVE。自ノードの
   Active/Frozen は自 addr で Found、Standby は owner を direct alive で
   確認して Found、neighbor 由来は Hints、手がかりなしなら Unknown）
-- [ ] epoch 付き利用と stale 時再解決の呼び出し側規約
-  （Found は epoch を返す。利用側 retry ループは将来）
+- [x] epoch 付き利用と stale 時再解決の呼び出し側規約（§4 に
+  `resolve_loop` と retry パターンを明文化。PHASE-CLIENTLOOP）
 - [ ] §5 の gossip 拡張（必要になったら）
