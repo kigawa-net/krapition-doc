@@ -297,11 +297,14 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&uniforms),
         );
-        self.queue.write_buffer(
-            &self.instance_buf,
-            0,
-            bytemuck::cast_slice(instances),
-        );
+        // 0 件のフレーム（初期化直後など）で write_buffer が panic するためガードする
+        if !instances.is_empty() {
+            self.queue.write_buffer(
+                &self.instance_buf,
+                0,
+                bytemuck::cast_slice(instances),
+            );
+        }
 
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -356,12 +359,14 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.uniform_bg, &[]);
             pass.set_vertex_buffer(0, self.quad_vb.slice(..));
-            pass.set_vertex_buffer(
-                1,
-                self.instance_buf
-                    .slice(..std::mem::size_of_val(instances) as u64),
-            );
-            pass.draw(0..6, 0..instances.len() as u32);
+            if !instances.is_empty() {
+                pass.set_vertex_buffer(
+                    1,
+                    self.instance_buf
+                        .slice(..std::mem::size_of_val(instances) as u64),
+                );
+                pass.draw(0..6, 0..instances.len() as u32);
+            }
             if let Some(egui) = &egui {
                 let mut egui_pass = pass.forget_lifetime();
                 self.egui_renderer.render(&mut egui_pass, egui.jobs, &egui.screen);

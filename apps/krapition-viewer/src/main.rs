@@ -20,6 +20,15 @@ use winit::window::{Window, WindowId};
 const ENTITY_COUNT: usize = 20_000;
 const SIM_SLICE: f64 = 1.0 / 60.0;
 
+/// デモ撮影用: 粒子数を環境変数で上書き（例: KRAPITION_ENTITIES=100000）。
+fn entity_count() -> usize {
+    std::env::var("KRAPITION_ENTITIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(ENTITY_COUNT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisplayMode {
     Speed,
@@ -58,6 +67,37 @@ fn colorize(instances: &mut [Instance], mode: DisplayMode, eye: Vec3, far: f32) 
     }
 }
 
+/// 生きている粒子の重心と広がり（デモのカメラ追従用）。
+fn cloud_stats(world: &krapition_ecs::World) -> Option<([f32; 3], f32)> {
+    let pos = world.col_pos();
+    let alive = world.col_alive();
+    let mut n = 0usize;
+    let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
+    for (i, a) in alive.iter().enumerate() {
+        if *a {
+            sx += pos[i][0];
+            sy += pos[i][1];
+            sz += pos[i][2];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let (cx, cy, cz) = (sx / n as f64, sy / n as f64, sz / n as f64);
+    let mut sum = 0.0f64;
+    for (i, a) in alive.iter().enumerate() {
+        if *a {
+            let dx = pos[i][0] - cx;
+            let dy = pos[i][1] - cy;
+            let dz = pos[i][2] - cz;
+            sum += dx * dx + dy * dy + dz * dz;
+        }
+    }
+    let spread = (sum / n as f64).sqrt() as f32;
+    Some(([cx as f32, cy as f32, cz as f32], spread))
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -73,6 +113,10 @@ struct App {
     last_fps: f64,
     last_contacts: usize,
     last_step_ms: f64,
+    /// デモ撮影用: 雲の重心にカメラを追従（KRAPITION_FOLLOW=1）
+    follow: bool,
+    /// デモ撮影用: 表示モードを自動で切り替える周期[秒]（KRAPITION_CYCLE_SEC、0で無効）
+    cycle_sec: f64,
 }
 
 impl App {
@@ -100,6 +144,11 @@ impl App {
             last_fps: 0.0,
             last_contacts: 0,
             last_step_ms: 0.0,
+            follow: std::env::var("KRAPITION_FOLLOW").map(|v| v != "0").unwrap_or(false),
+            cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0),
         }
     }
 
@@ -124,8 +173,24 @@ impl App {
         self.metrics.gauge("entities", chunk.world().alive_count() as f64);
         self.metrics.observe("step_seconds", step_start.elapsed().as_secs_f64());
 
+        // デモ撮影用: 表示モードの自動切替
+        if self.cycle_sec > 0.0 {
+            let n = DisplayMode::all().len();
+            let idx = ((self.sim_time / self.cycle_sec).floor() as usize) % n;
+            self.mode = DisplayMode::all()[idx];
+        }
+        // デモ撮影用: 落下していく雲の重心・広がりにカメラを合わせる
+        if self.follow {
+            if let Some((c, spread)) = cloud_stats(chunk.world()) {
+                let dir = (self.camera.eye - self.camera.target).normalize();
+                let dist = 30.0f32.max(spread * 2.6);
+                self.camera.target = Vec3::new(c[0], c[1], c[2]);
+                self.camera.eye = self.camera.target + dir * dist;
+            }
+        }
+
         let vp = self.camera.view_proj();
-        let mut instances = pack_instances(chunk.world(), &self.camera, 20_000);
+        let mut instances = pack_instances(chunk.world(), &self.camera, entity_count());
         colorize(&mut instances, self.mode, self.camera.eye, self.camera.far);
         let fwd = (self.camera.target - self.camera.eye).normalize();
         let right = fwd.cross(self.camera.up).normalize();
@@ -205,7 +270,11 @@ impl ApplicationHandler for App {
         }
         let window = Arc::new(
             event_loop
-                .create_window(Window::default_attributes().with_title("krapition viewer"))
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("krapition viewer")
+                        .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0)),
+                )
                 .expect("window"),
         );
         let size = window.inner_size();
@@ -230,7 +299,7 @@ impl ApplicationHandler for App {
             &generate_particles(
                 0xC0F6_EE42_5EED_0001,
                 &ParticleSpec {
-                    count: ENTITY_COUNT,
+                    count: entity_count(),
                     bounds: ([-60.0, 0.0, -60.0], [60.0, 80.0, 60.0]),
                     speed: (0.0, 6.0),
                     radius: 0.5,

@@ -21,6 +21,18 @@ const STEPS: usize = 600;
 const DT: f64 = 1.0 / 60.0;
 const MARGIN: f64 = 5.0;
 
+/// デモ撮影用: 各ステップの粒子位置と所有者を CSV に書き出す（可視化用）。
+/// `KRAPITION_DUMP=/path/to/dump.csv` で有効化。`KRAPITION_DUMP_EVERY` は間隔（既定10）。
+fn dump_path() -> Option<String> {
+    std::env::var("KRAPITION_DUMP").ok().filter(|s| !s.is_empty())
+}
+fn dump_every() -> usize {
+    std::env::var("KRAPITION_DUMP_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10)
+}
+
 fn bounds1() -> Bounds {
     Bounds {
         min: [0.0, 0.0, 0.0],
@@ -93,6 +105,10 @@ async fn main() {
     let mut unrouted: std::collections::HashMap<&'static str, usize> =
         std::collections::HashMap::new();
     let mut ghosts_seen = 0usize;
+    let mut dump = dump_path().map(|p| std::io::BufWriter::new(
+        std::fs::File::create(&p).expect("dump file"),
+    ));
+    let every = dump_every();
     for step in 0..STEPS {
         let t = (step + 1) as f64 * DT;
         a.step_chunk_until(CHUNK1, t).await.unwrap();
@@ -118,6 +134,12 @@ async fn main() {
             }
         }
         ghosts_seen += b.ghosts_for(CHUNK2, CHUNK1).await.len();
+        // 可視化用ダンプ: 両チャンクの全粒子位置と所有者を出力
+        if dump.is_some() && (step % every == 0 || step + 1 == STEPS) {
+            let w = std::io::Write::by_ref(dump.as_mut().unwrap());
+            dump_world(w, step, &a, CHUNK1, 'A').await;
+            dump_world(std::io::Write::by_ref(dump.as_mut().unwrap()), step, &b, CHUNK2, 'B').await;
+        }
         metrics.counter("sync_rounds", 2);
         if step % 120 == 0 {
             println!(
@@ -211,4 +233,24 @@ async fn wait_mesh(a: &Node, b: &Node) {
 
 async fn count(n: &Node, chunk: u64) -> usize {
     n.clone_world(chunk).await.map(|w| w.alive_count()).unwrap_or(0)
+}
+
+/// 可視化用: チャンク内の全粒子を `frame,x,y,z,owner` 形式で書き出す。
+async fn dump_world<W: std::io::Write>(
+    mut w: W,
+    step: usize,
+    n: &Node,
+    chunk: u64,
+    owner: char,
+) {
+    if let Some(world) = n.clone_world(chunk).await {
+        let pos = world.col_pos();
+        let alive = world.col_alive();
+        use std::io::Write;
+        for (i, a) in alive.iter().enumerate() {
+            if *a {
+                let _ = writeln!(w, "{},{:.3},{:.3},{:.3},{}", step, pos[i][0], pos[i][1], pos[i][2], owner);
+            }
+        }
+    }
 }
