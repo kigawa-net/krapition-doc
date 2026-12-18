@@ -2,7 +2,9 @@
 
 /// Magic bytes "KPTN".
 pub const MAGIC: u32 = 0x4B50_544E;
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2: `HeartbeatPayload.owned` (ownership gossip, uri-routing-v0.2 §5-1).
+/// The payload is postcard-fixed-layout, so v1/v2 nodes cannot interoperate.
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 64;
 /// Bit 0: TLS required (Phase 2 sends cleartext and rejects the bit).
 pub const FLAG_TLS_REQUIRED: u16 = 0x0001;

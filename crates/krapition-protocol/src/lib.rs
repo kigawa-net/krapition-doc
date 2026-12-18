@@ -13,7 +13,7 @@ pub use codec::{CodecError, decode_frame, encode_frame, max_frame_bytes};
 pub use header::{Header, HEADER_LEN, PROTOCOL_VERSION};
 pub use messages::{
     ChunkId, EntityHandoffAckPayload, EntityHandoffPayload, EntityState, FreezePayload,
-    GhostBatchPayload, GhostEntity, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
+    GhostBatchPayload, GhostEntity, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, OwnedHint,
     MsgType, OwnershipAckPayload, OwnershipClaimPayload, PeerHint, SnapshotDataPayload,
     SnapshotRequestPayload,
 };

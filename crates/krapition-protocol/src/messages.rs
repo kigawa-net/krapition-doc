@@ -55,12 +55,25 @@ impl MsgType {
 pub struct HeartbeatPayload {
     /// Peers this node knows, with dialable addresses, for gossip mesh.
     pub known_peers: Vec<PeerHint>,
+    /// Chunks this node currently owns (Active), with epochs — ownership
+    /// gossip (uri-routing-v0.2 §5-1). Content changes only on ownership
+    /// transitions, so heartbeat rate is unchanged. Receivers keep the
+    /// highest epoch per chunk and ignore stale versions.
+    pub owned: Vec<OwnedHint>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerHint {
     pub id: [u8; 32],
     pub addr: String,
+}
+
+/// One gossiped ownership fact: `owner` holds `chunk` at `epoch`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OwnedHint {
+    pub chunk: ChunkId,
+    pub epoch: u64,
+    pub owner: [u8; 32],
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -303,10 +316,17 @@ mod tests {
                 id: [1u8; 32],
                 addr: "127.0.0.1:9000".into(),
             }],
+            owned: vec![OwnedHint {
+                chunk: 7,
+                epoch: 3,
+                owner: [2u8; 32],
+            }],
         };
         let bytes = postcard::to_allocvec(&hb).unwrap();
         let back: HeartbeatPayload = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.known_peers[0].addr, "127.0.0.1:9000");
+        assert_eq!(back.owned[0].chunk, 7);
+        assert_eq!(back.owned[0].epoch, 3);
 
         let ev = Event {
             time: 0.25,
