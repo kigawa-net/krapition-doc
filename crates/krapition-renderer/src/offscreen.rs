@@ -22,6 +22,7 @@ pub struct OffscreenRenderer {
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
+    adapter_name: String,
     egui_renderer: egui_wgpu::Renderer,
 }
 
@@ -29,7 +30,16 @@ impl OffscreenRenderer {
     /// 指定サイズのオフスクリーンレンダラを作る。アダプタは surface なしで選ぶので
     /// ヘッドレスでも動く（GPU があれば GPU を使う）。
     pub async fn new(width: u32, height: u32) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        // WGPU_BACKEND=vulkan|gl でバックエンドを強制できる（既定は全候補から最良を選ぶ）
+        let backends = match std::env::var("WGPU_BACKEND").as_deref() {
+            Ok("gl") => wgpu::Backends::GL,
+            Ok("vulkan") => wgpu::Backends::VULKAN,
+            _ => wgpu::Backends::all(),
+        };
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -38,6 +48,13 @@ impl OffscreenRenderer {
             })
             .await
             .ok_or(GpuError::NoAdapter)?;
+        // どのバックエンド/GPU を使ったかを必ず見えるようにする（撮影ログ用）
+        let info = adapter.get_info();
+        println!(
+            "adapter: {} / backend {:?} / device {:?}",
+            info.name, info.backend, info.device
+        );
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -182,8 +199,14 @@ impl OffscreenRenderer {
             format,
             width,
             height,
+            adapter_name,
             egui_renderer,
         })
+    }
+
+    /// 使った GPU の名前（撮影オーバーレイ表示用）。
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
     }
 
     /// 1 フレーム描画して BGRA 生データを返す（ffmpeg の rawvideo で読める）。

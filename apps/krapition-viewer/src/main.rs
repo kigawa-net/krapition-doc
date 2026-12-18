@@ -449,8 +449,9 @@ fn spawn_cluster_thread(
             b.add_neighbor(C2, Neighbor { chunk: C1, owner: a.my_id(), bounds: b1 }).await;
 
             let dt = 1.0 / 60.0;
-            // 物理が追いつく限り最大速度で進める（撮影はスローモーションになっても
-            // handoff の進行がよく見える）。CPU 負荷は 1ステップあたり十数 ms。
+            // 物理は 16ms ごと（≒60ステップ/秒）に進める。動画（30fps）に対して
+            // 約2倍速で進み、handoff が徐々に積み上がる様子がよく見える。
+            let mut wall = tokio::time::interval(Duration::from_millis(16));
             let mut t = 0.0f64;
             let mut handoffs = 0usize;
             let mut step = 0usize;
@@ -458,6 +459,7 @@ fn spawn_cluster_thread(
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
+                wall.tick().await;
                 t += dt;
                 step += 1;
                 let _ = a.step_chunk_until(C1, t).await;
@@ -511,6 +513,7 @@ fn pack_owner_instances(
     camera: &Camera,
     max_each: usize,
     glow: bool,
+    escale: f32,
 ) -> Vec<Instance> {
     let frustum = Frustum::from_view_proj(camera.view_proj());
     let eye = camera.eye;
@@ -524,7 +527,7 @@ fn pack_owner_instances(
             }
             items.push((
                 c.distance_squared(eye),
-                Instance { pos: [c.x, c.y, c.z], scale: 0.5, color: col, _pad: 0.0 },
+                Instance { pos: [c.x, c.y, c.z], scale: 0.5 * escale, color: col, _pad: 0.0 },
                 owner_a,
             ));
         }
@@ -563,12 +566,26 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(600);
     let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
+    // 粒子サイズ倍率（既定 1.0）。スーパーサンプリング時に縮める
+    let escale: f32 = std::env::var("KRAPITION_ENTITY_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    // 撮影解像度（既定 1280x720）。例: KRAPITION_CAPTURE_SIZE=2560x1440 でスーパーサンプリング
+    let (cw, ch) = std::env::var("KRAPITION_CAPTURE_SIZE")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split('x');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .unwrap_or((1280, 720));
+    let ppp = cw as f32 / 1280.0;   // egui の文字倍率（720p 基準）
     let follow = std::env::var("KRAPITION_FOLLOW").map(|v| v != "0").unwrap_or(false);
     let orbit = std::env::var("KRAPITION_ORBIT").map(|v| v == "1").unwrap_or(false);
     std::fs::create_dir_all(&dir)?;
 
     pollster::block_on(async move {
-        let mut r = OffscreenRenderer::new(1280, 720).await.expect("offscreen renderer");
+        let mut r = OffscreenRenderer::new(cw, ch).await.expect("offscreen renderer");
         let egui_ctx = Renderer::egui_context();
         let mut camera = Camera {
             eye: Vec3::new(100.0, 120.0, 190.0),
@@ -610,7 +627,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                         for p in &sa { for k in 0..3 { spread += (p[k] - c[k]).powi(2); } }
                         for p in &sb { for k in 0..3 { spread += (p[k] - c[k]).powi(2); } }
                         let spread = (spread / n).sqrt();
-                        let dist = 110.0f32.max(spread * 2.2);
+                        let dist = 100.0f32.max(spread * 1.6);
                         camera.target = Vec3::new(c[0], c[1], c[2]);
                         if orbit {
                             let ang = (sim_time as f32) * 0.16;
@@ -623,7 +640,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let instances =
-                    pack_owner_instances(&sa, &sb, &camera, entity_count(), glow);
+                    pack_owner_instances(&sa, &sb, &camera, entity_count(), glow, escale);
                 if orbit {
                     // ゆるく周回していることを分かりやすくするため target は固定
                 }
@@ -638,12 +655,12 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                     fps_frames = 0;
                     last_frame = Instant::now();
                 }
-                let (fps_v, sim_v) = (last_fps, sim_time);
+                let (sim_v, gpu_v) = (sim_time, r.adapter_name().to_string());
                 let (na, nb) = (sa.len(), sb.len());
                 let raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
-                        egui::vec2(1280.0, 720.0),
+                        egui::vec2(cw as f32, ch as f32),
                     )),
                     time: Some(sim_time),
                     ..Default::default()
@@ -653,8 +670,8 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                         ui.label(format!("entities: {} (2 nodes)", na + nb));
                         ui.label(format!("  node A: {na} / node B: {nb}"));
                         ui.label(format!("handoffs: {handoffs}"));
-                        ui.label(format!("fps: {fps_v:.0}"));
                         ui.label(format!("sim time: {sim_v:.2}s / step: {step}"));
+                        ui.label(format!("GPU: {gpu_v}"));
                         ui.separator();
                         ui.label("色 = 所有ノード (A=橙 / B=青)");
                     });
@@ -664,8 +681,8 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                     jobs: &paint_jobs,
                     textures_delta: &full_output.textures_delta,
                     screen: egui_wgpu::ScreenDescriptor {
-                        size_in_pixels: [1280, 720],
-                        pixels_per_point: 1.0,
+                        size_in_pixels: [cw, ch],
+                        pixels_per_point: ppp,
                     },
                 };
                 let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
@@ -720,6 +737,11 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut instances = pack_instances(chunk.world(), &camera, entity_count());
                 colorize(&mut instances, modes[mode_i], camera.eye, camera.far);
+                if (escale - 1.0).abs() > f32::EPSILON {
+                    for inst in instances.iter_mut() {
+                        inst.scale *= escale;
+                    }
+                }
                 if glow {
                     for inst in instances.iter_mut() {
                         inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
@@ -738,7 +760,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                     fps_frames = 0;
                     last_frame = Instant::now();
                 }
-                let (fps_v, sim_v) = (last_fps, sim_time);
+                let (sim_v, gpu_v) = (sim_time, r.adapter_name().to_string());
                 let mode_name = modes[mode_i].name();
                 let raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -751,10 +773,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 let full_output = egui_ctx.run(raw_input, |ui| {
                     egui::Window::new("Krapition").show(ui, |ui| {
                         ui.label(format!("entities: {entities}"));
-                        ui.label(format!("fps: {fps_v:.0}"));
                         ui.label(format!("sim time: {sim_v:.2}s"));
-                        ui.label(format!("step: {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0));
                         ui.label(format!("contacts: {contacts_n}"));
+                        ui.label(format!("GPU: {gpu_v}"));
                         ui.separator();
                         ui.label(format!("Display mode: {mode_name}"));
                     });
@@ -764,8 +785,8 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                     jobs: &paint_jobs,
                     textures_delta: &full_output.textures_delta,
                     screen: egui_wgpu::ScreenDescriptor {
-                        size_in_pixels: [1280, 720],
-                        pixels_per_point: 1.0,
+                        size_in_pixels: [cw, ch],
+                        pixels_per_point: ppp,
                     },
                 };
                 let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
