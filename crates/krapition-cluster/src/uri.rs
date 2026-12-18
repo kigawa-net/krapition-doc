@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 
 /// Logical entity address: `krapition://{cluster}/{chunk}/{entity}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +110,38 @@ pub fn choose_next(visited: &HashSet<String>, hints: &[NodeHint]) -> Option<Stri
         .iter()
         .filter_map(|h| h.addr.clone())
         .find(|a| !visited.contains(a))
+}
+
+/// Client-driven resolution loop (uri-routing-v0.2 §3): start at `entry`,
+/// query each node, follow `Hints` to unvisited candidates, and stop on
+/// `Found`, `Unknown`, or TTL expiry. Never guesses — fail-stop on every
+/// dead end, and the visited set makes cycles terminate.
+///
+/// The returned `Found { addr, epoch }` is still only a hint: use it with
+/// the epoch guard (claims/replication reject stale epochs) and re-resolve
+/// on rejection (§4 of the design doc).
+pub async fn resolve_loop<F, Fut>(entry: String, ttl: usize, mut query: F) -> ResolveOutcome
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = ResolveOutcome>,
+{
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut node = entry;
+    for _ in 0..ttl {
+        visited.insert(node.clone());
+        let outcome = query(node.clone()).await;
+        match outcome {
+            ResolveOutcome::Found { .. } | ResolveOutcome::Unknown => {
+                // Terminal: hand the verdict to the caller as-is.
+                return outcome;
+            }
+            ResolveOutcome::Hints { nodes } => match choose_next(&visited, &nodes) {
+                Some(next) => node = next,
+                None => return ResolveOutcome::Unknown,
+            },
+        }
+    }
+    ResolveOutcome::Unknown
 }
 
 #[cfg(test)]
@@ -221,5 +254,80 @@ mod tests {
         };
         assert!(matches!(found, ResolveOutcome::Found { epoch: 3, .. }));
         assert!(matches!(ResolveOutcome::Unknown, ResolveOutcome::Unknown));
+    }
+
+    fn hint_to(addr: &str) -> ResolveOutcome {
+        ResolveOutcome::Hints {
+            nodes: vec![NodeHint {
+                addr: Some(addr.to_string()),
+                chunk: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_loop_follows_hints_to_found() {
+        let table: std::collections::HashMap<String, ResolveOutcome> = [
+            ("n1".to_string(), hint_to("n2")),
+            (
+                "n2".to_string(),
+                ResolveOutcome::Found {
+                    addr: "n3:7".to_string(),
+                    epoch: 2,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let out = resolve_loop("n1".to_string(), 16, move |node| {
+            let o = table.get(&node).cloned().unwrap_or(ResolveOutcome::Unknown);
+            async move { o }
+        })
+        .await;
+        match out {
+            ResolveOutcome::Found { addr, epoch } => {
+                assert_eq!(addr, "n3:7");
+                assert_eq!(epoch, 2);
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_loop_terminates_on_cycles() {
+        // n1 -> n2 -> n1: the visited set must break the loop (no TTL hit).
+        let table: std::collections::HashMap<String, ResolveOutcome> = [
+            ("n1".to_string(), hint_to("n2")),
+            ("n2".to_string(), hint_to("n1")),
+        ]
+        .into_iter()
+        .collect();
+        let out = resolve_loop("n1".to_string(), 16, move |node| {
+            let o = table.get(&node).cloned().unwrap_or(ResolveOutcome::Unknown);
+            async move { o }
+        })
+        .await;
+        assert!(matches!(out, ResolveOutcome::Unknown), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn resolve_loop_stops_at_terminal_and_ttl() {
+        // Immediate Unknown is terminal.
+        let out = resolve_loop("nobody".to_string(), 16, |node: String| async move {
+            let _ = node;
+            ResolveOutcome::Unknown
+        })
+        .await;
+        assert!(matches!(out, ResolveOutcome::Unknown));
+        // TTL 0 never queries: fail-stop without a single hop.
+        let out = resolve_loop("n1".to_string(), 0, |node: String| async move {
+            let _ = node;
+            ResolveOutcome::Found {
+                addr: "x".to_string(),
+                epoch: 1,
+            }
+        })
+        .await;
+        assert!(matches!(out, ResolveOutcome::Unknown));
     }
 }
