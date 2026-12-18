@@ -73,7 +73,11 @@
 
 ## 3. 監査
 
-- 現状: 専用監査ログは未整備だが、観測可能なものは以下
+- 永続ログ: `AuditLog`（append-only JSONL、sha256 ハッシュチェーンで
+  改ざん検知。`Node::set_audit_log(path)` で有効化。PHASE-AUDITLOG）。
+  記録失敗は握りつぶす（ディスク障害でノードを止めない方針）。
+  集約・保持期間（日次ローテーション等）は運用側で行う
+- 観測可能なカウンタは以下
   - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、全種。
     配列は `MsgType::COUNT` 連動で、新種追加時の脱落・panic をテストで検知）
   - TLS handshake 失敗カウンタ（`Node::tls_failure_stats` → `TlsFailures { accept, dial }`。
@@ -83,15 +87,16 @@
     migrations_completed, partitions_observed }`。failover・migration・
     stale claim 拒否の計数をテスト済み）
   - インメモリ計測レジストリの Prometheus 出力（`krapition-metrics`）
-- 監査対象にすべきイベント（最小実装方針。未実装）:
-  1. TLS handshake 失敗（rogue CA・期限切れ・SAN 不一致の検知）
-  2. 所有権変更（`OwnershipClaim` 受理/拒否、epoch 遷移）
-  3. failover 昇格（Standby → Active、旧 owner、検出時刻）
-  4. voluntary migration（freeze・snapshot・claim・ack の組）
-  5. 分断検出（`prune` による dead 判定）
-- 方針: 上記は既存のメッセージ型と `ChunkId`/`epoch`/`seq` で一意に特定できる
-  ため、監査エントリは `(時刻, ノードID, 種別, chunk, epoch/seq, 結果)` の
-  1 行とする。集約・改ざん検知・保持期間は将来課題
+- 監査イベント（全 5 種を `AuditLog` に記録、カウンタと併走）:
+  1. TLS handshake 失敗（`tls_dial_failure` / `tls_accept_failure`）
+  2. 所有権変更（`claim_accepted` / `claim_rejected`、epoch 付き）
+  3. failover 昇格（`failover_promotion`、chunk・epoch・dead 一覧）
+  4. voluntary migration（`migration_completed`、chunk・epoch・移設先）
+  5. 分断検出（`peers_dead`、dead ノード一覧）
+- エントリは `(時刻, ノードID, 種別, chunk, epoch, detail)` の 1 行 JSON。
+  `prev`/`hash`（sha256）でチェーンを組み、`AuditLog::verify_chain` が
+  改ざん・削除・リンク破損を検出する（テストで 3 種を検出確認）。
+  集約・保持期間は将来課題
 
 ## 4. 脅威モデル（v0.2 版）
 
@@ -127,8 +132,9 @@
   DNS 大文字小文字無視。PHASE-SAN。CI ゲート化は将来）
 - [ ] leaf ローテーションの無停止手順と epoch との整合
 - [x] §3 の監査イベントの実装: handshake 失敗（PHASE-AUDIT）、
-  所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）。
-  集約・改ざん検知・保持期間は将来
+  所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）
+- [x] 監査ログの永続化と改ざん検知（`AuditLog` ハッシュチェーン、
+  `verify_chain`。PHASE-AUDITLOG）。集約・保持期間は運用側（将来）
 - [x] 秘密鍵のファイル権限検査（`load_from_files`、owner-only 要求。PHASE-KEYFILES。
   メモリ保持・マウントは将来）
 - [x] 有効期限の検証と監視フック（`load_from_files` が CA・leaf の window を照合。

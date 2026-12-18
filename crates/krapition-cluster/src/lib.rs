@@ -7,6 +7,7 @@
 //! Optional mutual TLS (PHASE-TLS) wraps the same framing; dynamic
 //! repartitioning is a later phase.
 
+pub mod audit;
 pub mod boundary;
 pub mod membership;
 pub mod node;
@@ -17,6 +18,7 @@ pub mod uri;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
+pub use audit::{AuditEntry, AuditLog, ChainError};
 pub use node::{Node, RoleEvents, TlsFailures};
 pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next, resolve_loop};
 pub use node_id::NodeId;
