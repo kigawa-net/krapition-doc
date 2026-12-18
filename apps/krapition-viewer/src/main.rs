@@ -515,7 +515,7 @@ fn pack_owner_instances(
     let frustum = Frustum::from_view_proj(camera.view_proj());
     let eye = camera.eye;
     let mut items: Vec<(f32, Instance, bool)> = Vec::with_capacity(a.len() + b.len());
-    let mut push = |pts: &[[f32; 3]], owner_a: bool, items: &mut Vec<(f32, Instance, bool)>| {
+    let push = |pts: &[[f32; 3]], owner_a: bool, items: &mut Vec<(f32, Instance, bool)>| {
         let col: [f32; 3] = if owner_a { [1.0, 0.55, 0.2] } else { [0.3, 0.8, 1.0] };
         for p in pts {
             let c = Vec3::new(p[0], p[1], p[2]);
@@ -595,7 +595,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::io::BufWriter::new(cap);
             while frames_done < frames as u64 {
                 sim_time += 1.0 / 60.0;
-                let t0 = Instant::now();
+                let _t0 = Instant::now();
                 let (sa, sb, handoffs, step) = {
                     let s = snap.read().unwrap();
                     (s.a.clone(), s.b.clone(), s.handoffs, s.step)
@@ -622,7 +622,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let mut instances =
+                let instances =
                     pack_owner_instances(&sa, &sb, &camera, entity_count(), glow);
                 if orbit {
                     // ゆるく周回していることを分かりやすくするため target は固定
