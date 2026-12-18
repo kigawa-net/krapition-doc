@@ -4,7 +4,6 @@
 //! KRAPITION_CAPTURE を指定した viewer が、このモジュールでレンダリングして
 //! BGRA 生データを書き出し、ffmpeg の rawvideo で mp4 にする。
 
-use bytemuck::Pod;
 use wgpu::TextureView;
 
 use super::gpu::{EguiFrame, GpuError, SHADER};

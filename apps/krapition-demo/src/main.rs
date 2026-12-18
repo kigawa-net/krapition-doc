@@ -246,7 +246,6 @@ async fn dump_world<W: std::io::Write>(
     if let Some(world) = n.clone_world(chunk).await {
         let pos = world.col_pos();
         let alive = world.col_alive();
-        use std::io::Write;
         for (i, a) in alive.iter().enumerate() {
             if *a {
                 let _ = writeln!(w, "{},{:.3},{:.3},{:.3},{}", step, pos[i][0], pos[i][1], pos[i][2], owner);
