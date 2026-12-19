@@ -130,6 +130,24 @@ impl MeshSet {
     }
 
     /// メッシュのバウンディング半径（原点から最遠）。
+    /// 各軸のフルエクステント（幅・高さ・奥行き）。破片のスケール計算に使う。
+    pub fn extents(&self, id: usize) -> [f32; 3] {
+        let mut mn = [f32::MAX; 3];
+        let mut mx = [f32::MIN; 3];
+        for v in &self.meshes[id].vertices {
+            for a in 0..3 {
+                let x = v.position[a];
+                if x < mn[a] {
+                    mn[a] = x;
+                }
+                if x > mx[a] {
+                    mx[a] = x;
+                }
+            }
+        }
+        [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]]
+    }
+
     pub fn radius(&self, id: usize) -> f32 {
         self.meshes.get(id).map(|m| m.radius).unwrap_or(0.0)
     }

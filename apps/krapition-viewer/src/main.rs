@@ -693,11 +693,13 @@ impl App {
         // 武器ゲーム: intact な球はモデルの中に隠れるので、破壊した球だけ描く
         let weapon_scene = if self.weapon {
             let map = weapon::position_map(&[(chunk.world(), true)]);
+            weapon::update_object_rotations(&mut self.objects, &map);
             Some(weapon::scene_instances(
                 &map,
                 &self.objects,
                 &self.weapon_state.clone().unwrap_or_default(),
                 0.0,
+                &self.mesh_set,
             ))
         } else {
             None

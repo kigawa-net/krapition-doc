@@ -152,6 +152,13 @@ pub struct ObjectDef {
     /// intact 判定: 中心からの最遠距離（初期値 × 1.4 まで）
     pub intact_span: f64,
     pub albedo: [f32; 3],
+    /// 最後に確定した姿勢。intact の間は毎チック更新し、破壊後は凍結
+    /// （破片がバラバラの基準球で勝手に回転しないように）
+    pub rot: [f32; 4],
+    /// 一度割れたら元に戻らない（handoff 中の欠落でモデルが点滅しないため）
+    pub broken: bool,
+    /// 球が揃わない連続更新回数（欠落が続いてから broken にする）
+    missing: u8,
 }
 
 /// 2×2×N の箱状ボールクラスタを生成する。各 2×2×2 セルを
@@ -272,6 +279,9 @@ pub fn spawn_object(world: &mut World, kind: u8, center: [f64; 3], seed: u64) ->
         b2,
         intact_span: span * 1.4,
         albedo,
+        rot: [0.0, 0.0, 0.0, 1.0],
+        broken: false,
+        missing: 0,
     }
 }
 
@@ -623,69 +633,114 @@ fn weapon_quat(map: &PositionMap, w: &WeaponState) -> Option<([f32; 4], bool)> {
     Some((q, g_a))
 }
 
+/// intact 中は基準3球から姿勢を更新し、スパン超過で割れたら姿勢を凍結する。
+/// 一度 broken になったら元に戻らない（復帰によるモデルの点滅を防ぐ）。
+/// 球が揃わない連続8回で破壊扱い（handoff 中の一瞬の欠落では割れない）。
+pub fn update_object_rotations(objects: &mut [ObjectDef], map: &PositionMap) {
+    for o in objects.iter_mut() {
+        if o.broken {
+            continue;
+        }
+        let mut c = [0.0f64; 3];
+        let mut missing = 0u8;
+        for id in &o.balls {
+            if let Some(&(p, _)) = map.get(id) {
+                c[0] += p[0];
+                c[1] += p[1];
+                c[2] += p[2];
+            } else {
+                missing += 1;
+            }
+        }
+        if missing > 0 {
+            o.missing = o.missing.saturating_add(1);
+            if o.missing > 8 {
+                o.broken = true;
+            }
+            continue;
+        }
+        o.missing = 0;
+        let n = o.balls.len() as f64;
+        c = [c[0] / n, c[1] / n, c[2] / n];
+        for id in &o.balls {
+            let p = map.get(id).map(|&(p, _)| p).unwrap_or(c);
+            if dist3(p, c) > o.intact_span {
+                o.broken = true;
+                break;
+            }
+        }
+        if o.broken {
+            continue;
+        }
+        if let (Some(p0), Some(p1), Some(p2)) =
+            (map.get(&o.b0), map.get(&o.b1), map.get(&o.b2))
+        {
+            let x = [p1.0[0] - p0.0[0], p1.0[1] - p0.0[1], p1.0[2] - p0.0[2]];
+            let y = [p2.0[0] - p0.0[0], p2.0[1] - p0.0[1], p2.0[2] - p0.0[2]];
+            let lx = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+            let ly = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
+            // 基準球の間隔が初期値(1.35)から不自然に外れたら姿勢を更新しない
+            if lx > 0.4 && lx < 4.0 && ly > 0.4 && ly < 4.0 {
+                o.rot = quat_from_axes(
+                    [x[0] as f32, x[1] as f32, x[2] as f32],
+                    [y[0] as f32, y[1] as f32, y[2] as f32],
+                );
+            }
+        }
+    }
+}
+
 /// 位置マップからオブジェクトと兵器の描画物を作る。
 pub fn scene_instances(
     map: &PositionMap,
     objects: &[ObjectDef],
     weapon: &WeaponState,
     mix: f32,
+    meshes: &MeshSet,
 ) -> SceneInstances {
     let mut out = SceneInstances::default();
-    // オブジェクト
+    // オブジェクト: intact ならモデル1つ、割れたら「自分のモデルの小さな破片」
+    // を各球の位置に（粒子の球にはしない。姿勢は破壊時に凍結した値）
     for obj in objects {
-        let mut pts: Vec<([f64; 3], bool)> = Vec::with_capacity(obj.balls.len());
-        let mut intact = true;
-        let mut c = [0.0f64; 3];
-        let mut owner_a = true;
-        for (i, id) in obj.balls.iter().enumerate() {
-            match map.get(id) {
-                Some(&(p, a)) => {
-                    if i == 0 {
-                        owner_a = a;
-                    }
-                    c[0] += p[0];
-                    c[1] += p[1];
-                    c[2] += p[2];
-                    pts.push((p, a));
-                }
-                None => {
-                    intact = false;
-                    break;
-                }
-            }
+        let pts: Vec<([f64; 3], bool)> =
+            obj.balls.iter().filter_map(|id| map.get(id).copied()).collect();
+        if pts.len() * 2 < obj.balls.len() {
+            continue; // 大半が欠落しているフレームは描かない
         }
-        if intact && pts.len() == obj.balls.len() {
+        let owner_a = map.get(&obj.b0).map(|&(_, a)| a).unwrap_or(true);
+        if !obj.broken {
             let n = pts.len() as f64;
-            c = [c[0] / n, c[1] / n, c[2] / n];
+            let mut c = [0.0f64; 3];
             for (p, _) in &pts {
-                if dist3(*p, c) > obj.intact_span {
-                    intact = false;
-                    break;
-                }
+                c[0] += p[0];
+                c[1] += p[1];
+                c[2] += p[2];
             }
-            let axes = match (map.get(&obj.b0), map.get(&obj.b1), map.get(&obj.b2)) {
-                (Some(p0), Some(p1), Some(p2)) => Some((p0, p1, p2)),
-                _ => None,
-            };
-            if let (true, Some((p0, p1, p2))) = (intact, axes) {
-                let x = [p1.0[0] - p0.0[0], p1.0[1] - p0.0[1], p1.0[2] - p0.0[2]];
-                let y = [p2.0[0] - p0.0[0], p2.0[1] - p0.0[1], p2.0[2] - p0.0[2]];
+            let mut inst = MeshInstance::new(
+                [(c[0] / n) as f32, (c[1] / n) as f32, (c[2] / n) as f32],
+                [1.0, 1.0, 1.0],
+                tint(obj.albedo, owner_a, mix),
+            );
+            inst.rot = obj.rot;
+            out.models.push((obj.mesh, inst));
+        } else {
+            // 破片: 球間隔(1.35)に収まる大きさに縮めた同じモデル
+            let e = meshes.extents(obj.mesh);
+            let target = (SP as f32) * 0.96;
+            let scale = [
+                (target / e[0].max(1e-3)).clamp(0.05, 4.0),
+                (target / e[1].max(1e-3)).clamp(0.05, 4.0),
+                (target / e[2].max(1e-3)).clamp(0.05, 4.0),
+            ];
+            for (p, a) in pts {
                 let mut inst = MeshInstance::new(
-                    [c[0] as f32, c[1] as f32, c[2] as f32],
-                    [1.0, 1.0, 1.0],
-                    tint(obj.albedo, owner_a, mix),
+                    [p[0] as f32, p[1] as f32, p[2] as f32],
+                    scale,
+                    tint(obj.albedo, a, mix),
                 );
-                inst.rot = quat_from_axes(
-                    [x[0] as f32, x[1] as f32, x[2] as f32],
-                    [y[0] as f32, y[1] as f32, y[2] as f32],
-                );
+                inst.rot = obj.rot;
                 out.models.push((obj.mesh, inst));
-                continue;
             }
-        }
-        // 破壊: 中のボールをそのまま球で描く
-        for (p, a) in pts {
-            push_sphere(&mut out, p, OR as f32, a);
         }
     }
     // 武器: intact ならパーツをモデルで、ダメなら球で
@@ -806,6 +861,7 @@ pub fn spawn_weapon_cluster(
             let weapon_seed = 0x6D00_0000_0000_0001u64;
             // 武器の向き（グリップ→先端）。初期は上向き
             let mut wdir = [0.0f64, 1.0, 0.0];
+            let meshes = mesh_set();
             let mut weapon = WeaponState::default();
             let mut tick_rx = tick_rx;
             loop {
@@ -936,8 +992,9 @@ pub fn spawn_weapon_cluster(
                     entries.push((w, false));
                 }
                 let map = position_map(&entries);
+                update_object_rotations(&mut objects, &map);
                 let alive = map.len();
-                let scene = scene_instances(&map, &objects, &weapon, 0.5);
+                let scene = scene_instances(&map, &objects, &weapon, 0.5, &meshes);
                 let s = WeaponSnap {
                     a: scene.a_spheres,
                     b: scene.b_spheres,
