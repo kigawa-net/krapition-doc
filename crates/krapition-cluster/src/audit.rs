@@ -74,6 +74,16 @@ impl std::fmt::Display for ChainError {
 
 impl std::error::Error for ChainError {}
 
+/// Retention for the audit file: rotate after `max_lines_per_file` lines,
+/// keeping `keep_files` archives (`.1` = newest archive). Rotation is
+/// line-based (capacity control); time-based rotation is an operator's
+/// cron/retention job on top of the numbered archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub max_lines_per_file: usize,
+    pub keep_files: usize,
+}
+
 /// Append-only audit sink. `record` is infallible for callers: logging
 /// failures are swallowed so an unwritable disk never stops the node
 /// (availability over auditability); use `verify_chain` to audit later.
@@ -84,6 +94,9 @@ pub struct AuditLog {
 
 struct ChainState {
     last_hash: String,
+    /// Lines written to the current file (rotation counter).
+    lines: usize,
+    policy: Option<RetentionPolicy>,
 }
 
 impl AuditLog {
@@ -91,11 +104,26 @@ impl AuditLog {
     /// last parseable line. Unparseable tails are kept on disk (the
     /// operator may want them) but excluded from the resumed chain.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    /// Open with an optional retention policy (line-count rotation).
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        policy: Option<RetentionPolicy>,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let last_hash = last_hash_of(&path).unwrap_or_else(|| GENESIS.to_string());
+        let lines = std::fs::read_to_string(&path)
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
         Ok(Self {
             path,
-            state: Mutex::new(ChainState { last_hash }),
+            state: Mutex::new(ChainState {
+                last_hash,
+                lines,
+                policy,
+            }),
         })
     }
 
@@ -129,6 +157,12 @@ impl AuditLog {
         };
         entry.prev = prev.clone();
         entry.hash = entry_hash(&prev, &entry.canonical());
+        let mut st = self.state.lock().expect("audit state poisoned");
+        if let Some(policy) = st.policy {
+            if st.lines >= policy.max_lines_per_file {
+                rotate(&self.path, policy, &mut st)?;
+            }
+        }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -137,16 +171,50 @@ impl AuditLog {
             std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
         })?;
         writeln!(f, "{line}")?;
-        let mut st = self.state.lock().expect("audit state poisoned");
+        st.lines += 1;
         st.last_hash = entry.hash.clone();
         Ok(entry.hash)
     }
 
-    /// Verify the whole file's chain. Returns the last hash so a resumed
-    /// log can continue it.
+    /// Verify the whole file's chain from the genesis head. Returns the
+    /// last hash so a resumed log can continue it.
     pub fn verify_chain(path: impl AsRef<Path>) -> Result<String, ChainError> {
-        verify_at(path.as_ref(), GENESIS)
+        Self::verify_chain_from(path, GENESIS)
     }
+
+    /// Verify starting from `genesis` instead of the all-zero head.
+    /// Use this for a rotation segment: pass the previous archive's
+    /// `verify_chain` result as `genesis` so the chain spans files
+    /// (`{path}.1` archive -> current `{path}`).
+    pub fn verify_chain_from(
+        path: impl AsRef<Path>,
+        genesis: &str,
+    ) -> Result<String, ChainError> {
+        verify_at(path.as_ref(), genesis)
+    }
+}
+
+/// Shift archives (`{path}.N`) and move the current file to `{path}.1`,
+/// dropping anything beyond `keep_files`. The chain hash lives in
+/// `ChainState`, so it survives rotation unchanged.
+fn rotate(path: &Path, policy: RetentionPolicy, state: &mut ChainState) -> std::io::Result<()> {
+    let base = path.display().to_string();
+    let oldest = format!("{base}.{}", policy.keep_files);
+    if Path::new(&oldest).exists() {
+        let _ = std::fs::remove_file(&oldest);
+    }
+    for i in (1..policy.keep_files).rev() {
+        let from = format!("{base}.{i}");
+        let to = format!("{base}.{}", i + 1);
+        if Path::new(&from).exists() {
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+    if path.exists() {
+        std::fs::rename(path, format!("{base}.1"))?;
+    }
+    state.lines = 0;
+    Ok(())
 }
 
 fn last_hash_of(path: &Path) -> Option<String> {
@@ -260,6 +328,69 @@ mod tests {
             other => panic!("expected BrokenLink at line 0, got {other:?}"),
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rotation_moves_archives_and_prunes() {
+        // Archives are `{path}.N` (after the extension).
+        let p = tmp("rotate");
+        let arch = |n: u32| PathBuf::from(format!("{}.{}", p.display(), n));
+        for f in [&p, &arch(1), &arch(2), &arch(3)] {
+            let _ = std::fs::remove_file(f);
+        }
+        let policy = RetentionPolicy {
+            max_lines_per_file: 2,
+            keep_files: 2,
+        };
+        let log = AuditLog::open_with(&p, Some(policy)).unwrap();
+        for i in 0..5 {
+            log.record([1u8; 32], "e", None, None, format!("{i}"))
+                .unwrap();
+        }
+        // r1-2 fill the file -> rotate on r3; r3-4 fill -> rotate on r5.
+        // current holds r5 (1 line), .1 holds r3-4 (2), .2 holds r1-2 (2).
+        let count = |f: &PathBuf| {
+            std::fs::read_to_string(f)
+                .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        };
+        assert_eq!(count(&p), 1);
+        assert_eq!(count(&arch(1)), 2);
+        assert_eq!(count(&arch(2)), 2);
+        assert!(!arch(3).exists(), "keep_files=2 must prune .3");
+        for f in [&p, &arch(1), &arch(2)] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    fn chain_continues_across_rotation() {
+        let p = tmp("chainrot");
+        let arch1 = PathBuf::from(format!("{}.1", p.display()));
+        for f in [&p, &arch1] {
+            let _ = std::fs::remove_file(f);
+        }
+        let policy = RetentionPolicy {
+            max_lines_per_file: 2,
+            keep_files: 3,
+        };
+        let log = AuditLog::open_with(&p, Some(policy)).unwrap();
+        log.record([1u8; 32], "a", None, None, "one".into()).unwrap();
+        log.record([1u8; 32], "b", None, None, "two".into()).unwrap();
+        log.record([1u8; 32], "c", None, None, "three".into()).unwrap();
+        // The archive's last hash must be the current file's first prev.
+        let arch_hash = AuditLog::verify_chain(&arch1).expect("archive chain");
+        let text = std::fs::read_to_string(&p).unwrap();
+        let first: AuditEntry =
+            serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first.prev, arch_hash, "chain must span the rotation boundary");
+        assert_eq!(
+            AuditLog::verify_chain_from(&p, &arch_hash).unwrap(),
+            first.hash
+        );
+        for f in [&p, &arch1] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub mod uri;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
-pub use audit::{AuditEntry, AuditLog, ChainError};
+pub use audit::{AuditEntry, AuditLog, ChainError, RetentionPolicy};
 pub use node::{Node, RoleEvents, TlsFailures};
 pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next, resolve_loop};
 pub use node_id::NodeId;
