@@ -76,7 +76,12 @@
 - 永続ログ: `AuditLog`（append-only JSONL、sha256 ハッシュチェーンで
   改ざん検知。`Node::set_audit_log(path)` で有効化。PHASE-AUDITLOG）。
   記録失敗は握りつぶす（ディスク障害でノードを止めない方針）。
-  集約・保持期間（日次ローテーション等）は運用側で行う
+- 保持期間: `RetentionPolicy { max_lines_per_file, keep_files }` で
+  `open_with`。行数上限で `{path}.1`（最新）…`{path}.N` にローテートし、
+  超過分は削除。チェーンはファイル境界を跨ぐ
+  （`verify_chain(archive)` → `verify_chain_from(current, 前hash)`）。
+  日次ローテーション等の時間基準は運用側の cron が番号付きアーカイブに
+  対して行う
 - 観測可能なカウンタは以下
   - ノードのメッセージ種別送受信カウンタ（`Node::message_stats`、全種。
     配列は `MsgType::COUNT` 連動で、新種追加時の脱落・panic をテストで検知）
@@ -134,7 +139,10 @@
 - [x] §3 の監査イベントの実装: handshake 失敗（PHASE-AUDIT）、
   所有権受理/拒否・failover・migration・分断検出（PHASE-ROLE-AUDIT）
 - [x] 監査ログの永続化と改ざん検知（`AuditLog` ハッシュチェーン、
-  `verify_chain`。PHASE-AUDITLOG）。集約・保持期間は運用側（将来）
+  `verify_chain`。PHASE-AUDITLOG）
+- [x] 保持期間のローテーション（`RetentionPolicy` 行数上限＋アーカイブ
+  保持。チェーンは `verify_chain_from` で境界跨ぎ。PHASE-AUDITROT）。
+  時間基準ローテーションは運用側（cron）
 - [x] 秘密鍵のファイル権限検査（`load_from_files`、owner-only 要求。PHASE-KEYFILES。
   メモリ保持・マウントは将来）
 - [x] 有効期限の検証と監視フック（`load_from_files` が CA・leaf の window を照合。
