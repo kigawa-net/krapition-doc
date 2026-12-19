@@ -18,6 +18,8 @@ URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
 - **マスターレス**: 物理計算に中央マスターなし（メンバーシップのみ合意形成）
 - **結果整合**: float許容・位置1cm収束、ログ再生による再現
 - **耐障害性**: Active/Standby複製、障害・分断時は停止（スプリットブレインを作らない）
+- **拠点間分散**: 広域リンク（RTT 10〜100ms）を跨ぐ拠点間でも同一クラスタで動作。
+  `Node::start_wide_area`（HB 500ms・dead 5s）で誤検出を回避（詳細は [`docs/wide-area.md`](./docs/wide-area.md)）
 - **通信保護**: cluster-CA による相互 TLS（`Node::start_tls`、平文 `Node::start` も残す）＋CRL による失効検証（詳細は `PHASE-TLS.md` / `PHASE-CRL.md`）
 - **監査**: 所有権・failover・分断・TLS 失敗をハッシュチェーン付き監査ログに記録（改ざん検知、`PHASE-AUDITLOG.md`）
 - **Rust実装**: 汎用部品以外は自作（物理・分散制御）
