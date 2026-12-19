@@ -226,6 +226,131 @@ impl World {
 
     /// Instantaneous impulse: v += impulse · inverse_mass. No-op for
     /// static or dead slots (caller checks liveness; double-guarded here).
+    /// ゲーム統合用: 軸並びボックス（min..max）の内側へ全エンティティを拘束する。
+    /// 床（y = min.1）は反発 `rest` と摩擦 `floor_friction`（0..1）を、
+    /// 天井と壁は反発だけ適用する。戻り値は接触したエンティティ数。
+    /// シーンの床・壁は物理コアではなくゲーム側が持つ（そのままゲーム統合に使える）。
+    pub fn confine_box(
+        &mut self,
+        min: [f64; 3],
+        max: [f64; 3],
+        rest: f32,
+        floor_friction: f32,
+    ) -> usize {
+        let mut hit = 0usize;
+        for s in 0..self.pos.len() {
+            if !self.alive[s] {
+                continue;
+            }
+            let r = self.radius[s] as f64;
+            let p = &mut self.pos[s];
+            let v = &mut self.vel[s];
+            let mut touched = false;
+            // 床（摩擦つき）
+            if p[1] - r < min[1] {
+                p[1] = min[1] + r;
+                if v[1] < 0.0 {
+                    v[1] = -v[1] * rest;
+                }
+                v[0] *= 1.0 - floor_friction;
+                v[2] *= 1.0 - floor_friction;
+                touched = true;
+            }
+            // 天井
+            if p[1] + r > max[1] {
+                p[1] = max[1] - r;
+                if v[1] > 0.0 {
+                    v[1] = -v[1] * rest;
+                }
+                touched = true;
+            }
+            // x 壁
+            if p[0] - r < min[0] {
+                p[0] = min[0] + r;
+                if v[0] < 0.0 {
+                    v[0] = -v[0] * rest;
+                }
+                touched = true;
+            }
+            if p[0] + r > max[0] {
+                p[0] = max[0] - r;
+                if v[0] > 0.0 {
+                    v[0] = -v[0] * rest;
+                }
+                touched = true;
+            }
+            // z 壁
+            if p[2] - r < min[2] {
+                p[2] = min[2] + r;
+                if v[2] < 0.0 {
+                    v[2] = -v[2] * rest;
+                }
+                touched = true;
+            }
+            if p[2] + r > max[2] {
+                p[2] = max[2] - r;
+                if v[2] > 0.0 {
+                    v[2] = -v[2] * rest;
+                }
+                touched = true;
+            }
+            if touched {
+                hit += 1;
+            }
+        }
+        hit
+    }
+
+    /// ゲーム統合用: 運動する固体球（プレイヤーの手・押し道具など）と粒子の衝突応答。
+    /// 侵入していたら球面上へ押し出し、相対速度が近づき方向なら反射する。
+    /// `center_vel` は球の移動速度（カーソルの移動を運動量として伝える）。
+    pub fn collide_sphere(
+        &mut self,
+        center: [f64; 3],
+        radius: f64,
+        center_vel: [f32; 3],
+        rest: f32,
+    ) -> usize {
+        let mut hit = 0usize;
+        for s in 0..self.pos.len() {
+            if !self.alive[s] {
+                continue;
+            }
+            let pr = self.radius[s] as f64;
+            let rr = radius + pr;
+            let d = [
+                self.pos[s][0] - center[0],
+                self.pos[s][1] - center[1],
+                self.pos[s][2] - center[2],
+            ];
+            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if d2 >= rr * rr || d2 < 1e-12 {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let n = [(d[0] / dist) as f32, (d[1] / dist) as f32, (d[2] / dist) as f32];
+            let pen = rr - dist;
+            self.pos[s][0] += (n[0] as f64) * pen;
+            self.pos[s][1] += (n[1] as f64) * pen;
+            self.pos[s][2] += (n[2] as f64) * pen;
+            let v = &mut self.vel[s];
+            let rel = [
+                v[0] - center_vel[0],
+                v[1] - center_vel[1],
+                v[2] - center_vel[2],
+            ];
+            let vn = rel[0] * n[0] + rel[1] * n[1] + rel[2] * n[2];
+            if vn < 0.0 {
+                let j = -(1.0 + rest) * vn;
+                v[0] += n[0] * j;
+                v[1] += n[1] * j;
+                v[2] += n[2] * j;
+            }
+            hit += 1;
+        }
+        hit
+    }
+
     pub fn apply_impulse(&mut self, slot: usize, impulse: [f32; 3]) {
         if slot < self.ids.len() && self.alive[slot] {
             let inv = self.inv_mass[slot];

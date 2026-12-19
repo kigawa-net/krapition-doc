@@ -134,6 +134,8 @@ struct App {
     sb_point_px: Option<(f32, f32)>,
     sb_lmb: bool,
     sb_rmb: bool,
+    sb_prev_rmb: bool,
+    sb_prev_point: Option<[f64; 3]>,
     sb_spawn: usize,
     sb_burst: u64,
 }
@@ -170,6 +172,8 @@ impl App {
             sb_point_px: None,
             sb_lmb: false,
             sb_rmb: false,
+            sb_prev_rmb: false,
+            sb_prev_point: None,
             sb_spawn: 0,
             sb_burst: 0,
             cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
@@ -185,9 +189,12 @@ impl App {
         else {
             return;
         };
-        // サンドボックス（ゲームデモ）: 入力から吸引/反発/生成を適用してから 1 ステップ進める
-        let mut sb_hud_mode = if self.sandbox { "待機" } else { "" };
-        let mut sb_ring_world: Option<([f32; 3], SbMode)> = None;
+        // サンドボックス（リアル指向）: 生成/押し出しイベントを適用して 1 ステップ進め、
+        // そのあとで固体球カーソルと床・壁のシーン衝突（ゲーム側）を解決する
+        let mut sb_hud_mode = if self.sandbox { SbMode::Idle.name() } else { "" };
+        let mut sb_cursor: Option<Sandbox> = None;
+        let mut sb_cursor_world: Option<[f32; 3]> = None;
+        let mut sb_ball_mode = SbMode::Idle;
         if self.sandbox {
             if let Some((px, py)) = self.sb_point_px {
                 let size = window.inner_size();
@@ -207,20 +214,41 @@ impl App {
                     if t > 0.0 {
                         let p = self.camera.eye + dir * t;
                         let point = [p.x as f64, p.y as f64, 0.0];
-                        let mode = if self.sb_lmb { SbMode::Attract } else { SbMode::Repel };
-                        let pressing = self.sb_lmb || self.sb_rmb;
+                        // カーソル速度（前フレームとの差分）→ 固体球の運動量になる
+                        let cv = match self.sb_prev_point {
+                            Some(q) => [
+                                ((point[0] - q[0]) / SIM_SLICE) as f32,
+                                ((point[1] - q[1]) / SIM_SLICE) as f32,
+                                0.0,
+                            ],
+                            None => [0.0; 3],
+                        };
+                        self.sb_prev_point = Some(point);
                         if self.sb_spawn > 0 {
                             let n = self.sb_spawn;
                             let burst = self.sb_burst;
-                            spawn_burst(chunk.world_mut(), point, n, burst);
+                            sb_pour(chunk.world_mut(), point[0], n, burst);
                             self.sb_burst += 1;
                             self.sb_spawn = 0;
-                        } else if pressing {
-                            let sb = Sandbox { mode, point, radius: 30.0 };
-                            let _ = sb.apply(chunk.world_mut(), SIM_SLICE);
+                            sb_hud_mode = SbMode::Pour.name();
+                            sb_ball_mode = SbMode::Pour;
+                        } else if self.sb_rmb && !self.sb_prev_rmb {
+                            // 右クリック押下の瞬間に一度だけ押し出す
+                            sb_thrust(chunk.world_mut(), point, 35.0, 55.0);
+                            sb_hud_mode = SbMode::Thrust.name();
+                            sb_ball_mode = SbMode::Thrust;
+                        } else if self.sb_lmb {
+                            sb_hud_mode = SbMode::Push.name();
+                            sb_ball_mode = SbMode::Push;
+                        } else {
+                            sb_hud_mode = SbMode::Idle.name();
+                            sb_ball_mode = SbMode::Idle;
                         }
-                        sb_hud_mode = if pressing { mode.name() } else { "待機" };
-                        sb_ring_world = Some(([p.x, p.y, 0.0], mode));
+                        let pressing = self.sb_lmb || self.sb_rmb;
+                        if pressing {
+                            sb_cursor = Some(Sandbox { point, vel: cv, radius: 8.0 });
+                        }
+                        sb_cursor_world = Some([p.x, p.y, 0.0]);
                     }
                 }
             }
@@ -230,6 +258,16 @@ impl App {
         if chunk.step_until(self.sim_time).is_err() {
             return;
         }
+        // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
+        if self.sandbox {
+            if let Some(sb) = sb_cursor {
+                let _ = sb.interact(chunk.world_mut(), 0.2);
+            }
+            let _ = chunk
+                .world_mut()
+                .confine_box([-45.0, 0.0, -6.0], [45.0, 60.0, 6.0], 0.12, 0.06);
+        }
+        self.sb_prev_rmb = self.sb_rmb;
         let contacts = detect_collisions(chunk.world(), 2.0);
         resolve_contacts(chunk.world_mut(), &contacts);
         self.last_step_ms = step_start.elapsed().as_secs_f64() * 1000.0;
@@ -276,9 +314,9 @@ impl App {
         let up = right.cross(fwd).normalize();
         let cols = vp.to_cols_array_2d();
 
-        // サンドボックスのリング（ワールド → 画面投影、egui はポイント単位）
+        // サンドボックスの固体球（ワールド → 画面投影、egui はポイント単位）
         let sandbox = self.sandbox;
-        let sb_ring_pt = if let (true, Some((p, m))) = (self.sandbox, sb_ring_world) {
+        let sb_ball_pt = if let (true, Some(p)) = (self.sandbox, sb_cursor_world) {
             let clip = vp * Vec4::new(p[0], p[1], p[2], 1.0);
             if clip.w > 1e-3 {
                 let ndc = [clip.x / clip.w, clip.y / clip.w];
@@ -287,7 +325,7 @@ impl App {
                 Some((
                     (ndc[0] * 0.5 + 0.5) * size.width as f32 / ppp,
                     (1.0 - (ndc[1] * 0.5 + 0.5)) * size.height as f32 / ppp,
-                    m,
+                    sb_ball_mode,
                 ))
             } else {
                 None
@@ -317,7 +355,7 @@ impl App {
                     ui.label(format!("contacts: {contacts}"));
                     ui.separator();
                     ui.label(format!("mode: {sb_hud_mode}"));
-                    ui.label("左クリック: 吸引 / 右クリック: 反発 / Space: 生成");
+                    ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入");
                 } else {
                     ui.label(format!("entities: {entities}"));
                     ui.label(format!("fps: {fps:.0}"));
@@ -332,14 +370,15 @@ impl App {
                     }
                 }
             });
-            if let Some((sx, sy, m)) = sb_ring_pt {
+            if let Some((sx, sy, m)) = sb_ball_pt {
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
-                    egui::Id::new("sb_ring"),
+                    egui::Id::new("sb_ball"),
                 ));
                 let col = m.color();
-                painter.circle_filled(egui::pos2(sx, sy), 4.0, col);
-                painter.circle_stroke(egui::pos2(sx, sy), 30.0, egui::Stroke::new(2.0, col));
+                // 固体球（カーソル）: 塗りつぶし円 + 輪郭
+                painter.circle_filled(egui::pos2(sx, sy), 9.0, col);
+                painter.circle_stroke(egui::pos2(sx, sy), 9.0, egui::Stroke::new(1.5, col));
             }
         });
         self.mode = mode;
@@ -413,25 +452,26 @@ impl ApplicationHandler for App {
 
         let mut world = krapition_ecs::World::new();
         if self.sandbox {
-            // サンドボックス: 薄いスラブ（z が薄いのでカーソル平面との交点が安定する）
+            // サンドボックス（リアル指向）: 重力で床に堆積する。薄いスラブなので
+            // カーソル平面との交点が安定する
             populate(
                 &mut world,
                 &generate_particles(
                     0xC0F6_EE42_5EED_0001,
                     &ParticleSpec {
                         count: entity_count(),
-                        bounds: ([-45.0, 2.0, -6.0], [45.0, 58.0, 6.0]),
-                        speed: (0.0, 2.0),
+                        bounds: ([-40.0, 4.0, -5.0], [40.0, 42.0, 5.0]),
+                        speed: (0.0, 1.0),
                         radius: 0.5,
                         mass: 1.0,
-                        restitution: 0.5,
+                        restitution: 0.15,
                     },
                 ),
             );
-            self.chunk = Some(Chunk::new(world, [0.0, 0.0, 0.0]));
+            self.chunk = Some(Chunk::new(world, [0.0, -9.81, 0.0]));
             self.camera = Camera {
-                eye: Vec3::new(0.0, 35.0, 118.0),
-                target: Vec3::new(0.0, 30.0, 0.0),
+                eye: Vec3::new(0.0, 32.0, 112.0),
+                target: Vec3::new(0.0, 24.0, 0.0),
                 up: Vec3::Y,
                 fov_y_rad: 0.95,
                 aspect: 16.0 / 9.0,
@@ -952,150 +992,213 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
     })
 }
 
-// ===== サンドボックス（ゲームデモ） =====
+
+// ===== サンドボックス（リアル指向・ゲームデモ） =====
 //
-// krapition を「ゲームの物理エンジン」として使う最小構成:
-// - ポインタのワールド平面交点に吸引/反発の外力を速度インパルスとして適用
-// - Space で粒子を生成（生成は World::spawn、クラスタでは所有ノードに生えて
-//   境界を跨ぐ分は handoff で自動配られる）
-// - 2ノード構成では粒子を所有ノードの色で描画するので、所有権の移動がそのまま
-//   ゲームの見た目になる
+// krapition を「ゲームの物理エンジン」として使う最小構成（リアル指向）:
+// - 重力は Chunk 側（[0,-9.81,0]）。粒子は落下して床に堆積し、山になる
+// - 床と壁は World::confine_box（シーンの当たり判定はゲーム側が持つ）
+// - カーソルは力場ではなく「運動する固体球」。World::collide_sphere で
+//   位置押し出し + 衝突応答（移動速度も運動量として伝わる）
+// - 右クリック: 放射状インパルス（押し出し = 砂の爆発）
+// - Space:     上空から砂を注入（落下して山になる。クラスタでは所有ノードに
+//   生え、Chunk 境界を跨ぐ分は handoff で自動配布される）
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SbMode {
-    Attract,
-    Repel,
+    Idle,
+    Push,
+    Thrust,
+    Pour,
 }
 
 impl SbMode {
     fn name(&self) -> &'static str {
         match self {
-            SbMode::Attract => "吸引 (左クリック)",
-            SbMode::Repel => "反発 (右クリック)",
+            SbMode::Idle => "静止",
+            SbMode::Push => "干渉（固体球）",
+            SbMode::Thrust => "押し出し",
+            SbMode::Pour => "注入",
         }
     }
     fn color(&self) -> egui::Color32 {
         match self {
-            SbMode::Attract => egui::Color32::from_rgba_unmultiplied(255, 210, 120, 230),
-            SbMode::Repel => egui::Color32::from_rgba_unmultiplied(120, 200, 255, 230),
+            SbMode::Idle => egui::Color32::from_rgba_unmultiplied(200, 205, 215, 180),
+            SbMode::Push => egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            SbMode::Thrust => egui::Color32::from_rgba_unmultiplied(255, 150, 90, 230),
+            SbMode::Pour => egui::Color32::from_rgba_unmultiplied(140, 230, 160, 230),
+        }
+    }
+    fn by_name(n: &str) -> SbMode {
+        match n {
+            "干渉（固体球）" => SbMode::Push,
+            "押し出し" => SbMode::Thrust,
+            "注入" => SbMode::Pour,
+            _ => SbMode::Idle,
         }
     }
 }
 
-/// 指定点の半径 r 以内に吸引/反発を適用する。戻り値は作用した粒子数。
+/// カーソル固体球。World::collide_sphere で衝突応答する。
 #[derive(Clone, Copy)]
 struct Sandbox {
-    mode: SbMode,
     point: [f64; 3],
+    vel: [f32; 3],
     radius: f64,
 }
 
 impl Sandbox {
-    const ATTRACT: f32 = 130.0;
-    const REPEL: f32 = -150.0;
-
-    fn apply(&self, world: &mut krapition_ecs::World, dt: f64) -> usize {
-        let r = self.radius;
-        let pos = world.col_pos().to_vec();
-        let alive = world.col_alive().to_vec();
-        let c = self.point;
-        let mut touched: Vec<(usize, [f32; 3], f32)> = Vec::new();
-        for (i, a) in alive.iter().enumerate() {
-            if !*a {
-                continue;
-            }
-            let p = pos[i];
-            let d = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
-            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-            if d2 > r * r || d2 < 1e-9 {
-                continue;
-            }
-            let dist = d2.sqrt();
-            let fall = (1.0 - dist / r) as f32;
-            let inv = (1.0 / dist) as f32;
-            touched.push((
-                i,
-                [(d[0] as f32) * inv, (d[1] as f32) * inv, (d[2] as f32) * inv],
-                fall,
-            ));
-        }
-        let a = match self.mode {
-            SbMode::Attract => Self::ATTRACT,
-            SbMode::Repel => Self::REPEL,
-        };
-        let vel = world.col_vel_mut();
-        for (i, dir, fall) in &touched {
-            let v = &mut vel[*i];
-            let s = a * fall * dt as f32;
-            // 半径内だけ軽く減衰させる（吸引時に過剰に加速しない）
-            v[0] = v[0] * 0.97 + dir[0] * s;
-            v[1] = v[1] * 0.97 + dir[1] * s;
-            v[2] = v[2] * 0.97 + dir[2] * s;
-        }
-        touched.len()
+    fn interact(&self, world: &mut krapition_ecs::World, rest: f32) -> usize {
+        world.collide_sphere(self.point, self.radius, self.vel, rest)
     }
 }
 
-/// サンドボックスの生成: center の周囲に count 個の粒子をばらまく。
-/// burst（ステップ番号）から種を作り、初期生成と ID が衝突しない専用領域で振る。
-fn spawn_burst(world: &mut krapition_ecs::World, center: [f64; 3], count: usize, burst: u64) {
+/// 放射状インパルス（押し出し）。中心から遠いほど弱く（falloff）。
+fn sb_thrust(
+    world: &mut krapition_ecs::World,
+    center: [f64; 3],
+    radius: f64,
+    strength: f32,
+) -> usize {
+    let pos = world.col_pos().to_vec();
+    let alive = world.col_alive().to_vec();
+    let mut touched: Vec<(usize, [f32; 3], f32)> = Vec::new();
+    for (i, a) in alive.iter().enumerate() {
+        if !*a {
+            continue;
+        }
+        let p = pos[i];
+        let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if d2 > radius * radius || d2 < 1e-9 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let fall = (1.0 - dist / radius) as f32;
+        let inv = (1.0 / dist) as f32;
+        touched.push((i, [(d[0] as f32) * inv, (d[1] as f32) * inv, (d[2] as f32) * inv], fall));
+    }
+    let vel = world.col_vel_mut();
+    for (i, dir, fall) in &touched {
+        let s = strength * fall;
+        vel[*i][0] += dir[0] * s;
+        vel[*i][1] += dir[1] * s * 0.6; // 真上に飛びすぎないよう垂直成分を減衰
+        vel[*i][2] += dir[2] * s;
+    }
+    touched.len()
+}
+
+/// 砂の注入: x の列上空から count 個を落下させる。戻り値は追加した数。
+fn sb_pour(world: &mut krapition_ecs::World, x: f64, count: usize, burst: u64) -> usize {
     let spec = ParticleSpec {
         count,
-        bounds: (
-            [center[0] - 7.0, center[1] - 7.0, center[2] - 2.5],
-            [center[0] + 7.0, center[1] + 7.0, center[2] + 2.5],
-        ),
-        speed: (0.5, 3.5),
+        bounds: ([x - 4.0, 88.0, 47.5], [x + 4.0, 96.0, 52.5]),
+        speed: (0.2, 1.0),
         radius: 0.5,
         mass: 1.0,
-        restitution: 0.5,
+        restitution: 0.15,
     };
     let seed = 0x5A00_0000_0000_0001u64.wrapping_add(burst);
     populate(world, &generate_particles(seed, &spec));
+    // 追加分に下向き初速（決定的な擬似乱数で揺らす）
+    let vel = world.col_vel_mut();
+    let n = vel.len();
+    for (k, v) in vel[n - count..].iter_mut().enumerate() {
+        let h = (k as u32).wrapping_mul(2654435761);
+        v[0] = ((h & 0xFF) as f32 / 255.0 - 0.5) * 2.0;
+        v[1] = -(4.0 + ((h >> 8) & 0xFF) as f32 / 255.0 * 3.0);
+        v[2] = ((h >> 16) & 0xFF) as f32 / 255.0 - 0.5;
+    }
+    count
 }
 
-/// 撮影用の演出スクリプト: (モード, 作用点, 生成数)。
-fn sb_timeline(t: f64, prev_t: f64) -> (SbMode, [f64; 3], usize) {
-    let crossed = |at: f64| prev_t < at && t >= at;
-    if crossed(7.0) {
-        return (SbMode::Attract, [100.0, 50.0, 50.0], 2000);
-    }
-    if crossed(11.5) {
-        return (SbMode::Attract, [70.0, 50.0, 50.0], 2000);
-    }
-    if t < 3.0 {
-        (SbMode::Attract, [55.0, 55.0, 50.0])
-    } else if t < 4.0 {
-        (SbMode::Repel, [100.0, 50.0, 50.0])
-    } else if t < 7.0 {
-        let a = (t - 4.0) * 0.8;
-        (SbMode::Attract, [100.0 + a.cos() * 30.0, 55.0 + a.sin() * 15.0, 50.0])
-    } else if t < 10.0 {
-        (SbMode::Attract, [140.0, 50.0, 50.0])
-    } else if t < 11.0 {
-        (SbMode::Repel, [140.0, 50.0, 50.0])
-    } else if t < 14.0 {
-        (SbMode::Attract, [70.0, 60.0, 50.0])
-    } else if t < 15.0 {
-        (SbMode::Repel, [100.0, 50.0, 50.0])
+/// 撮影用の演出スクリプト（実時間 1 倍速前提）。カーソル経路は sb_path。
+fn sb_path(tt: f64) -> [f64; 3] {
+    let lerp = |t0: f64, t1: f64, ax: f64, ay: f64, bx: f64, by: f64| {
+        let u = ((tt - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        [ax + (bx - ax) * u, ay + (by - ay) * u, 50.0]
+    };
+    if tt < 0.25 {
+        [55.0, 20.0, 50.0]
+    } else if tt < 0.75 {
+        lerp(0.25, 0.75, 55.0, 20.0, 78.0, 8.0)
+    } else if tt < 1.25 {
+        lerp(0.75, 1.25, 78.0, 8.0, 50.0, 14.0)
+    } else if tt < 2.15 {
+        [62.0, 12.0, 50.0]
+    } else if tt < 3.2 {
+        lerp(2.2, 3.2, 100.0, 14.0, 118.0, 11.0)
+    } else if tt < 4.1 {
+        [110.0, 16.0, 50.0]
+    } else if tt < 4.5 {
+        [118.0, 16.0, 50.0]
+    } else if tt < 5.75 {
+        lerp(4.5, 5.75, 135.0, 16.0, 140.0, 8.0)
+    } else if tt < 6.6 {
+        [120.0, 18.0, 50.0]
+    } else if tt < 7.25 {
+        [120.0, 20.0, 50.0]
     } else {
-        let a = (t - 15.0) * 0.8;
-        (SbMode::Attract, [100.0 + a.cos() * 25.0, 55.0 + a.sin() * 12.0, 50.0])
+        lerp(7.25, 8.0, 120.0, 20.0, 88.0, 14.0)
     }
-    .into_tuple()
 }
 
-trait IntoTuple {
-    fn into_tuple(self) -> (SbMode, [f64; 3], usize);
+struct SbCmd {
+    cursor: [f64; 3],
+    cursor_vel: [f32; 3],
+    pour_x: f64,
+    pour: usize,
+    thrust: bool,
+    thrust_point: [f64; 3],
+    mode: SbMode,
 }
-impl IntoTuple for (SbMode, [f64; 3]) {
-    fn into_tuple(self) -> (SbMode, [f64; 3], usize) {
-        (self.0, self.1, 0)
+
+fn sb_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
+    let crossed = |at: f64| prev_t < at && t >= at;
+    let cursor = sb_path(t);
+    let prev = sb_path(prev_t);
+    let cursor_vel = [
+        ((cursor[0] - prev[0]) / dt) as f32,
+        ((cursor[1] - prev[1]) / dt) as f32,
+        0.0,
+    ];
+    let (pour_x, pour) = if crossed(0.1) {
+        (55.0, 2500)
+    } else if crossed(2.2) {
+        (100.0, 2500)
+    } else if crossed(4.5) {
+        (150.0, 2500)
+    } else {
+        (0.0, 0)
+    };
+    let (thrust, thrust_point) = if crossed(1.5) {
+        (true, [62.0, 8.0, 50.0])
+    } else if crossed(3.0) {
+        (true, [100.0, 8.0, 50.0])
+    } else if crossed(6.2) {
+        (true, [145.0, 8.0, 50.0])
+    } else {
+        (false, [0.0; 3])
+    };
+    let mut mode = SbMode::Idle;
+    if thrust {
+        mode = SbMode::Thrust;
+    } else if pour > 0 {
+        mode = SbMode::Pour;
+    } else {
+        let sp = (cursor_vel[0] * cursor_vel[0] + cursor_vel[1] * cursor_vel[1]).sqrt();
+        if sp > 1.5 {
+            mode = SbMode::Push;
+        }
     }
-}
-impl IntoTuple for (SbMode, [f64; 3], usize) {
-    fn into_tuple(self) -> (SbMode, [f64; 3], usize) {
-        self
+    SbCmd {
+        cursor,
+        cursor_vel,
+        pour_x,
+        pour,
+        thrust,
+        thrust_point,
+        mode,
     }
 }
 
@@ -1109,11 +1212,13 @@ struct SbSnap {
     sim: f64,
     mode: &'static str,
     point: [f32; 3],
+    flash_age: f64,
     spawned: usize,
 }
 
 fn spawn_sandbox_cluster(
     entities_per_chunk: usize,
+    tick_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     snap: std::sync::Arc<std::sync::RwLock<SbSnap>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -1141,7 +1246,7 @@ fn spawn_sandbox_cluster(
             const C2: u64 = 2;
             let b1 = Bounds { min: [0.0, 0.0, 0.0], max: [100.0, 100.0, 100.0] };
             let b2 = Bounds { min: [100.0, 0.0, 0.0], max: [200.0, 100.0, 100.0] };
-            // 薄いスラブに初期配置（両ノード半分ずつ。所有ノードの色で分かれて見える）
+            // 薄いスラブに初期配置（両ノード半分ずつ）。重力で床に落ちて山になる
             let mut w1 = krapition_ecs::World::new();
             populate(
                 &mut w1,
@@ -1149,11 +1254,11 @@ fn spawn_sandbox_cluster(
                     0x5B0C_0001,
                     &ParticleSpec {
                         count: entities_per_chunk,
-                        bounds: ([15.0, 22.0, 45.0], [85.0, 80.0, 55.0]),
-                        speed: (0.5, 2.0),
+                        bounds: ([15.0, 6.0, 47.0], [85.0, 45.0, 53.0]),
+                        speed: (0.2, 1.0),
                         radius: 0.5,
                         mass: 1.0,
-                        restitution: 0.5,
+                        restitution: 0.15,
                     },
                 ),
             );
@@ -1164,61 +1269,95 @@ fn spawn_sandbox_cluster(
                     0x5B0C_0002,
                     &ParticleSpec {
                         count: entities_per_chunk,
-                        bounds: ([115.0, 22.0, 45.0], [185.0, 80.0, 55.0]),
-                        speed: (0.5, 2.0),
+                        bounds: ([115.0, 6.0, 47.0], [185.0, 45.0, 53.0]),
+                        speed: (0.2, 1.0),
                         radius: 0.5,
                         mass: 1.0,
-                        restitution: 0.5,
+                        restitution: 0.15,
                     },
                 ),
             );
-            a.add_active_chunk(C1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+            a.add_active_chunk(C1, Chunk::new(w1, [0.0, -9.81, 0.0]), 1).await;
             a.set_bounds(C1, b1).await;
-            b.add_active_chunk(C2, Chunk::new(w2, [0.0, 0.0, 0.0]), 1).await;
+            b.add_active_chunk(C2, Chunk::new(w2, [0.0, -9.81, 0.0]), 1).await;
             b.set_bounds(C2, b2).await;
             a.add_neighbor(C1, Neighbor { chunk: C2, owner: b.my_id(), bounds: b2 }).await;
             b.add_neighbor(C2, Neighbor { chunk: C1, owner: a.my_id(), bounds: b1 }).await;
 
+            // 描画側が 1 フレーム 1 チック送る（動画 30fps = 物理 30 tick/s）。
+            // 物理が重くても時間軸はフレームに追従する（動画＝演出どおり進む）
             let dt = 1.0 / 60.0;
-            let mut wall = tokio::time::interval(Duration::from_millis(16));
             let mut t = 0.0f64;
             let mut prev_t = 0.0f64;
             let mut handoffs = 0usize;
             let mut step = 0usize;
             let mut spawned = 0usize;
+            let mut last_event_t = -10.0f64;
+            let mut tick_rx = tick_rx;
             loop {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if tick_rx.recv().await.is_none() || stop.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     break;
                 }
-                wall.tick().await;
                 prev_t = t;
                 t += dt;
                 step += 1;
-                let (mode, point, spawn_n) = sb_timeline(t, prev_t);
-                if spawn_n > 0 {
-                    // 生成点を所有するノードに生やす。境界付近なら越境分は
-                    // sync_round の handoff で自動的に配られる。
-                    let (owner, cid) = if point[0] < 100.0 { (&a, C1) } else { (&b, C2) };
-                    let p = point;
-                    let n = spawn_n;
+                let cmd = sb_timeline(t, prev_t, dt);
+                // 生成/押し出し（ステップ前に適用）
+                if cmd.pour > 0 {
+                    let (owner, cid) = if cmd.pour_x < 100.0 { (&a, C1) } else { (&b, C2) };
+                    let px = cmd.pour_x;
+                    let n = cmd.pour;
                     let burst = step as u64;
                     owner
                         .with_world_mut(cid, move |w| {
-                            spawn_burst(w, p, n, burst);
+                            sb_pour(w, px, n, burst);
                         })
                         .await;
-                    spawned += spawn_n;
+                    spawned += cmd.pour;
                 }
-                let sb = Sandbox { mode, point, radius: 40.0 };
+                if cmd.thrust {
+                    let p = cmd.thrust_point;
+                    let _ = a.with_world_mut(C1, move |w| {
+                        sb_thrust(w, p, 35.0, 55.0);
+                    })
+                    .await;
+                    let _ = b.with_world_mut(C2, move |w| {
+                        sb_thrust(w, p, 35.0, 55.0);
+                    })
+                    .await;
+                }
+                if cmd.pour > 0 || cmd.thrust {
+                    last_event_t = t;
+                }
+                // 物理ステップ（両ノード）+ 粒子間の接触解決（堆積させる）
+                let _ = a.step_chunk_until(C1, t).await;
+                let _ = b.step_chunk_until(C2, t).await;
                 let _ = a.with_world_mut(C1, |w| {
-                    sb.apply(w, dt);
+                    let c = detect_collisions(w, 1.15);
+                    resolve_contacts(w, &c);
                 })
                 .await;
                 let _ = b.with_world_mut(C2, |w| {
-                    sb.apply(w, dt);
+                    let c = detect_collisions(w, 1.15);
+                    resolve_contacts(w, &c);
                 })
                 .await;
-                let _ = a.step_chunk_until(C1, t).await;
+                // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
+                let sb = Sandbox { point: cmd.cursor, vel: cmd.cursor_vel, radius: 8.0 };
+                let _ = a
+                    .with_world_mut(C1, move |w| {
+                        sb.interact(w, 0.2);
+                        w.confine_box([0.0, 0.0, 45.0], [200.0, 100.0, 55.0], 0.12, 0.05);
+                    })
+                    .await;
+                let _ = b
+                    .with_world_mut(C2, move |w| {
+                        sb.interact(w, 0.2);
+                        w.confine_box([0.0, 0.0, 45.0], [200.0, 100.0, 55.0], 0.12, 0.05);
+                    })
+                    .await;
+                // 同期（ghost 更新と handoff）
                 if let Ok(rep) = a.sync_round(C1, 5.0).await {
                     for (_, o) in &rep.handoffs {
                         if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
@@ -1226,7 +1365,6 @@ fn spawn_sandbox_cluster(
                         }
                     }
                 }
-                let _ = b.step_chunk_until(C2, t).await;
                 if let Ok(rep) = b.sync_round(C2, 5.0).await {
                     for (_, o) in &rep.handoffs {
                         if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
@@ -1238,8 +1376,9 @@ fn spawn_sandbox_cluster(
                     handoffs,
                     step,
                     sim: t,
-                    mode: mode.name(),
-                    point: [point[0] as f32, point[1] as f32, point[2] as f32],
+                    mode: cmd.mode.name(),
+                    point: [cmd.cursor[0] as f32, cmd.cursor[1] as f32, cmd.cursor[2] as f32],
+                    flash_age: t - last_event_t,
                     spawned,
                     ..Default::default()
                 };
@@ -1270,6 +1409,8 @@ fn spawn_sandbox_cluster(
 }
 
 /// 画面なしサンドボックス撮影: KRAPITION_CAPTURE=<dir> + KRAPITION_SANDBOX=1。
+/// 物理は 60 step/s（=1倍速）なので、レンダリングを壁時計 30fps に合わせると
+/// 動画＝実時間になる。
 fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::error::Error>> {
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
     let (cw, ch) = std::env::var("KRAPITION_CAPTURE_SIZE")
@@ -1286,32 +1427,34 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
         let mut r = OffscreenRenderer::new(cw, ch).await.expect("offscreen renderer");
         let egui_ctx = Renderer::egui_context();
         let mut camera = Camera {
-            eye: Vec3::new(100.0, 75.0, 170.0),
-            target: Vec3::new(100.0, 50.0, 50.0),
+            eye: Vec3::new(100.0, 38.0, 185.0),
+            target: Vec3::new(100.0, 10.0, 50.0),
             up: Vec3::Y,
-            fov_y_rad: 0.94,
+            fov_y_rad: 1.0,
             aspect: cw as f32 / ch as f32,
             near: 0.1,
             far: 1200.0,
         };
         let snap = std::sync::Arc::new(std::sync::RwLock::new(SbSnap::default()));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handle = spawn_sandbox_cluster(per_chunk, snap.clone(), stop.clone());
+        let (tick_tx, tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let handle = spawn_sandbox_cluster(per_chunk, tick_rx, snap.clone(), stop.clone());
         let cap = std::fs::File::create(format!("{dir}/capture.bgra"))?;
         let mut file = std::io::BufWriter::new(cap);
         let mut frames_done = 0u64;
         let mut sim_time = 0f64;
         let start = Instant::now();
         while frames_done < frames as u64 {
-            // 壁時計 30fps に合わせる。物理スレッドは 60 step/s（=1倍速）で進むので
-            // 動画の時間軸とシミュレーションの時間軸が一致する（演出は実時間で再生）
+            // 壁時計 30fps に同期（動画＝実時間）
             let target = start + Duration::from_secs_f64(frames_done as f64 / 30.0);
             let now = Instant::now();
             if now < target {
                 std::thread::sleep(target - now);
             }
             sim_time += 1.0 / 30.0;
-            let (sa, sb_pos, handoffs, step, sim, mode_name, point, spawned) = {
+            // このフレームの物理チックを依頼（1 フレーム = 1 チック）
+            let _ = tick_tx.send(());
+            let (sa, sb_pos, handoffs, step, sim, mode_name, point, flash_age, spawned) = {
                 let s = snap.read().unwrap();
                 (
                     s.a.clone(),
@@ -1321,6 +1464,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     s.sim,
                     s.mode,
                     s.point,
+                    s.flash_age,
                     s.spawned,
                 )
             };
@@ -1333,22 +1477,26 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
             let cols = vp.to_cols_array_2d();
             let total = sa.len() + sb_pos.len();
             let gpu_v = r.adapter_name().to_string();
-            let ring = {
-                let clip = vp * Vec4::new(point[0], point[1], point[2], 1.0);
-                if clip.w > 1e-3 {
-                    let ndc = [clip.x / clip.w, clip.y / clip.w];
-                    Some((
-                        (ndc[0] * 0.5 + 0.5) * cw as f32 / ppp,
-                        (1.0 - (ndc[1] * 0.5 + 0.5)) * ch as f32 / ppp,
-                    ))
-                } else {
-                    None
+            // カーソル球の画面投影（中心と x+r の 2 点から半径を求める）
+            let project = |p: [f32; 3]| -> Option<(f32, f32)> {
+                let clip = vp * Vec4::new(p[0], p[1], p[2], 1.0);
+                if clip.w <= 1e-3 {
+                    return None;
                 }
+                let ndc = [clip.x / clip.w, clip.y / clip.w];
+                Some((
+                    (ndc[0] * 0.5 + 0.5) * cw as f32 / ppp,
+                    (1.0 - (ndc[1] * 0.5 + 0.5)) * ch as f32 / ppp,
+                ))
             };
-            let ring_col = if mode_name.starts_with("反発") {
-                egui::Color32::from_rgba_unmultiplied(120, 200, 255, 230)
+            let ball = project(point).and_then(|(cx, cy)| {
+                project([point[0] + 8.0, point[1], point[2]]).map(|(ex, _)| (cx, cy, (ex - cx).abs()))
+            });
+            let mode_c = SbMode::by_name(mode_name);
+            let flash = if flash_age < 0.45 && flash_age >= 0.0 {
+                Some((16.0 + flash_age * 100.0, mode_c.color()))
             } else {
-                egui::Color32::from_rgba_unmultiplied(255, 210, 120, 230)
+                None
             };
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1367,15 +1515,35 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     ui.label(format!("GPU: {gpu_v}"));
                     ui.separator();
                     ui.label("色 = 所有ノード (A=橙 / B=青)");
-                    ui.label("左クリック: 吸引 / 右クリック: 反発 / Space: 生成");
+                    ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入");
                 });
-                if let Some((sx, sy)) = ring {
+                if let Some((cx, cy, br)) = ball {
                     let painter = ctx.layer_painter(egui::LayerId::new(
                         egui::Order::Foreground,
-                        egui::Id::new("sb_ring"),
+                        egui::Id::new("sb_ball"),
                     ));
-                    painter.circle_filled(egui::pos2(sx, sy), 4.0, ring_col);
-                    painter.circle_stroke(egui::pos2(sx, sy), 34.0, egui::Stroke::new(2.0, ring_col));
+                    let col = egui::Color32::from_rgba_unmultiplied(235, 235, 245, 160);
+                    let rad = br.max(3.0);
+                    painter.circle_filled(egui::pos2(cx, cy), rad, col);
+                    painter.circle_stroke(
+                        egui::pos2(cx, cy),
+                        rad,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
+                    );
+                }
+                if let Some((fr, fc)) = flash {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("sb_flash"),
+                    ));
+                    painter.circle_stroke(
+                        egui::pos2(
+                            ball.map(|b| b.0).unwrap_or(cw as f32 / ppp / 2.0),
+                            ball.map(|b| b.1).unwrap_or(ch as f32 / ppp / 2.0),
+                        ),
+                        fr as f32,
+                        egui::Stroke::new(2.5, fc),
+                    );
                 }
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
@@ -1393,10 +1561,12 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
             frames_done += 1;
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(tick_tx);
         let _ = handle.join();
         println!(
-            "capture done: {frames} frames in {:.1}s -> {dir}/capture.bgra",
-            start.elapsed().as_secs_f64()
+            "capture done: {frames} frames in {:.1}s -> {dir}/capture.bgra (sim {:.1}s)",
+            start.elapsed().as_secs_f64(),
+            sim_time
         );
         Ok(())
     })
