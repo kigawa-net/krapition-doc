@@ -19,7 +19,7 @@ use krapition_renderer::{
     pack_instances,
 };
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -136,7 +136,16 @@ struct App {
     sb_rmb: bool,
     sb_prev_rmb: bool,
     sb_prev_point: Option<[f64; 3]>,
-    sb_spawn: usize,
+    /// Space 長押し: 砂を連続注入
+    sb_pour_held: bool,
+    /// E 長押し: カーソル周囲の粒子を消す（消しゴム）
+    sb_erase: bool,
+    sb_zoom: f32,
+    sb_pan: [f32; 2],
+    sb_pan_keys: [bool; 4],
+    sb_pause: bool,
+    sb_reset: bool,
+    sb_frame: u64,
     sb_burst: u64,
 }
 
@@ -174,7 +183,14 @@ impl App {
             sb_rmb: false,
             sb_prev_rmb: false,
             sb_prev_point: None,
-            sb_spawn: 0,
+            sb_pour_held: false,
+            sb_erase: false,
+            sb_zoom: 1.0,
+            sb_pan: [0.0, 0.0],
+            sb_pan_keys: [false; 4],
+            sb_pause: false,
+            sb_reset: false,
+            sb_frame: 0,
             sb_burst: 0,
             cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
                 .ok()
@@ -196,6 +212,41 @@ impl App {
         let mut sb_cursor_world: Option<[f32; 3]> = None;
         let mut sb_ball_mode = SbMode::Idle;
         if self.sandbox {
+            // ヘッドレス動作確認用: 入力を自動生成してインタラクティブ経路そのものを
+            // 検証する（Xvfb 上でのスモークテスト用。通常の遊び方は実入力を使う）
+            if std::env::var("KRAPITION_SANDBOX_AUTOTEST")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                let t = self.sim_time;
+                self.sb_lmb = t > 1.0 && t < 4.0;
+                self.sb_pour_held = t > 4.5 && t < 6.5;
+                self.sb_erase = t > 7.0 && t < 8.5;
+                self.sb_rmb = (t * 3.0).fract() < 0.05;
+                self.sb_pan_keys[0] = t > 9.0;
+                self.sb_zoom = 1.0 + 0.3 * ((t * 0.5).sin() as f32);
+                let px = 640.0 + 220.0 * (t as f32 * 0.8).sin();
+                let py = 400.0 + 140.0 * (t as f32 * 0.6).cos();
+                self.sb_point_px = Some((px, py));
+            }
+            // ゲームカメラ: 矢印キーでパン、ホイールでズーム
+            if self.sb_pan_keys[0] {
+                self.sb_pan[0] -= 1.6;
+            }
+            if self.sb_pan_keys[1] {
+                self.sb_pan[0] += 1.6;
+            }
+            if self.sb_pan_keys[2] {
+                self.sb_pan[1] += 1.0;
+            }
+            if self.sb_pan_keys[3] {
+                self.sb_pan[1] -= 1.0;
+            }
+            self.sb_pan[0] = self.sb_pan[0].clamp(-40.0, 40.0);
+            self.sb_pan[1] = self.sb_pan[1].clamp(-6.0, 46.0);
+            let dist = 112.0 * self.sb_zoom;
+            self.camera.target = Vec3::new(self.sb_pan[0], self.sb_pan[1] + 24.0, 0.0);
+            self.camera.eye = self.camera.target + Vec3::new(0.0, 10.0 * self.sb_zoom, dist);
             if let Some((px, py)) = self.sb_point_px {
                 let size = window.inner_size();
                 let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
@@ -224,54 +275,90 @@ impl App {
                             None => [0.0; 3],
                         };
                         self.sb_prev_point = Some(point);
-                        if self.sb_spawn > 0 {
-                            let n = self.sb_spawn;
+                        // ツール（複数同時なら後勝ちで表示）
+                        let mut tool = SbMode::Idle;
+                        if self.sb_erase {
+                            let _ = chunk.world_mut().remove_radius(point, 12.0);
+                            tool = SbMode::Erase;
+                        }
+                        if self.sb_pour_held {
+                            // Space 長押し: カーソル上空から連続注入
+                            let y_top = (point[1] + 24.0).min(88.0);
                             let burst = self.sb_burst;
-                            sb_pour(chunk.world_mut(), point[0], n, burst);
+                            sb_pour(chunk.world_mut(), point[0], y_top, 120, burst);
                             self.sb_burst += 1;
-                            self.sb_spawn = 0;
-                            sb_hud_mode = SbMode::Pour.name();
-                            sb_ball_mode = SbMode::Pour;
-                        } else if self.sb_rmb && !self.sb_prev_rmb {
+                            tool = SbMode::Pour;
+                        }
+                        if self.sb_rmb && !self.sb_prev_rmb {
                             // 右クリック押下の瞬間に一度だけ押し出す
                             sb_thrust(chunk.world_mut(), point, 35.0, 55.0);
-                            sb_hud_mode = SbMode::Thrust.name();
-                            sb_ball_mode = SbMode::Thrust;
-                        } else if self.sb_lmb {
-                            sb_hud_mode = SbMode::Push.name();
-                            sb_ball_mode = SbMode::Push;
-                        } else {
-                            sb_hud_mode = SbMode::Idle.name();
-                            sb_ball_mode = SbMode::Idle;
+                            tool = SbMode::Thrust;
                         }
-                        let pressing = self.sb_lmb || self.sb_rmb;
-                        if pressing {
+                        if self.sb_lmb {
+                            if tool == SbMode::Idle {
+                                tool = SbMode::Push;
+                            }
                             sb_cursor = Some(Sandbox { point, vel: cv, radius: 8.0 });
                         }
+                        sb_hud_mode = tool.name();
+                        sb_ball_mode = tool;
                         sb_cursor_world = Some([p.x, p.y, 0.0]);
                     }
                 }
             }
         }
         let step_start = Instant::now();
-        self.sim_time += SIM_SLICE;
-        if chunk.step_until(self.sim_time).is_err() {
-            return;
+        let stepped = !self.sandbox || !self.sb_pause;
+        if stepped {
+            self.sim_time += SIM_SLICE;
+            if chunk.step_until(self.sim_time).is_err() {
+                return;
+            }
         }
-        // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
-        if self.sandbox {
+        let mut contacts = Vec::new();
+        if !self.sandbox {
+            contacts = detect_collisions(chunk.world(), 2.0);
+            resolve_contacts(chunk.world_mut(), &contacts);
+            self.last_contacts = contacts.len();
+        } else if stepped {
+            // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
             if let Some(sb) = sb_cursor {
                 let _ = sb.interact(chunk.world_mut(), 0.2);
             }
             let _ = chunk
                 .world_mut()
-                .confine_box([-45.0, 0.0, -6.0], [45.0, 60.0, 6.0], 0.12, 0.06);
+                .confine_box([-45.0, 0.0, -6.0], [45.0, 100.0, 6.0], 0.12, 0.06);
+            // 粒子間接触（数が多いときは 1 フレームおきで負荷を抑える）
+            self.sb_frame += 1;
+            if chunk.world().alive_count() < 8000 || self.sb_frame % 2 == 0 {
+                contacts = detect_collisions(chunk.world(), 1.3);
+                resolve_contacts(chunk.world_mut(), &contacts);
+            }
+            self.last_contacts = contacts.len();
         }
         self.sb_prev_rmb = self.sb_rmb;
-        let contacts = detect_collisions(chunk.world(), 2.0);
-        resolve_contacts(chunk.world_mut(), &contacts);
+        // リセット（R）: 世界を初期状態から作り直す
+        if self.sandbox && self.sb_reset {
+            self.sb_reset = false;
+            let mut w = krapition_ecs::World::new();
+            populate(
+                &mut w,
+                &generate_particles(
+                    0xC0F6_EE42_5EED_0001,
+                    &ParticleSpec {
+                        count: entity_count(),
+                        bounds: ([-40.0, 4.0, -5.0], [40.0, 42.0, 5.0]),
+                        speed: (0.0, 1.0),
+                        radius: 0.5,
+                        mass: 1.0,
+                        restitution: 0.15,
+                    },
+                ),
+            );
+            *chunk = Chunk::new(w, [0.0, -9.81, 0.0]);
+            self.sim_time = 0.0;
+        }
         self.last_step_ms = step_start.elapsed().as_secs_f64() * 1000.0;
-        self.last_contacts = contacts.len();
         self.metrics.counter("physics_steps", 1);
         self.metrics.counter("contacts_resolved", contacts.len() as u64);
         self.metrics.gauge("sim_time", self.sim_time);
@@ -335,6 +422,7 @@ impl App {
         };
 
         // Egui frame (locals avoid borrow overlap with chunk/renderer).
+        let sb_pause = self.sb_pause;
         let mut mode = self.mode;
         let (fps, sim_time, step_ms, contacts, entities, instances_len) = (
             self.last_fps,
@@ -353,9 +441,14 @@ impl App {
                     ui.label(format!("fps: {fps:.0}"));
                     ui.label(format!("sim time: {sim_time:.2}s"));
                     ui.label(format!("contacts: {contacts}"));
+                    if sb_pause {
+                        ui.label("一時停止中（P で再開）");
+                    }
                     ui.separator();
                     ui.label(format!("mode: {sb_hud_mode}"));
-                    ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入");
+                    ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入（連続）");
+                    ui.label("E: 削る / R: リセット / P: 一時停止");
+                    ui.label("ホイール: ズーム / 矢印キー: パン");
                 } else {
                     ui.label(format!("entities: {entities}"));
                     ui.label(format!("fps: {fps:.0}"));
@@ -531,11 +624,29 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(KeyCode::Space)
-                {
-                    self.sb_spawn = 2000;
+                let pressed = event.state == ElementState::Pressed;
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Space) => self.sb_pour_held = pressed,
+                    PhysicalKey::Code(KeyCode::KeyE) => self.sb_erase = pressed,
+                    PhysicalKey::Code(KeyCode::KeyR) => self.sb_reset = pressed,
+                    PhysicalKey::Code(KeyCode::KeyP) => {
+                        if pressed {
+                            self.sb_pause = !self.sb_pause;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowLeft) => self.sb_pan_keys[0] = pressed,
+                    PhysicalKey::Code(KeyCode::ArrowRight) => self.sb_pan_keys[1] = pressed,
+                    PhysicalKey::Code(KeyCode::ArrowUp) => self.sb_pan_keys[2] = pressed,
+                    PhysicalKey::Code(KeyCode::ArrowDown) => self.sb_pan_keys[3] = pressed,
+                    _ => {}
                 }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                self.sb_zoom = (self.sb_zoom * (1.0 + dy * 0.12)).clamp(0.4, 3.0);
             }
             _ => {}
         }
@@ -1010,6 +1121,7 @@ enum SbMode {
     Push,
     Thrust,
     Pour,
+    Erase,
 }
 
 impl SbMode {
@@ -1019,6 +1131,7 @@ impl SbMode {
             SbMode::Push => "干渉（固体球）",
             SbMode::Thrust => "押し出し",
             SbMode::Pour => "注入",
+            SbMode::Erase => "削る",
         }
     }
     fn color(&self) -> egui::Color32 {
@@ -1027,6 +1140,7 @@ impl SbMode {
             SbMode::Push => egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220),
             SbMode::Thrust => egui::Color32::from_rgba_unmultiplied(255, 150, 90, 230),
             SbMode::Pour => egui::Color32::from_rgba_unmultiplied(140, 230, 160, 230),
+            SbMode::Erase => egui::Color32::from_rgba_unmultiplied(255, 130, 170, 230),
         }
     }
     fn by_name(n: &str) -> SbMode {
@@ -1034,6 +1148,7 @@ impl SbMode {
             "干渉（固体球）" => SbMode::Push,
             "押し出し" => SbMode::Thrust,
             "注入" => SbMode::Pour,
+            "削る" => SbMode::Erase,
             _ => SbMode::Idle,
         }
     }
@@ -1088,11 +1203,17 @@ fn sb_thrust(
     touched.len()
 }
 
-/// 砂の注入: x の列上空から count 個を落下させる。戻り値は追加した数。
-fn sb_pour(world: &mut krapition_ecs::World, x: f64, count: usize, burst: u64) -> usize {
+/// 砂の注入: (x, y_top) の列上空から count 個を落下させる。戻り値は追加した数。
+fn sb_pour(
+    world: &mut krapition_ecs::World,
+    x: f64,
+    y_top: f64,
+    count: usize,
+    burst: u64,
+) -> usize {
     let spec = ParticleSpec {
         count,
-        bounds: ([x - 4.0, 88.0, 47.5], [x + 4.0, 96.0, 52.5]),
+        bounds: ([x - 4.0, y_top, 47.5], [x + 4.0, y_top + 8.0, 52.5]),
         speed: (0.2, 1.0),
         radius: 0.5,
         mass: 1.0,
@@ -1311,7 +1432,7 @@ fn spawn_sandbox_cluster(
                     let burst = step as u64;
                     owner
                         .with_world_mut(cid, move |w| {
-                            sb_pour(w, px, n, burst);
+                            sb_pour(w, px, 88.0, n, burst);
                         })
                         .await;
                     spawned += cmd.pour;

@@ -351,6 +351,27 @@ impl World {
         hit
     }
 
+    /// ゲーム統合用: 中心から `radius`（+粒子半径）以内のエンティティを消す
+    /// （サンドボックスの消しゴム）。戻り値は消した数。
+    /// alive フラグを落とすだけなので、物理・描画ともに即座に消える。
+    pub fn remove_radius(&mut self, center: [f64; 3], radius: f64) -> usize {
+        let mut n = 0usize;
+        for s in 0..self.pos.len() {
+            if !self.alive[s] {
+                continue;
+            }
+            let p = self.pos[s];
+            let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+            let pr = self.radius[s] as f64;
+            let rr = radius + pr;
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= rr * rr {
+                self.alive[s] = false;
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn apply_impulse(&mut self, slot: usize, impulse: [f32; 3]) {
         if slot < self.ids.len() && self.alive[slot] {
             let inv = self.inv_mass[slot];
