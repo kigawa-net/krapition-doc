@@ -132,7 +132,8 @@ loop {
    - 再検討条件: resolve の呼び出し頻度が上がり、かつ alive を含まない
      応答（例: addr と epoch のみ）を許す要件が出たとき
 3. Byzantine（正しい署名で嘘の所有を主張）への検証つき所有宣言。
-   現行は crash-stop 仮定（security-v0.2 §4）
+   現行は crash-stop 仮定（security-v0.2 §4）。骨子は
+   `PHASE-BYZANTINE-NOTE.md` に記録（実装は長期課題）
 
 ## 6. セキュリティ
 

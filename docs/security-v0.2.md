@@ -119,7 +119,8 @@
   - 不正ノードの混入 → 同一 CA 署名が必須のため、CA 漏洩時のみ成立。
     CA 漏洩時は全鍵再発行（失効基盤なしの代償）
   - Byzantine ノード（署名は正しいが嘘のログを送る）は対象外。
-    Active/Standby は crash-stop 故障を仮定し、検証つきログは将来課題
+    Active/Standby は crash-stop 故障を仮定する。検証つきログの
+    将来骨子は `PHASE-BYZANTINE-NOTE.md`（長期課題）
 - 対象外（v0.1 の縮小）: DDoS 対策、利用者認証・認可、URI 暗号化、
   異常検知・レート制限。これらは面（viewer・管理 API・運用層）の責務とし、
   基盤では扱わない
