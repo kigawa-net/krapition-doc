@@ -83,6 +83,7 @@ v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバ�
 | 監査 | `PHASE-AUDIT`（handshake 失敗）、`PHASE-ROLE-AUDIT`（所有権・liveness）、`PHASE-AUDITLOG`（ハッシュチェーン）、`PHASE-AUDITROT`（保持期間） |
 | 物理・同期 | `PHASE-SNAP`（定期スナップショット＋圧縮）、`PHASE-QUANTUM`（時刻量子化）、`PHASE-GHOST`（速度閾値＋差分抑制）、`PHASE-GHOSTFIX`（再起動時陳腐化の修正）、`PHASE-TIMEOUTS`（方針定数化）、`PHASE-MSGCOUNT`（カウンタ正本化） |
 | URI 解決 | `PHASE-URI-TYPES`（parse/format）、`PHASE-RESOLVE`（問合せ窓口）、`PHASE-CLIENTLOOP`（反復ループ）、`PHASE-GOSHIPOWN`（gossip 所有マップ）、`PHASE-RESOLVE-CACHE`（見送り判断） |
+| 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正・protocol v3） |
 | その他 | `PHASE-BYZANTINE-NOTE`（将来の検証つき宣言の骨子・実装しない） |
 
 ## ライセンス
