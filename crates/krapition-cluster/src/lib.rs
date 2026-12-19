@@ -10,6 +10,8 @@
 //! both. Dynamic repartitioning remains a later phase.
 
 pub mod audit;
+#[cfg(test)]
+mod chaos;
 pub mod boundary;
 pub mod membership;
 pub mod node;
