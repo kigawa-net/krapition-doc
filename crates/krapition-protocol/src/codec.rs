@@ -4,7 +4,7 @@ use crate::header::{Header, HeaderError, HEADER_LEN};
 use crate::messages::*;
 
 /// Hard cap per frame (header + payload). Chunk snapshots must fit;
-/// larger states use repeated SnapshotData in later phases.
+/// larger states are sent as repeated SnapshotData frames.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn max_frame_bytes() -> usize {

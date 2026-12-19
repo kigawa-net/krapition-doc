@@ -3,7 +3,7 @@
 //! Implements v0.2-design.md §3 (no tick, event time = simulation time),
 //! §5 (float allowed, 1cm convergence) and §7 (log seq as sync point)
 //! for one chunk on one node. Distribution (boundary sync, standby,
-//! migration) is out of scope for Phase 0.
+//! migration) lives in `krapition-cluster`; this crate stays single-chunk.
 
 pub mod chunk;
 pub mod collision;
