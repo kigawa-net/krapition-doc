@@ -27,16 +27,50 @@ cargo run --release -p krapition-viewer
 
 - 2万粒子の描画＋eguiオーバーレイ（entities / fps / sim time / step ms / contacts / 表示モード）
 - 表示モード: Speed（速度ヒート）/ Uniform / Depth
-- 操作: ウィンドウを閉じると終了。カメラは固定（オービット操作は未実装）
+- 操作: ウィンドウを閉じると終了
+
+### サンドボックスモード（ゲームデモ）
+
+```bash
+KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
+```
+
+- **Space 長押し**: カーソル上空から砂を連続注入
+- **E 長押し**: 消しゴム（カーソル周囲の粒子を消す）
+- **右クリック**: 押し出し
+- **矢印キー**: パン、**マウスホイール**: ズーム
+- **P**: ポーズ、**R**: リセット
+- `KRAPITION_ROOM=1` で部屋シーン（家具・小物）
+
+### 環境変数（デモ撮影・自動化）
+
+| 変数 | 効果 |
+|---|---|
+| `KRAPITION_ENTITIES=n` | 粒子数の上書き |
+| `KRAPITION_ENTITY_SCALE=x` | 粒子の描画スケール |
+| `KRAPITION_FOLLOW=1` | 雲の重心にカメラ追従 |
+| `KRAPITION_ORBIT=1` | 追従カメラを周回（動画用） |
+| `KRAPITION_CYCLE_SEC=n` | 表示モードを自動切替する周期[秒]（0で無効） |
+| `KRAPITION_GLOW=1` | 加算ブレンド（発光） |
+| `KRAPITION_NODES=2` | ローカル2ノードクラスタを起動（A=橙/B=青で色分け） |
+| `KRAPITION_CAPTURE=<dir>` | 画面なしのオフスクリーン撮影（`capture.bgra` 出力） |
+| `KRAPITION_CAPTURE_FRAMES=n` | 撮影フレーム数 |
+| `KRAPITION_CAPTURE_SIZE=WxH` | 撮影解像度 |
+| `KRAPITION_SANDBOX_AUTOTEST=1` | サンドボックスの操作を自動再生（回帰用） |
 
 ## 3. テスト・計測
 
 ```bash
 cargo test --workspace --exclude krapition-viewer   # 全テスト（GPU不要）
-cargo test -p krapition-cluster                     # TLS含むクラスタテスト
+cargo test -p krapition-cluster                     # TLS/CRL/監査ログ含むクラスタテスト
 cargo clippy --all-targets                          # 警告ゼロを維持
 cargo run --release -p krapition-physics --example perf  # ブロードフェーズ比較
 ```
+
+クラスタのセキュリティ機能は `PHASE-TLS.md` / `PHASE-CRL.md` /
+`PHASE-AUDITLOG.md` に記録（相互 TLS・CRL 失効検証・改ざん検知付き監査ログ）。
+ノード間プロトコルは v2（gossip に所有マップを搭載、`PROTOCOL_VERSION = 2`）。
+
 
 ## 4. 動画撮影の段取り（GPU機）
 
@@ -51,11 +85,15 @@ cargo run --release -p krapition-physics --example perf  # ブロードフェー
 - [ ] `cargo test --workspace --exclude krapition-viewer` が全緑
 - [ ] `cargo clippy --all-targets` が警告ゼロ
 - [ ] `cargo run --release -p krapition-demo` で保全則 OK
-- [ ] `cargo test -p krapition-cluster` で TLS テスト（mesh・複製・不正 CA 隔離）OK
+- [ ] `cargo test -p krapition-cluster` で TLS/CRL/監査ログのテスト OK
+      （mesh・複製・不正 CA 隔離・失効 leaf 拒否・チェーン検証）
 - [ ] 動画・スライドに数値（entity-steps/s、handoff数、テスト数）を反映
 
 ## 6. 統合状態
 
-- Phase 0-6 は main に統合済み（マージコミット `180f7c8`）
-- TLS（cluster mTLS）は main に統合済み（マージコミット `bc69cde`、記録は `PHASE-TLS.md`）
-- `origin/main` への push 済み。以降の作業は main から分岐する
+- Phase 0-6: `180f7c8`、TLS: `bc69cde`、v0.3 残課題（§15 全項目）:
+  定期スナップショット・時刻量子化・速度閾値・分断検出既定値・
+  間引き方針・URI 解決・セキュリティ章・旧 docs 整理
+- 監査ログ（`AuditLog`）・保持期間（`RetentionPolicy`）・CRL 失効検証・
+  gossip 所有マップ（protocol v2）も main 統合済み
+- `origin/main` へ push 済み。以降の作業は main から分岐する
