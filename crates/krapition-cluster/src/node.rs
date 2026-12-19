@@ -398,6 +398,21 @@ impl Node {
         }
     }
 
+    /// ゲーム統合用: アクティブなチャンクの World へ可変アクセスする。
+    /// 外力の適用（サンドボックスの吸引/反発）や実行時の粒子生成に使う。
+    /// roles ロックを保持してクロージャを呼ぶので、重い処理を入れないこと。
+    pub async fn with_world_mut<R>(
+        &self,
+        chunk_id: ChunkId,
+        f: impl FnOnce(&mut World) -> R,
+    ) -> Option<R> {
+        let mut roles = self.roles.lock().await;
+        match roles.get_mut(&chunk_id) {
+            Some(Role::Active { chunk, .. }) => Some(f(chunk.world_mut())),
+            _ => None,
+        }
+    }
+
     pub async fn acked_seq(&self, chunk_id: ChunkId, peer: NodeId) -> u64 {
         *self
             .acked
