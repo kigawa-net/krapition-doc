@@ -29,8 +29,8 @@ crates/
 ├── krapition-physics/     # 単一チャンクのイベント駆動物理（運動・衝突応答）
 ├── krapition-collision/   # Spatial Hash ブロードフェーズ
 ├── krapition-region/      # 境界・Ghost・移譲の純粋関数
-├── krapition-protocol/    # バイナリノードプロトコル（64Bヘッダ + postcard）
-├── krapition-cluster/     # 複数ノード：Gossip・複製・failover・移譲
+├── krapition-protocol/    # バイナリノードプロトコル（64Bヘッダ + postcard、v2: gossipに所有マップ）
+├── krapition-cluster/     # 複数ノード：Gossip・複製・failover・移譲・相互TLS/CRL・監査ログ・URI解決
 ├── krapition-generator/   # 決定論的ワールド生成（seed → 初期状態）
 ├── krapition-renderer/    # カメラ・カリング・wgpu描画・egui
 └── krapition-metrics/     # インメモリ計測・Prometheus出力
