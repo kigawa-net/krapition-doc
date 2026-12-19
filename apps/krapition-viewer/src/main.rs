@@ -330,7 +330,7 @@ impl App {
                 .confine_box([-45.0, 0.0, -6.0], [45.0, 100.0, 6.0], 0.12, 0.06);
             // 粒子間接触（数が多いときは 1 フレームおきで負荷を抑える）
             self.sb_frame += 1;
-            if chunk.world().alive_count() < 8000 || self.sb_frame % 2 == 0 {
+            if chunk.world().alive_count() < 8000 || self.sb_frame.is_multiple_of(2) {
                 contacts = detect_collisions(chunk.world(), 1.3);
                 resolve_contacts(chunk.world_mut(), &contacts);
             }
@@ -471,7 +471,7 @@ impl App {
                 let col = m.color();
                 // 固体球（カーソル）: 塗りつぶし円 + 輪郭
                 painter.circle_filled(egui::pos2(sx, sy), 9.0, col);
-                painter.circle_stroke(egui::pos2(sx, sy), 9.0, egui::Stroke::new(1.5, col));
+                painter.circle_stroke(egui::pos2(sx, sy), 9.0, egui::Stroke::new(1.5_f32, col));
             }
         });
         self.mode = mode;
@@ -892,10 +892,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
             far: 1200.0,
         };
         let mut sim_time = 0f64;
-        let mut last_frame = Instant::now();
         let mut frames_done = 0u64;
-        let mut fps_frames = 0u64;
-        let mut last_fps = 0.0f64;
         let start = Instant::now();
 
         if cluster {
@@ -944,12 +941,6 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 let right = fwd.cross(camera.up).normalize();
                 let up = right.cross(fwd).normalize();
                 let cols = vp.to_cols_array_2d();
-                let elapsed = last_frame.elapsed().as_secs_f64();
-                if elapsed >= 1.0 {
-                    last_fps = fps_frames as f64 / elapsed;
-                    fps_frames = 0;
-                    last_frame = Instant::now();
-                }
                 let (sim_v, gpu_v) = (sim_time, r.adapter_name().to_string());
                 let (na, nb) = (sa.len(), sb.len());
                 let raw_input = egui::RawInput {
@@ -984,7 +975,6 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 frames_done += 1;
-                fps_frames += 1;
             }
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = handle.join();
@@ -1012,7 +1002,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
             let modes = DisplayMode::all();
             while frames_done < frames as u64 {
                 sim_time += 1.0 / 60.0;
-                let t0 = Instant::now();
+                let _t0 = Instant::now();
                 let _ = chunk.step_until(sim_time);
                 let contacts = detect_collisions(chunk.world(), 2.0);
                 resolve_contacts(chunk.world_mut(), &contacts);
@@ -1049,12 +1039,6 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 let cols = vp.to_cols_array_2d();
                 let entities = chunk.world().alive_count();
                 let contacts_n = contacts.len();
-                let elapsed = last_frame.elapsed().as_secs_f64();
-                if elapsed >= 1.0 {
-                    last_fps = fps_frames as f64 / elapsed;
-                    fps_frames = 0;
-                    last_frame = Instant::now();
-                }
                 let (sim_v, gpu_v) = (sim_time, r.adapter_name().to_string());
                 let mode_name = modes[mode_i].name();
                 let raw_input = egui::RawInput {
@@ -1088,7 +1072,6 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 frames_done += 1;
-                fps_frames += 1;
                 // モード自動切替（6秒ごと）
                 if sim_time % 6.0 < 1.0 / 60.0 {
                     mode_i = (mode_i + 1) % modes.len();
@@ -1409,7 +1392,7 @@ fn spawn_sandbox_cluster(
             // 物理が重くても時間軸はフレームに追従する（動画＝演出どおり進む）
             let dt = 1.0 / 60.0;
             let mut t = 0.0f64;
-            let mut prev_t = 0.0f64;
+            let mut prev_t;
             let mut handoffs = 0usize;
             let mut step = 0usize;
             let mut spawned = 0usize;
@@ -1547,7 +1530,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
     pollster::block_on(async move {
         let mut r = OffscreenRenderer::new(cw, ch).await.expect("offscreen renderer");
         let egui_ctx = Renderer::egui_context();
-        let mut camera = Camera {
+        let camera = Camera {
             eye: Vec3::new(100.0, 38.0, 185.0),
             target: Vec3::new(100.0, 10.0, 50.0),
             up: Vec3::Y,
@@ -1589,7 +1572,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     s.spawned,
                 )
             };
-            let mut instances =
+            let instances =
                 pack_owner_instances(&sa, &sb_pos, &camera, entity_count(), glow, 1.0);
             let vp = camera.view_proj();
             let fwd = (camera.target - camera.eye).normalize();
@@ -1614,7 +1597,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                 project([point[0] + 8.0, point[1], point[2]]).map(|(ex, _)| (cx, cy, (ex - cx).abs()))
             });
             let mode_c = SbMode::by_name(mode_name);
-            let flash = if flash_age < 0.45 && flash_age >= 0.0 {
+            let flash = if (0.0..0.45).contains(&flash_age) {
                 Some((16.0 + flash_age * 100.0, mode_c.color()))
             } else {
                 None
@@ -1649,7 +1632,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     painter.circle_stroke(
                         egui::pos2(cx, cy),
                         rad,
-                        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
                     );
                 }
                 if let Some((fr, fc)) = flash {
@@ -1663,7 +1646,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                             ball.map(|b| b.1).unwrap_or(ch as f32 / ppp / 2.0),
                         ),
                         fr as f32,
-                        egui::Stroke::new(2.5, fc),
+                        egui::Stroke::new(2.5_f32, fc),
                     );
                 }
             });
