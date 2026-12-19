@@ -62,4 +62,14 @@ Node::start_wide_area(listen, bootstrap)
 
 - `cargo test -p krapition-cluster wide_area`（広域パラメータでの mesh 形成と
   定数の関係）
-- 実 WAN での試験（RTT 注入: `tc netem` 等）は未実施。将来課題
+- **リンク障害注入テスト**（`crates/krapition-cluster/src/chaos.rs`）:
+  `tc netem` は root と名前空間が要るため、フレームポンプにテスト専用の
+  gate を入れて同じ条件を再現する（送信側=片方向遅延＋停電、受信側=停電。
+  `#[cfg(test)]` のみで本番ビルドには不在）
+  - `wide_area_link_stall_does_not_failover`: 片方向 50ms（RTT 100ms）＋
+    **1.5s 停電**（LAN dead の 3 倍）でも standby は promote せず、
+    リンクは自己回復する
+  - `lan_defaults_failover_during_same_stall`: **同じ停電**を LAN 既定
+    （HB 100ms / dead 500ms）で受けると誤検出で promote する。
+    広域タイミングが必要である根拠をテストで固定
+- 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題
