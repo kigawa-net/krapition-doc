@@ -8,9 +8,11 @@ pub mod camera;
 pub mod cull;
 pub mod gpu;
 pub mod instances;
+pub mod mesh;
 pub mod offscreen;
 
 pub use camera::Camera;
 pub use cull::Frustum;
 pub use instances::{Instance, pack_instances};
+pub use mesh::{Mesh, MeshInstance};
 pub use offscreen::OffscreenRenderer;

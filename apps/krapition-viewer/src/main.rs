@@ -16,6 +16,7 @@ use krapition_region::Bounds;
 use krapition_renderer::{
     Camera, Frustum, Instance, OffscreenRenderer,
     gpu::EguiFrame, gpu::Renderer,
+    mesh::{MeshInstance, MeshSet},
     pack_instances,
 };
 use winit::application::ApplicationHandler;
@@ -23,6 +24,8 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+mod weapon;
 
 const ENTITY_COUNT: usize = 20_000;
 const SIM_SLICE: f64 = 1.0 / 60.0;
@@ -183,6 +186,24 @@ struct App {
     sb_drive_keys: [bool; 2],
     /// 組み立てた兵器（走行の対象）
     sb_vehicle: Option<Machine>,
+    /// 武器ゲーム（KRAPITION_WEAPON=1）
+    weapon: bool,
+    /// 1-4 キー: 武器パーツの組立リクエスト（1=柄で新規武器）
+    sb_part_req: Option<u8>,
+    /// 5/6/7 キー: オブジェクト配置（箱 / 樽 / ダミー）
+    sb_obj_req: Option<u8>,
+    /// 組み立て中の武器（グリップ・パーツ）
+    weapon_state: Option<weapon::WeaponState>,
+    /// 配置済みオブジェクト
+    objects: Vec<weapon::ObjectDef>,
+    /// 武器ごとの ID 空間（パーツ間で EntityId を共有する）
+    sb_weapon_seed: u64,
+    /// OBJ メセット（床・オブジェクト・武器の3Dモデル）
+    mesh_set: MeshSet,
+    /// 武器の向き（グリップ→先端の単位ベクトル）
+    weapon_dir: [f64; 3],
+    /// AUTOTEST の発火済みビット（pulse を一度だけにする）
+    sb_at_fired: u32,
 }
 
 impl App {
@@ -214,7 +235,17 @@ impl App {
             orbit: std::env::var("KRAPITION_ORBIT").map(|v| v == "1").unwrap_or(false),
             glow: std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false),
             sandbox: std::env::var("KRAPITION_SANDBOX").map(|v| v == "1").unwrap_or(false)
-                || std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false),
+                || std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false)
+                || std::env::var("KRAPITION_WEAPON").map(|v| v == "1").unwrap_or(false),
+            weapon: std::env::var("KRAPITION_WEAPON").map(|v| v == "1").unwrap_or(false),
+            sb_part_req: None,
+            sb_obj_req: None,
+            weapon_state: None,
+            objects: Vec::new(),
+            sb_weapon_seed: 0,
+            mesh_set: weapon::mesh_set(),
+            weapon_dir: [0.0, 1.0, 0.0],
+            sb_at_fired: 0,
             room: std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false),
             sb_point_px: None,
             sb_lmb: false,
@@ -253,6 +284,9 @@ impl App {
         let mut sb_hud_mode = if self.sandbox { SbMode::Idle.name() } else { "" };
         let mut sb_cursor: Option<Sandbox> = None;
         let mut sb_cursor_world: Option<[f32; 3]> = None;
+        // 武器ゲーム: カーソル＝手（グリップ）の位置と速度
+        let mut weapon_hand: Option<[f64; 3]> = None;
+        let mut weapon_hand_vel: Option<[f32; 3]> = None;
         let mut sb_ball_mode = SbMode::Idle;
         if self.sandbox {
             // ヘッドレス動作確認用: 入力を自動生成してインタラクティブ経路そのものを
@@ -268,16 +302,51 @@ impl App {
                 self.sb_rmb = (t * 3.0).fract() < 0.05;
                 self.sb_pan_keys[0] = t > 9.0;
                 self.sb_zoom = 1.0 + 0.3 * ((t * 0.5).sin() as f32);
-                // 図形スタンプ（丸・星・ハート）
-                self.sb_stamp_req = if (t * 2.0).fract() < 0.03 && t > 0.5 && t < 9.0 {
+                // 図形スタンプ（丸・星・ハート）— 武器モードでは使わない
+                self.sb_stamp_req = if !self.weapon
+                    && (t * 2.0).fract() < 0.03
+                    && t > 0.5
+                    && t < 9.0
+                {
                     Some(1 + ((t * 2.0) as u8) % 5)
                 } else {
                     None
                 };
-                // 攻城兵器: 組立 → 城 → 走行（ヘッドレス検証）
-                self.sb_machine_req = t > 10.0 && t < 10.2;
-                self.sb_castle_req = t > 11.0 && t < 11.2;
-                self.sb_drive_keys = [false, t > 11.5 && t < 16.0];
+                // 攻城兵器: 組立 → 城 → 走行（ヘッドレス検証）— 武器モード外のみ
+                self.sb_machine_req = !self.weapon && t > 10.0 && t < 10.2;
+                self.sb_castle_req = !self.weapon && t > 11.0 && t < 11.2;
+                self.sb_drive_keys = [false, !self.weapon && t > 11.5 && t < 16.0];
+                // 武器ゲーム: 部品を順に組み立ててオブジェクトを1個配置。
+                // 一度だけ発火しないと pulse ウィンドウ中の全フレームで重複生成される
+                if self.weapon {
+                    let mut f = self.sb_at_fired;
+                    let mut once = |bit: u32, at: f64| -> bool {
+                        if t >= at && (f & bit) == 0 {
+                            f |= bit;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if self.sb_part_req.is_none() {
+                        if once(1 << 0, 0.3) {
+                            self.sb_part_req = Some(1);
+                        } else if once(1 << 1, 0.6) {
+                            self.sb_part_req = Some(2);
+                        } else if once(1 << 2, 0.9) {
+                            self.sb_part_req = Some(3);
+                        } else if once(1 << 3, 1.2) {
+                            self.sb_part_req = Some(4);
+                        }
+                    }
+                    if self.sb_obj_req.is_none() && once(1 << 4, 2.0) {
+                        self.sb_obj_req = Some(5);
+                    }
+                    self.sb_at_fired = f;
+                } else {
+                    self.sb_part_req = None;
+                    self.sb_obj_req = None;
+                }
                 let px = 640.0 + 220.0 * (t as f32 * 0.8).sin();
                 let py = 400.0 + 140.0 * (t as f32 * 0.6).cos();
                 self.sb_point_px = Some((px, py));
@@ -317,7 +386,11 @@ impl App {
                     let t = (0.0 - self.camera.eye.z) / dir.z;
                     if t > 0.0 {
                         let p = self.camera.eye + dir * t;
-                        let point = [p.x as f64, p.y as f64, 0.0];
+                        let mut point = [p.x as f64, p.y as f64, 0.0];
+                        if self.weapon {
+                            // 手が床下に潜らないようクランプ（組立・グリップ共通）
+                            point[1] = point[1].max(1.5);
+                        }
                         // カーソル速度（前フレームとの差分）→ 固体球の運動量になる
                         let cv = match self.sb_prev_point {
                             Some(q) => [
@@ -331,10 +404,74 @@ impl App {
                         // ツール（複数同時なら後勝ちで表示）
                         let ball_r = if self.room { 2.5 } else { 8.0 };
                         let mut tool = SbMode::Idle;
-                        if self.sb_erase {
+                        if self.sb_erase && !self.weapon {
                             let er = if self.room { 3.5 } else { 12.0 };
                             let _ = chunk.world_mut().remove_radius(point, er);
                             tool = SbMode::Erase;
+                        }
+                        if self.weapon {
+                            // 武器ゲーム: カーソルがそのまま「手」になる
+                            weapon_hand = Some(point);
+                            weapon_hand_vel = Some(cv);
+                            let sp = (cv[0] * cv[0] + cv[1] * cv[1]).sqrt();
+                            if self.weapon_state.is_some() && sp > 2.0 {
+                                tool = SbMode::Swing;
+                            }
+                        }
+                        if let Some(kind) = self.sb_part_req.take() {
+                            // 1-4: 武器のパーツを組み立てる（1 で新規武器）。
+                            // グリップが無ければ先に柄を作る（どのキーからでも始められる）
+                            let has_handle = self
+                                .weapon_state
+                                .as_ref()
+                                .map_or(false, |w| w.grip.is_some());
+                            if self.sb_weapon_seed == 0 || (kind == 1 && has_handle) {
+                                if let Some(old) = &self.weapon_state {
+                                    for id in &old.balls {
+                                        chunk.world_mut().despawn(*id);
+                                    }
+                                }
+                                self.sb_weapon_seed =
+                                    0x6D00_0000_0000_0001u64.wrapping_add(self.sb_burst);
+                                self.sb_burst += 1;
+                                self.weapon_state = None;
+                            }
+                            let seed = self.sb_weapon_seed;
+                            let need_handle = self
+                                .weapon_state
+                                .as_ref()
+                                .map_or(true, |w| w.grip.is_none());
+                            if need_handle {
+                                let bp = weapon::build_part(chunk.world_mut(), 1, point, seed);
+                                let mut st = self.weapon_state.take().unwrap_or_default();
+                                st.ingest(bp);
+                                self.weapon_state = Some(st);
+                            }
+                            if kind != 1 {
+                                let bp = weapon::build_part(chunk.world_mut(), kind, point, seed);
+                                if let Some(st) = &mut self.weapon_state {
+                                    st.ingest(bp);
+                                }
+                            }
+                            tool = SbMode::Build;
+                        }
+                        if let Some(kind) = self.sb_obj_req.take() {
+                            // 5-7: オブジェクトを配置（箱 / 樽 / ダミー）
+                            let y = match kind {
+                                6 => 2.0,
+                                7 => 1.4,
+                                _ => 1.32,
+                            };
+                            let burst = self.sb_burst;
+                            self.sb_burst += 1;
+                            let def = weapon::spawn_object(
+                                chunk.world_mut(),
+                                kind,
+                                [point[0].clamp(-40.0, 40.0), y, 0.0],
+                                0x6F00_0000_0000_0001u64.wrapping_add(burst),
+                            );
+                            self.objects.push(def);
+                            tool = SbMode::Build;
                         }
                         if let Some(kind) = self.sb_stamp_req.take() {
                             // 1-5: 好きな形の図形（球の塊 + ボンド）を置く
@@ -371,7 +508,7 @@ impl App {
                             self.sb_burst += 1;
                             tool = SbMode::Build;
                         }
-                        if self.sb_pour_held {
+                        if self.sb_pour_held && !self.weapon {
                             // Space 長押し: カーソル上空から連続注入
                             let y_top = if self.room {
                                 (point[1] + 14.0).min(27.0)
@@ -384,13 +521,13 @@ impl App {
                             self.sb_burst += 1;
                             tool = SbMode::Pour;
                         }
-                        if self.sb_rmb && !self.sb_prev_rmb {
+                        if !self.weapon && self.sb_rmb && !self.sb_prev_rmb {
                             // 右クリック押下の瞬間に一度だけ押し出す
                             let (tr, ts) = if self.room { (12.0, 45.0) } else { (35.0, 55.0) };
                             sb_thrust(chunk.world_mut(), point, tr, ts);
                             tool = SbMode::Thrust;
                         }
-                        if self.sb_lmb {
+                        if self.sb_lmb && !self.weapon {
                             if tool == SbMode::Idle {
                                 tool = SbMode::Push;
                             }
@@ -416,6 +553,30 @@ impl App {
             contacts = detect_collisions(chunk.world(), 2.0);
             resolve_contacts(chunk.world_mut(), &contacts);
             self.last_contacts = contacts.len();
+        } else if stepped && self.weapon {
+            // 武器ゲーム: 手でグリップ+先端を駆動（剛体）→ ボンド → 接触 → 床・壁
+            if let (Some(h), Some(st)) = (weapon_hand, &self.weapon_state) {
+                if let Some(grip) = st.grip {
+                    let hv = weapon_hand_vel.unwrap_or([0.0; 3]);
+                    weapon::update_dir(
+                        &mut self.weapon_dir,
+                        [hv[0] as f64, hv[1] as f64, hv[2] as f64],
+                    );
+                    let d = self.weapon_dir;
+                    let (top, len) = st.spine.unwrap_or((grip, 0.0));
+                    let tip_pos = [h[0] + d[0] * len, h[1] + d[1] * len, h[2] + d[2] * len];
+                    weapon::apply_hand(chunk.world_mut(), grip, top, h, tip_pos, hv);
+                }
+            }
+            let _ = chunk.world_mut().solve_bonds(6);
+            contacts = detect_collisions(chunk.world(), 2.5);
+            resolve_contacts(chunk.world_mut(), &contacts);
+            let _ = chunk.world_mut().solve_bonds(4);
+            self.last_contacts = contacts.len();
+            let _ = chunk
+                .world_mut()
+                .confine_box([-45.0, 0.0, -6.0], [45.0, 100.0, 6.0], 0.1, 0.15);
+            self.sb_frame += 1;
         } else if stepped {
             // シーン衝突（ゲーム側）: 家具（静的箱）→ 固体球カーソル → 床・壁
             if self.room {
@@ -466,20 +627,28 @@ impl App {
             self.sb_reset = false;
             self.sb_vehicle = None;
             let mut w = krapition_ecs::World::new();
-            populate(
-                &mut w,
-                &generate_particles(
-                    0xC0F6_EE42_5EED_0001,
-                    &ParticleSpec {
-                        count: entity_count(),
-                        bounds: ([-40.0, 4.0, -5.0], [40.0, 42.0, 5.0]),
-                        speed: (0.0, 1.0),
-                        radius: 0.5,
-                        mass: 1.0,
-                        restitution: 0.15,
-                    },
-                ),
-            );
+            if self.weapon {
+                // 武器ゲーム: シーンを作り直す
+                self.weapon_state = None;
+                self.objects.clear();
+                self.sb_weapon_seed = 0;
+                spawn_initial_objects(&mut w, &mut self.objects);
+            } else {
+                populate(
+                    &mut w,
+                    &generate_particles(
+                        0xC0F6_EE42_5EED_0001,
+                        &ParticleSpec {
+                            count: entity_count(),
+                            bounds: ([-40.0, 4.0, -5.0], [40.0, 42.0, 5.0]),
+                            speed: (0.0, 1.0),
+                            radius: 0.5,
+                            mass: 1.0,
+                            restitution: 0.15,
+                        },
+                    ),
+                );
+            }
             *chunk = Chunk::new(w, [0.0, -9.81, 0.0]);
             self.sim_time = 0.0;
         }
@@ -521,6 +690,51 @@ impl App {
                 inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
             }
         }
+        // 武器ゲーム: intact な球はモデルの中に隠れるので、破壊した球だけ描く
+        let weapon_scene = if self.weapon {
+            let map = weapon::position_map(&[(chunk.world(), true)]);
+            Some(weapon::scene_instances(
+                &map,
+                &self.objects,
+                &self.weapon_state.clone().unwrap_or_default(),
+                0.0,
+            ))
+        } else {
+            None
+        };
+        if let Some(sc) = &weapon_scene {
+            instances = sc
+                .a_spheres
+                .iter()
+                .chain(sc.b_spheres.iter())
+                .map(|(p, r)| Instance {
+                    pos: *p,
+                    scale: *r,
+                    color: [0.85, 0.88, 0.95],
+                    _pad: 0.0,
+                })
+                .collect();
+        }
+        // 3D メッシュ（床・オブジェクト・武器の OBJ モデル）
+        let mesh_draw: Vec<Vec<MeshInstance>> = if let Some(sc) = &weapon_scene {
+            let frustum = Frustum::from_view_proj(self.camera.view_proj());
+            let mut by_mesh: Vec<Vec<MeshInstance>> = vec![Vec::new(); self.mesh_set.len()];
+            by_mesh[weapon::M_FLOOR].push(MeshInstance::new(
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.14, 0.15, 0.18, 1.0],
+            ));
+            for (id, inst) in &sc.models {
+                let bound = self.mesh_set.radius(*id)
+                    * inst.scale[0].max(inst.scale[1]).max(inst.scale[2]);
+                if frustum.sphere_visible(Vec3::from(inst.pos), bound) {
+                    by_mesh[*id].push(*inst);
+                }
+            }
+            by_mesh
+        } else {
+            Vec::new()
+        };
         let fwd = (self.camera.target - self.camera.eye).normalize();
         let right = fwd.cross(self.camera.up).normalize();
         let up = right.cross(fwd).normalize();
@@ -528,6 +742,7 @@ impl App {
 
         // サンドボックスの固体球（ワールド → 画面投影、egui はポイント単位）
         let sandbox = self.sandbox;
+        let weapon = self.weapon;
         let sb_ball_pt = if let (true, Some(p)) = (self.sandbox, sb_cursor_world) {
             let clip = vp * Vec4::new(p[0], p[1], p[2], 1.0);
             if clip.w > 1e-3 {
@@ -584,8 +799,13 @@ impl App {
                     }
                     ui.separator();
                     ui.label(format!("mode: {sb_hud_mode}"));
-                    ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入（連続）");
-                    ui.label("1-5: 図形を置く（丸/四角/三角/星/ハート）");
+                    if weapon {
+                        ui.label("マウス移動: 手（グリップ）を動かして武器を振る");
+                        ui.label("1-4: 武器のパーツ（1 で新規） / 5-7: 箱/樽/ダミー");
+                    } else {
+                        ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入（連続）");
+                        ui.label("1-5: 図形を置く（丸/四角/三角/星/ハート）");
+                    }
                     ui.label("E: 削る / R: リセット / P: 一時停止");
                     ui.label("ホイール: ズーム / 矢印キー: パン");
                 } else {
@@ -628,7 +848,7 @@ impl App {
             screen,
         };
         if renderer
-            .render(cols, right.to_array(), up.to_array(), &instances, Some(frame))
+            .render(cols, right.to_array(), up.to_array(), &instances, &mesh_draw, Some(frame))
             .is_err()
         {
             return;
@@ -668,8 +888,9 @@ impl ApplicationHandler for App {
         );
         let size = window.inner_size();
         self.camera.aspect = size.width as f32 / size.height.max(1) as f32;
-        let renderer =
+        let mut renderer =
             pollster::block_on(Renderer::new(window.clone())).expect("gpu renderer");
+        renderer.upload_meshes(&self.mesh_set);
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -698,7 +919,7 @@ impl ApplicationHandler for App {
                 near: 0.1,
                 far: 1000.0,
             };
-        } else if self.sandbox {
+        } else if self.sandbox && !self.weapon {
             // サンドボックス（リアル指向）: 重力で床に堆積する。薄いスラブなので
             // カーソル平面との交点が安定する
             populate(
@@ -722,6 +943,20 @@ impl ApplicationHandler for App {
                 up: Vec3::Y,
                 fov_y_rad: 0.95,
                 aspect: 16.0 / 9.0,
+                near: 0.1,
+                far: 1000.0,
+            };
+        } else if self.weapon {
+            // 武器ゲーム: 床の上にオブジェクトを並べる（武器はキーで組み立てる）
+            spawn_initial_objects(&mut world, &mut self.objects);
+            self.chunk = Some(Chunk::new(world, [0.0, -9.81, 0.0]));
+            self.mode = DisplayMode::Mixed;
+            self.camera = Camera {
+                eye: Vec3::new(8.0, 24.0, 95.0),
+                target: Vec3::new(8.0, 9.0, 0.0),
+                up: Vec3::Y,
+                fov_y_rad: 0.95,
+                aspect: size.width as f32 / size.height.max(1) as f32,
                 near: 0.1,
                 far: 1000.0,
             };
@@ -792,6 +1027,27 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(KeyCode::ArrowRight) => self.sb_pan_keys[1] = pressed,
                     PhysicalKey::Code(KeyCode::ArrowUp) => self.sb_pan_keys[2] = pressed,
                     PhysicalKey::Code(KeyCode::ArrowDown) => self.sb_pan_keys[3] = pressed,
+                    PhysicalKey::Code(KeyCode::Digit1) if pressed && self.weapon => {
+                        self.sb_part_req = Some(1)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit2) if pressed && self.weapon => {
+                        self.sb_part_req = Some(2)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit3) if pressed && self.weapon => {
+                        self.sb_part_req = Some(3)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit4) if pressed && self.weapon => {
+                        self.sb_part_req = Some(4)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit5) if pressed && self.weapon => {
+                        self.sb_obj_req = Some(5)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit6) if pressed && self.weapon => {
+                        self.sb_obj_req = Some(6)
+                    }
+                    PhysicalKey::Code(KeyCode::Digit7) if pressed && self.weapon => {
+                        self.sb_obj_req = Some(7)
+                    }
                     PhysicalKey::Code(KeyCode::Digit1) if pressed => self.sb_stamp_req = Some(1),
                     PhysicalKey::Code(KeyCode::Digit2) if pressed => self.sb_stamp_req = Some(2),
                     PhysicalKey::Code(KeyCode::Digit3) if pressed => self.sb_stamp_req = Some(3),
@@ -819,6 +1075,23 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+}
+
+/// 武器ゲームの初期オブジェクト（箱2・ダミー・樽）を配置する。
+fn spawn_initial_objects(
+    world: &mut krapition_ecs::World,
+    objects: &mut Vec<weapon::ObjectDef>,
+) {
+    let layout: [(u8, [f64; 3]); 4] = [
+        (5, [14.0, 1.32, 0.0]),
+        (5, [24.0, 1.32, 0.0]),
+        (7, [34.0, 1.4, 0.0]),
+        (6, [41.0, 2.0, 0.0]),
+    ];
+    for (n, (kind, pos)) in layout.iter().enumerate() {
+        let seed = 0x6F00_0000_0000_0001u64.wrapping_add(n as u64);
+        objects.push(weapon::spawn_object(world, *kind, *pos, seed));
     }
 }
 
@@ -1019,6 +1292,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
+    if std::env::var("KRAPITION_WEAPON").map(|v| v == "1").unwrap_or(false) {
+        return weapon::run_capture_weapon(&dir, frames);
+    }
     if std::env::var("KRAPITION_BESIEGE").map(|v| v == "1").unwrap_or(false) {
         return run_capture_besiege(&dir, frames);
     }
@@ -1140,7 +1416,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                         pixels_per_point: ppp,
                     },
                 };
-                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, &[], Some(frame))?;
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 frames_done += 1;
@@ -1237,7 +1513,7 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
                         pixels_per_point: ppp,
                     },
                 };
-                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+                let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, &[], Some(frame))?;
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 frames_done += 1;
@@ -1277,6 +1553,7 @@ enum SbMode {
     Stamp,
     Build,
     Drive,
+    Swing,
 }
 
 impl SbMode {
@@ -1290,6 +1567,7 @@ impl SbMode {
             SbMode::Stamp => "図形を置く",
             SbMode::Build => "組立",
             SbMode::Drive => "走行",
+            SbMode::Swing => "攻撃",
         }
     }
     fn color(&self) -> egui::Color32 {
@@ -1302,6 +1580,7 @@ impl SbMode {
             SbMode::Stamp => egui::Color32::from_rgba_unmultiplied(200, 190, 255, 230),
             SbMode::Build => egui::Color32::from_rgba_unmultiplied(170, 220, 255, 230),
             SbMode::Drive => egui::Color32::from_rgba_unmultiplied(150, 255, 170, 230),
+            SbMode::Swing => egui::Color32::from_rgba_unmultiplied(255, 210, 120, 230),
         }
     }
     fn by_name(n: &str) -> SbMode {
@@ -1313,6 +1592,7 @@ impl SbMode {
             "図形を置く" => SbMode::Stamp,
             "組立" => SbMode::Build,
             "走行" => SbMode::Drive,
+            "攻撃" => SbMode::Swing,
             _ => SbMode::Idle,
         }
     }
@@ -2008,7 +2288,7 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     pixels_per_point: ppp,
                 },
             };
-            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, &[], Some(frame))?;
             use std::io::Write;
             file.write_all(&bytes)?;
             frames_done += 1;
@@ -2740,7 +3020,7 @@ fn run_capture_besiege(
                     pixels_per_point: ppp,
                 },
             };
-            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, &[], Some(frame))?;
             use std::io::Write;
             file.write_all(&bytes)?;
             frames_done += 1;
@@ -3575,7 +3855,7 @@ fn run_capture_room(dir: &str, frames: usize) -> Result<(), Box<dyn std::error::
                     pixels_per_point: ppp,
                 },
             };
-            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, &[], Some(frame))?;
             use std::io::Write;
             file.write_all(&bytes)?;
             frames_done += 1;

@@ -6,13 +6,18 @@
 
 use wgpu::TextureView;
 
-use super::gpu::{EguiFrame, GpuError, SHADER};
+use super::gpu::{
+    EguiFrame, GpuError, LIGHT_DIR, MeshGpu, SHADER, depth_enabled, depth_state, make_depth_view,
+};
 use super::instances::Instance;
+use super::mesh::{MeshInstance, MeshSet};
 
 pub struct OffscreenRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    mesh: MeshGpu,
+    depth_view: wgpu::TextureView,
     quad_vb: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
@@ -170,7 +175,7 @@ impl OffscreenRenderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: depth_state(),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -185,11 +190,15 @@ impl OffscreenRenderer {
         });
 
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let depth_view = make_depth_view(&device, width, height);
+        let mesh = MeshGpu::new(&device, format, &bgl);
 
         Ok(Self {
             device,
             queue,
             pipeline,
+            mesh,
+            depth_view,
             quad_vb,
             uniform_buf,
             uniform_bg,
@@ -208,6 +217,11 @@ impl OffscreenRenderer {
         &self.adapter_name
     }
 
+    /// 3D メッシュ（OBJ セット）をアップロードする。呼ぶまでメッシュは描画されない。
+    pub fn upload_meshes(&mut self, set: &MeshSet) {
+        self.mesh.upload(&self.device, &self.queue, set);
+    }
+
     /// 1 フレーム描画して BGRA 生データを返す（ffmpeg の rawvideo で読める）。
     pub fn render(
         &mut self,
@@ -215,6 +229,7 @@ impl OffscreenRenderer {
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         instances: &[Instance],
+        meshes: &[Vec<MeshInstance>],
         egui: Option<EguiFrame<'_>>,
     ) -> Result<Vec<u8>, GpuError> {
         if instances.len() > self.instance_cap {
@@ -230,13 +245,14 @@ impl OffscreenRenderer {
             vp,
             cam_right: [cam_right[0], cam_right[1], cam_right[2], 0.0],
             cam_up: [cam_up[0], cam_up[1], cam_up[2], 0.0],
-            _pad: [0.0; 4],
+            light: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         if !instances.is_empty() {
             self.queue
                 .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
         }
+        self.mesh.prepare(&self.device, &self.queue, meshes);
 
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen-color"),
@@ -272,6 +288,18 @@ impl OffscreenRenderer {
             );
         }
         {
+            let depth_attachment = if depth_enabled() {
+                Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                })
+            } else {
+                None
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("krapition-offscreen-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -287,7 +315,7 @@ impl OffscreenRenderer {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: depth_attachment,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -302,10 +330,26 @@ impl OffscreenRenderer {
                 );
                 pass.draw(0..6, 0..instances.len() as u32);
             }
-            if let Some(egui) = &egui {
-                let mut egui_pass = pass.forget_lifetime();
-                self.egui_renderer.render(&mut egui_pass, egui.jobs, &egui.screen);
-            }
+            self.mesh.draw(&mut pass);
+        }
+        // egui は深度ステートを持たないので独立パス
+        if let Some(egui) = &egui {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("krapition-offscreen-egui-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut egui_pass = pass.forget_lifetime();
+            self.egui_renderer.render(&mut egui_pass, egui.jobs, &egui.screen);
         }
 
         // 読み戻し（1280x720x4 は 256 の倍数なので行パディングは発生しない）

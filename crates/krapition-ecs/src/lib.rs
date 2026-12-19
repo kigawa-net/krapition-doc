@@ -79,6 +79,13 @@ pub struct World {
     /// 破断したボンドの累計（HUD 表示・デモ用）。
     #[serde(default)]
     bond_breaks: usize,
+    /// ボンドの速度更新に使うタイムステップ（既定 1/60）。
+    #[serde(default = "default_bond_dt")]
+    bond_dt: f64,
+}
+
+fn default_bond_dt() -> f64 {
+    1.0 / 60.0
 }
 
 /// 距離拘束 1 本。`limit` は相対伸長の破断限界（|dist-rest| / rest）。
@@ -105,7 +112,11 @@ pub struct StaticBox {
 
 impl World {
     pub fn new() -> Self {
-        Self::default()
+        let mut w = Self::default();
+        // derive(Default) だと bond_dt が 0 になるので明示的に初期化する
+        // （0 だと速度補正の 1/dt が無限大になり NaN になる）
+        w.bond_dt = default_bond_dt();
+        w
     }
 
     pub fn spawn(
@@ -159,6 +170,25 @@ impl World {
         self.index.get(&id).copied()
     }
 
+    /// EntityId の位置を直接置き換える（運動学的なグリップ＝手など）。
+    /// 存在しないければ false。
+    pub fn set_pos(&mut self, id: EntityId, p: [f64; 3]) -> bool {
+        match self.index.get(&id) {
+            Some(&s) if self.alive[s] => {
+                self.pos[s] = p;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// ボンドの速度更新に使う dt を設定する（既定 1/60）。
+    pub fn set_bond_dt(&mut self, dt: f64) {
+        if dt > 0.0 && dt.is_finite() {
+            self.bond_dt = dt;
+        }
+    }
+
     pub fn slot_count(&self) -> usize {
         self.ids.len()
     }
@@ -194,6 +224,11 @@ impl World {
     pub fn col_radius(&self) -> &[f32] {
         &self.radius
     }
+    /// スロット順の EntityId 一覧（スナップショット構築で位置と突き合わせる）。
+    pub fn col_ids(&self) -> &[EntityId] {
+        &self.ids
+    }
+
     pub fn col_alive(&self) -> &[bool] {
         &self.alive
     }
@@ -445,6 +480,15 @@ impl World {
         self.bonds.len()
     }
 
+    /// 全ボンドの仕様 (a, b, rest, limit) を取得する。
+    /// 他ノードに同じ拘束を複製する（handoff 後も形が保つ）ときに使う。
+    pub fn bond_specs(&self) -> Vec<(EntityId, EntityId, f32, f32)> {
+        self.bonds
+            .iter()
+            .map(|b| (b.a, b.b, b.rest, b.limit))
+            .collect()
+    }
+
     /// 破断したボンドの累計。
     pub fn bond_breaks(&self) -> usize {
         self.bond_breaks
@@ -486,6 +530,10 @@ impl World {
             }
             self.bonds = kept;
         }
+        // 位置補正を速度に反映するため、補正前の位置を控えておく（PBD の
+        // 速度更新）。これがないと、ボンドで支えられた球の速度が重力のまま
+        // 蓄積して「幽霊速度」になり、構造が時間経過で自壊する。
+        let before = self.pos.clone();
         let mut solved = 0usize;
         for _ in 0..iterations {
             // EntityId → slot は都度解決する（swap_remove で slot は動くため）
@@ -526,6 +574,27 @@ impl World {
                     pb[2] - d[2] * wb_w * diff,
                 ];
                 solved += 1;
+            }
+        }
+        // v += Δx / dt（この solve で動かした分だけ速度に加える）
+        let inv_dt = if self.bond_dt > 0.0 && self.bond_dt.is_finite() {
+            1.0 / self.bond_dt
+        } else {
+            60.0
+        };
+        for s in 0..self.pos.len() {
+            if !self.alive[s] {
+                continue;
+            }
+            let d = [
+                self.pos[s][0] - before[s][0],
+                self.pos[s][1] - before[s][1],
+                self.pos[s][2] - before[s][2],
+            ];
+            if d[0] != 0.0 || d[1] != 0.0 || d[2] != 0.0 {
+                self.vel[s][0] += (d[0] * inv_dt) as f32;
+                self.vel[s][1] += (d[1] * inv_dt) as f32;
+                self.vel[s][2] += (d[2] * inv_dt) as f32;
             }
         }
         solved
@@ -823,5 +892,35 @@ mod bond_tests {
         }
         assert_eq!(w.bond_count(), 1);
         assert_eq!(w.bond_breaks(), 0);
+    }
+
+    /// 支えられた球の速度が重力で蓄積しない（PBD 速度補正の検証）。
+    #[test]
+    fn bonds_do_not_accumulate_phantom_velocity() {
+        let mut w = World::new();
+        // 固定アンカー（inv_mass 0）から1m下の球をボンドで吊るす
+        let anchor = EntityId(1);
+        w.spawn(
+            anchor,
+            Transform { position: [0.0, 5.0, 0.0], rotation: [0.0; 4] },
+            Velocity { linear: [0.0; 3], angular: [0.0; 3] },
+            RigidBody { inverse_mass: 0.0, friction: 0.0, restitution: 0.0 },
+            0.5,
+        )
+        .unwrap();
+        let b = ball(&mut w, 2, [0.0, 4.0, 0.0]);
+        w.add_bond(anchor, b, 1.0);
+        // 重力 + 積分 + ボンド解決を繰り返す（実行中のチックを模擬）
+        for _ in 0..300 {
+            w.integrate(1.0 / 60.0, [0.0, -9.81, 0.0]);
+            w.solve_bonds(4);
+        }
+        let slot = w.slot_of(b).unwrap();
+        let vy = w.col_vel()[slot][1];
+        // 速度補正がなければ vy = -9.81/60 * 300 ≈ -49 まで蓄積する
+        assert!(vy.abs() < 1.0, "幽霊速度が蓄積している vy={vy}");
+        // 位置もアンカー下1m付近に保たれる
+        let p = w.col_pos()[slot];
+        assert!((p[1] - 4.0).abs() < 0.3, "位置が飛んだ {:?}", p[1]);
     }
 }
