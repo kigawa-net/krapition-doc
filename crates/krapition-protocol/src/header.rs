@@ -4,7 +4,9 @@
 pub const MAGIC: u32 = 0x4B50_544E;
 /// v2: `HeartbeatPayload.owned` (ownership gossip, uri-routing-v0.2 §5-1).
 /// The payload is postcard-fixed-layout, so v1/v2 nodes cannot interoperate.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3: `World` always serializes `static_boxes`/`bonds` (postcard cannot
+/// skip trailing fields — see krapition-protocol regression test).
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 64;
 /// Bit 0: TLS required (Phase 2 sends cleartext and rejects the bit).
 pub const FLAG_TLS_REQUIRED: u16 = 0x0001;
