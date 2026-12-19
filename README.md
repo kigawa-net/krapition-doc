@@ -19,7 +19,9 @@ URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
 - **結果整合**: float許容・位置1cm収束、ログ再生による再現
 - **耐障害性**: Active/Standby複製、障害・分断時は停止（スプリットブレインを作らない）
 - **拠点間分散**: 広域リンク（RTT 10〜100ms）を跨ぐ拠点間でも同一クラスタで動作。
-  `Node::start_wide_area`（HB 500ms・dead 5s）で誤検出を回避（詳細は [`docs/wide-area.md`](./docs/wide-area.md)）
+  `Node::start_wide_area`（HB 500ms・dead 5s）で誤検出を回避し、
+  Ping/Pong で RTT を実測して dead timeout を `max(設定値, 4×RTT)` に自動調整
+  （詳細は [`docs/wide-area.md`](./docs/wide-area.md)）
 - **通信保護**: cluster-CA による相互 TLS（`Node::start_tls`、平文 `Node::start` も残す）＋CRL による失効検証（詳細は `PHASE-TLS.md` / `PHASE-CRL.md`）
 - **監査**: 所有権・failover・分断・TLS 失敗をハッシュチェーン付き監査ログに記録（改ざん検知、`PHASE-AUDITLOG.md`）
 - **Rust実装**: 汎用部品以外は自作（物理・分散制御）
@@ -83,7 +85,7 @@ v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバ�
 | 監査 | `PHASE-AUDIT`（handshake 失敗）、`PHASE-ROLE-AUDIT`（所有権・liveness）、`PHASE-AUDITLOG`（ハッシュチェーン）、`PHASE-AUDITROT`（保持期間） |
 | 物理・同期 | `PHASE-SNAP`（定期スナップショット＋圧縮）、`PHASE-QUANTUM`（時刻量子化）、`PHASE-GHOST`（速度閾値＋差分抑制）、`PHASE-GHOSTFIX`（再起動時陳腐化の修正）、`PHASE-TIMEOUTS`（方針定数化）、`PHASE-MSGCOUNT`（カウンタ正本化） |
 | URI 解決 | `PHASE-URI-TYPES`（parse/format）、`PHASE-RESOLVE`（問合せ窓口）、`PHASE-CLIENTLOOP`（反復ループ）、`PHASE-GOSHIPOWN`（gossip 所有マップ）、`PHASE-RESOLVE-CACHE`（見送り判断） |
-| 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正・protocol v3） |
+| 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正）、`PHASE-RTT`（RTT 測定と dead timeout 自動適応・protocol v4） |
 | その他 | `PHASE-BYZANTINE-NOTE`（将来の検証つき宣言の骨子・実装しない） |
 
 ## ライセンス

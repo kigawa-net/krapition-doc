@@ -51,6 +51,8 @@ pub fn encode_frame(
         Message::GhostBatch { payload, .. } => postcard::to_allocvec(payload),
         Message::EntityHandoff { payload, .. } => postcard::to_allocvec(payload),
         Message::EntityHandoffAck { payload, .. } => postcard::to_allocvec(payload),
+        Message::Ping { payload, .. } => postcard::to_allocvec(payload),
+        Message::Pong { payload, .. } => postcard::to_allocvec(payload),
     }
     .map_err(CodecError::Postcard)?;
     let header = Header {
@@ -133,6 +135,14 @@ pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
             payload: de(body)?,
         },
         MsgType::EntityHandoffAck => Message::EntityHandoffAck {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::Ping => Message::Ping {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::Pong => Message::Pong {
             source: header.source,
             payload: de(body)?,
         },

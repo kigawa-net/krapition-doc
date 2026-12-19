@@ -9,8 +9,8 @@ use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
     ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, MsgType,
-    OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, SnapshotDataPayload,
-    SnapshotRequestPayload,
+    OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, PingPayload, PongPayload,
+    SnapshotDataPayload, SnapshotRequestPayload,
 };
 use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
@@ -138,6 +138,11 @@ pub struct Node {
     role_events: Mutex<RoleEvents>,
     /// Optional append-only audit sink (security-v0.2 §3); set at runtime.
     audit: Mutex<Option<crate::audit::AuditLog>>,
+    /// In-flight RTT probes: `(peer, nonce) -> sent_at` (wide-area.md §4-1).
+    /// Entries are dropped on reply or aged out at the next probe round.
+    pending_pings: Mutex<HashMap<(NodeId, u64), std::time::Instant>>,
+    /// Nonce source for [`Message::Ping`].
+    probe_nonce: std::sync::atomic::AtomicU64,
     /// Test-only link impairment (delay + stall), `chaos.rs`. Absent from
     /// production builds so the frame pump costs nothing there.
     #[cfg(test)]
@@ -229,6 +234,8 @@ impl Node {
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
             audit: Mutex::new(None),
+            pending_pings: Mutex::new(HashMap::new()),
+            probe_nonce: std::sync::atomic::AtomicU64::new(1),
             #[cfg(test)]
             chaos: crate::chaos::LinkChaos::new(),
         });
@@ -276,6 +283,27 @@ impl Node {
                     }
                     tick.tick().await;
                     me.clone().heartbeat_round().await;
+                }
+            });
+            node.tasks.lock().await.push(h);
+        }
+        // RTT probe loop (wide-area.md §4-1): one Ping per connected peer
+        // every 10 heartbeat intervals — cheap next to heartbeats, and it
+        // scales with the configured timing (200ms on test links, 5s on
+        // wide-area ones).
+        {
+            let me = node.clone();
+            let h = tokio::spawn(async move {
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + me.hb_interval * 10,
+                    me.hb_interval * 10,
+                );
+                loop {
+                    if me.is_shut_down() {
+                        break;
+                    }
+                    tick.tick().await;
+                    me.probe_round().await;
                 }
             });
             node.tasks.lock().await.push(h);
@@ -754,11 +782,44 @@ impl Node {
         #[cfg(test)]
         let chaos_w = self.chaos.clone();
         let write_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
+            // `#[cfg(test)]`: a delay line. Without one, a per-frame sleep
+            // would serialize the link at 1/delay frames per second and
+            // distort the timing under test (see chaos.rs).
+            #[cfg(test)]
+            let mut line = crate::chaos::DelayLine::new();
+            loop {
                 #[cfg(test)]
-                chaos_w.gate_send().await;
-                if writer.write_all(&frame).await.is_err() {
-                    break;
+                {
+                    let head_due = line.next_due();
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            match head_due {
+                                Some(due) => tokio::time::sleep_until(due).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        }, if head_due.is_some() => {
+                            // A stall that started while waiting wins over
+                            // the due time: nothing goes out mid-outage.
+                            chaos_w.gate_recv().await;
+                            let Some(frame) = line.pop() else { continue };
+                            if writer.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        frame = rx.recv() => {
+                            let Some(frame) = frame else { break };
+                            let due = chaos_w.gate_send().await;
+                            line.push(due, frame);
+                        }
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    let Some(frame) = rx.recv().await else { break };
+                    if writer.write_all(&frame).await.is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -883,6 +944,47 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// Membership liveness: direct-heartbeat observation only.
     async fn is_peer_alive(&self, peer: NodeId) -> bool {
         self.membership.lock().await.is_alive(&peer)
+    }
+
+    /// Measured RTT (EWMA) toward `peer`, if a probe has completed.
+    pub async fn rtt_of(&self, peer: NodeId) -> Option<Duration> {
+        self.membership.lock().await.rtt(&peer)
+    }
+
+    /// Effective dead timeout for `peer`: the configured one, raised to
+    /// `RTT_DEAD_MULT` round trips on a slow link.
+    pub async fn dead_timeout_for(&self, peer: NodeId) -> Duration {
+        self.membership.lock().await.timeout_for(&peer)
+    }
+
+    /// Send one Ping to every connected peer and age out lost probes.
+    async fn probe_round(&self) {
+        let peers: Vec<NodeId> = self.peers_tx.lock().await.keys().copied().collect();
+        {
+            let mut pending = self.pending_pings.lock().await;
+            // A peer that never answered is gone or blocked; keep at most
+            // one generation so the map cannot grow without bound.
+            let horizon = std::time::Instant::now() - self.hb_interval * 40;
+            pending.retain(|_, sent| *sent > horizon);
+            for peer in peers {
+                let nonce = self.probe_nonce.fetch_add(1, Ordering::Relaxed);
+                if let Err(NodeError::ShutDown) = self
+                    .send_to(
+                        peer,
+                        0,
+                        0,
+                        &Message::Ping {
+                            source: self.id.0,
+                            payload: PingPayload { nonce },
+                        },
+                    )
+                    .await
+                {
+                    continue;
+                }
+                pending.insert((peer, nonce), std::time::Instant::now());
+            }
+        }
     }
 
     async fn heartbeat_payload(&self) -> HeartbeatPayload {
@@ -1176,6 +1278,34 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             }
             Message::Freeze { .. } => {
                 // Informational; the OwnershipClaim drives the takeover.
+            }
+            Message::Ping { source, payload } => {
+                // Echo the nonce verbatim; the requester clocks the round
+                // trip locally, so no shared clock is needed.
+                let _ = self
+                    .send_to(
+                        NodeId(source),
+                        0,
+                        0,
+                        &Message::Pong {
+                            source: self.id.0,
+                            payload: PongPayload {
+                                nonce: payload.nonce,
+                            },
+                        },
+                    )
+                    .await;
+            }
+            Message::Pong { source, payload } => {
+                let peer = NodeId(source);
+                let sent = {
+                    let mut pending = self.pending_pings.lock().await;
+                    pending.remove(&(peer, payload.nonce))
+                };
+                if let Some(sent) = sent {
+                    let sample = sent.elapsed();
+                    self.membership.lock().await.note_rtt(peer, sample);
+                }
             }
             Message::GhostBatch { source, payload } => {
                 self.store_ghosts(
@@ -1969,6 +2099,102 @@ mod tests {
         )
         .await;
         assert_eq!(b.role_event_stats().await.failover_promotions, 0);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// RTT probes (wide-area.md §4-1): a one-way delay of 100ms must show
+    /// up as a ~200ms round trip, and the effective dead timeout must be
+    /// raised to `RTT_DEAD_MULT` (4x) instead of staying at the configured
+    /// value — otherwise a delay spike outruns it and fails over.
+    #[tokio::test]
+    async fn rtt_probe_raises_dead_timeout() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        a.set_link_delay(Duration::from_millis(100));
+        b.set_link_delay(Duration::from_millis(100));
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "a sees b",
+        )
+        .await;
+
+        // Probe cadence is 10 heartbeat intervals (200ms here), so the
+        // first sample lands within a couple of rounds.
+        wait_for(
+            || async { a.rtt_of(b.my_id()).await.is_some() },
+            8000,
+            "rtt measured",
+        )
+        .await;
+        let rtt = a.rtt_of(b.my_id()).await.unwrap();
+        // 100ms each way, with scheduling slack but well under 2x.
+        assert!(
+            rtt >= Duration::from_millis(180) && rtt < Duration::from_millis(400),
+            "rtt {rtt:?} not ~200ms"
+        );
+        // Configured DEAD is 200ms; the floor is 4x the measured RTT, so
+        // it lands just above 800ms for a 200ms link (EWMA of the actual
+        // sample, not a constant).
+        let effective = a.dead_timeout_for(b.my_id()).await;
+        assert!(
+            effective >= Duration::from_millis(800) && effective < Duration::from_millis(900),
+            "effective {effective:?} not 4x ~200ms"
+        );
+        assert!(effective > DEAD);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// The RTT floor is what keeps a slow link from failing over: with
+    /// RTT ~200ms and a 200ms configured timeout, a 500ms outage fits
+    /// inside `4 x RTT` and must not promote the standby — while the same
+    /// outage with no floor (LAN defaults, no delay) does promote.
+    #[tokio::test]
+    async fn rtt_floor_tolerates_outage_within_four_round_trips() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        a.set_link_delay(Duration::from_millis(100));
+        b.set_link_delay(Duration::from_millis(100));
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.rtt_of(a.my_id()).await.is_some() },
+            8000,
+            "rtt measured",
+        )
+        .await;
+        assert!(b.dead_timeout_for(a.my_id()).await > DEAD);
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+
+        // 500ms outage: past the configured 200ms, inside the 800ms floor.
+        a.stall_link(Duration::from_millis(500));
+        b.stall_link(Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !b.is_active(7).await,
+            "standby promoted inside the RTT floor"
+        );
+        assert_eq!(b.role_event_stats().await.failover_promotions, 0);
+
+        // The link recovers and the mesh heals.
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "recovered a sees b",
+        )
+        .await;
         a.shutdown().await;
         b.shutdown().await;
     }

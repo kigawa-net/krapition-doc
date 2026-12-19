@@ -69,7 +69,7 @@ cargo run --release -p krapition-physics --example perf  # ブロードフェー
 
 クラスタのセキュリティ機能は `PHASE-TLS.md` / `PHASE-CRL.md` /
 `PHASE-AUDITLOG.md` に記録（相互 TLS・CRL 失効検証・改ざん検知付き監査ログ）。
-ノード間プロトコルは v3（gossip 所有マップ + World の全フィールド常時Serialize、`PROTOCOL_VERSION = 3`）。
+ノード間プロトコルは v4（gossip 所有マップ + World 全フィールド常時Serialize + Ping/Pong の RTT 探測、`PROTOCOL_VERSION = 4`）。
 
 
 ## 4. 動画撮影の段取り（GPU機）
@@ -95,5 +95,5 @@ cargo run --release -p krapition-physics --example perf  # ブロードフェー
   定期スナップショット・時刻量子化・速度閾値・分断検出既定値・
   間引き方針・URI 解決・セキュリティ章・旧 docs 整理
 - 監査ログ（`AuditLog`）・保持期間（`RetentionPolicy`）・CRL 失効検証・
-  gossip 所有マップ（protocol v2）も main 統合済み / World の postcard 非互換 skip 修正（protocol v3）
+  gossip 所有マップ（v2）/ World の postcard 非互換 skip 修正（v3）/ Ping-Pong による RTT 適応 dead timeout（v4）
 - `origin/main` へ push 済み。以降の作業は main から分岐する

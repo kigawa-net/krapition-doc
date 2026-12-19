@@ -19,6 +19,8 @@ pub enum MsgType {
     GhostBatch = 9,
     EntityHandoff = 10,
     EntityHandoffAck = 11,
+    Ping = 12,
+    Pong = 13,
 }
 
 impl MsgType {
@@ -26,7 +28,7 @@ impl MsgType {
     /// (`Node::message_stats`, demo labels) are sized by this; adding a
     /// variant without bumping `COUNT` fails `msgtype_count_matches`
     /// instead of panicking at runtime on an out-of-bounds index.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 14;
 
     /// Discriminant as a counter-array index (0 is unused).
     pub fn index(self) -> usize {
@@ -46,6 +48,8 @@ impl MsgType {
             9 => Some(MsgType::GhostBatch),
             10 => Some(MsgType::EntityHandoff),
             11 => Some(MsgType::EntityHandoffAck),
+            12 => Some(MsgType::Ping),
+            13 => Some(MsgType::Pong),
             _ => None,
         }
     }
@@ -110,6 +114,19 @@ pub struct OwnershipClaimPayload {
     pub epoch: u64,
     /// First seq the claimant will produce (receiver validates continuity).
     pub from_seq: u64,
+}
+
+/// RTT probe (wide-area.md §4-1). The nonce is echoed verbatim by
+/// [`Pong`]; the sender clocks the round trip locally, so the two nodes
+/// need no shared clock.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PingPayload {
+    pub nonce: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PongPayload {
+    pub nonce: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -224,6 +241,14 @@ pub enum Message {
         source: [u8; 32],
         payload: EntityHandoffAckPayload,
     },
+    Ping {
+        source: [u8; 32],
+        payload: PingPayload,
+    },
+    Pong {
+        source: [u8; 32],
+        payload: PongPayload,
+    },
 }
 
 impl Message {
@@ -240,6 +265,8 @@ impl Message {
             Message::GhostBatch { .. } => MsgType::GhostBatch,
             Message::EntityHandoff { .. } => MsgType::EntityHandoff,
             Message::EntityHandoffAck { .. } => MsgType::EntityHandoffAck,
+            Message::Ping { .. } => MsgType::Ping,
+            Message::Pong { .. } => MsgType::Pong,
         }
     }
 
@@ -255,7 +282,9 @@ impl Message {
             | Message::Freeze { source, .. }
             | Message::GhostBatch { source, .. }
             | Message::EntityHandoff { source, .. }
-            | Message::EntityHandoffAck { source, .. } => *source,
+            | Message::EntityHandoffAck { source, .. }
+            | Message::Ping { source, .. }
+            | Message::Pong { source, .. } => *source,
         }
     }
 }
@@ -280,6 +309,8 @@ mod tests {
             GhostBatch,
             EntityHandoff,
             EntityHandoffAck,
+            Ping,
+            Pong,
         ];
         // Discriminants are exactly 1..COUNT (0 unused): any new variant
         // must bump COUNT, or this fails loudly at test time.
