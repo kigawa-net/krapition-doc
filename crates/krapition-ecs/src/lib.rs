@@ -60,6 +60,20 @@ pub struct World {
     restitution: Vec<f32>,
     radius: Vec<f32>,
     alive: Vec<bool>,
+    /// 静的な箱（部屋の壁・家具・棚など）。ゲーム側が登録し、衝突だけを行う。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    static_boxes: Vec<StaticBox>,
+}
+
+/// 静的な箱コライダー（家具・小物の受け皿）。ゲーム側で `add_static_box` する。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StaticBox {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    /// 法線方向の反発（0..1）
+    pub restitution: f32,
+    /// 接触時の接線摩擦（0..1）
+    pub friction: f32,
 }
 
 impl World {
@@ -370,6 +384,107 @@ impl World {
             }
         }
         n
+    }
+
+    /// ゲーム統合用: 静的な箱（家具・棚・小物の受け皿）を登録する。
+    pub fn add_static_box(&mut self, min: [f64; 3], max: [f64; 3], rest: f32, friction: f32) {
+        self.static_boxes.push(StaticBox {
+            min,
+            max,
+            restitution: rest,
+            friction,
+        });
+    }
+
+    /// 登録済みの静的箱一覧（描画側が家具を描くのに使う）。
+    pub fn static_boxes(&self) -> &[StaticBox] {
+        &self.static_boxes
+    }
+
+    /// ゲーム統合用: 全エンティティと静的箱（家具）の衝突を解決する。
+    /// 球 vs AABB: 最近接点への押し出し + 反発 + 接線摩擦。
+    /// 戻り値は接触したエンティティ数。
+    pub fn collide_static_boxes(&mut self) -> usize {
+        if self.static_boxes.is_empty() {
+            return 0;
+        }
+        let boxes = self.static_boxes.clone();
+        let mut hit = 0usize;
+        for s in 0..self.pos.len() {
+            if !self.alive[s] {
+                continue;
+            }
+            let pr = self.radius[s] as f64;
+            for b in &boxes {
+                let p = self.pos[s];
+                // 箱の表面の最近接点
+                let c = [
+                    p[0].clamp(b.min[0], b.max[0]),
+                    p[1].clamp(b.min[1], b.max[1]),
+                    p[2].clamp(b.min[2], b.max[2]),
+                ];
+                let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+                let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                let (n, pen) = if d2 > 1e-12 {
+                    let dist = d2.sqrt();
+                    if dist >= pr {
+                        continue; // 非接触
+                    }
+                    (
+                        [(d[0] / dist) as f32, (d[1] / dist) as f32, (d[2] / dist) as f32],
+                        (pr - dist) as f32,
+                    )
+                } else {
+                    // 球心が箱の内部: 最も薄い軸から押し出す
+                    let mut axis = 0usize;
+                    let mut pen_min = f64::MAX;
+                    let mut sign = 1.0f64;
+                    for a in 0..3 {
+                        let to_min = p[a] - b.min[a];
+                        let to_max = b.max[a] - p[a];
+                        if to_min < pen_min {
+                            pen_min = to_min;
+                            axis = a;
+                            sign = -1.0;
+                        }
+                        if to_max < pen_min {
+                            pen_min = to_max;
+                            axis = a;
+                            sign = 1.0;
+                        }
+                    }
+                    let mut n = [0.0f32; 3];
+                    n[axis] = sign as f32;
+                    (n, (pr + pen_min) as f32)
+                };
+                // 位置押し出し
+                let pen = pen as f64;
+                self.pos[s][0] += (n[0] as f64) * pen;
+                self.pos[s][1] += (n[1] as f64) * pen;
+                self.pos[s][2] += (n[2] as f64) * pen;
+                // 速度応答
+                let v = &mut self.vel[s];
+                let vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+                if vn < 0.0 {
+                    let j = -(1.0 + b.restitution) * vn;
+                    v[0] += n[0] * j;
+                    v[1] += n[1] * j;
+                    v[2] += n[2] * j;
+                }
+                // 接線摩擦
+                let vn2 = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+                let t = [
+                    v[0] - n[0] * vn2,
+                    v[1] - n[1] * vn2,
+                    v[2] - n[2] * vn2,
+                ];
+                v[0] -= t[0] * b.friction;
+                v[1] -= t[1] * b.friction;
+                v[2] -= t[2] * b.friction;
+                hit += 1;
+            }
+        }
+        hit
     }
 
     pub fn apply_impulse(&mut self, slot: usize, impulse: [f32; 3]) {

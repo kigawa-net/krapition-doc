@@ -41,17 +41,24 @@ enum DisplayMode {
     Speed,
     Uniform,
     Depth,
+    Mixed,
 }
 
 impl DisplayMode {
-    fn all() -> [DisplayMode; 3] {
-        [DisplayMode::Speed, DisplayMode::Uniform, DisplayMode::Depth]
+    fn all() -> [DisplayMode; 4] {
+        [
+            DisplayMode::Speed,
+            DisplayMode::Uniform,
+            DisplayMode::Depth,
+            DisplayMode::Mixed,
+        ]
     }
     fn name(&self) -> &'static str {
         match self {
             DisplayMode::Speed => "Speed",
             DisplayMode::Uniform => "Uniform",
             DisplayMode::Depth => "Depth",
+            DisplayMode::Mixed => "Mixed",
         }
     }
 }
@@ -69,6 +76,23 @@ fn colorize(instances: &mut [Instance], mode: DisplayMode, eye: Vec3, far: f32) 
                 let d = Vec3::new(inst.pos[0], inst.pos[1], inst.pos[2]).distance(eye);
                 let t = (d / far).clamp(0.0, 1.0);
                 inst.color = [t, t, 1.0 - 0.5 * t];
+            }
+        }
+        // 素材色: スロット順のハッシュで小物ごとに色を変える（部屋モード用）
+        DisplayMode::Mixed => {
+            const PALETTE: [[f32; 3]; 8] = [
+                [0.91, 0.55, 0.25],
+                [0.35, 0.75, 0.75],
+                [0.95, 0.85, 0.35],
+                [0.85, 0.45, 0.6],
+                [0.45, 0.8, 0.45],
+                [0.5, 0.6, 0.9],
+                [0.9, 0.9, 0.92],
+                [0.75, 0.45, 0.3],
+            ];
+            for (k, inst) in instances.iter_mut().enumerate() {
+                let h = (k as u32).wrapping_mul(2654435761);
+                inst.color = PALETTE[((h >> 8) as usize) % PALETTE.len()];
             }
         }
     }
@@ -131,6 +155,8 @@ struct App {
     /// サンドボックス（ゲームデモ）: KRAPITION_SANDBOX=1 で有効。
     /// カーソルで吸引/反発、Space で粒子を生成できる。
     sandbox: bool,
+    /// 部屋シーン（家具・小物）: KRAPITION_ROOM=1 で有効（sandbox の変種）。
+    room: bool,
     sb_point_px: Option<(f32, f32)>,
     sb_lmb: bool,
     sb_rmb: bool,
@@ -177,7 +203,9 @@ impl App {
             follow: std::env::var("KRAPITION_FOLLOW").map(|v| v != "0").unwrap_or(false),
             orbit: std::env::var("KRAPITION_ORBIT").map(|v| v == "1").unwrap_or(false),
             glow: std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false),
-            sandbox: std::env::var("KRAPITION_SANDBOX").map(|v| v == "1").unwrap_or(false),
+            sandbox: std::env::var("KRAPITION_SANDBOX").map(|v| v == "1").unwrap_or(false)
+                || std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false),
+            room: std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false),
             sb_point_px: None,
             sb_lmb: false,
             sb_rmb: false,
@@ -276,29 +304,37 @@ impl App {
                         };
                         self.sb_prev_point = Some(point);
                         // ツール（複数同時なら後勝ちで表示）
+                        let ball_r = if self.room { 2.5 } else { 8.0 };
                         let mut tool = SbMode::Idle;
                         if self.sb_erase {
-                            let _ = chunk.world_mut().remove_radius(point, 12.0);
+                            let er = if self.room { 3.5 } else { 12.0 };
+                            let _ = chunk.world_mut().remove_radius(point, er);
                             tool = SbMode::Erase;
                         }
                         if self.sb_pour_held {
                             // Space 長押し: カーソル上空から連続注入
-                            let y_top = (point[1] + 24.0).min(88.0);
+                            let y_top = if self.room {
+                                (point[1] + 14.0).min(27.0)
+                            } else {
+                                (point[1] + 24.0).min(88.0)
+                            };
                             let burst = self.sb_burst;
-                            sb_pour(chunk.world_mut(), point[0], y_top, 120, burst);
+                            let pr = if self.room { 0.7 } else { 0.5 };
+                            sb_pour(chunk.world_mut(), point[0], y_top, 120, pr, burst);
                             self.sb_burst += 1;
                             tool = SbMode::Pour;
                         }
                         if self.sb_rmb && !self.sb_prev_rmb {
                             // 右クリック押下の瞬間に一度だけ押し出す
-                            sb_thrust(chunk.world_mut(), point, 35.0, 55.0);
+                            let (tr, ts) = if self.room { (12.0, 45.0) } else { (35.0, 55.0) };
+                            sb_thrust(chunk.world_mut(), point, tr, ts);
                             tool = SbMode::Thrust;
                         }
                         if self.sb_lmb {
                             if tool == SbMode::Idle {
                                 tool = SbMode::Push;
                             }
-                            sb_cursor = Some(Sandbox { point, vel: cv, radius: 8.0 });
+                            sb_cursor = Some(Sandbox { point, vel: cv, radius: ball_r });
                         }
                         sb_hud_mode = tool.name();
                         sb_ball_mode = tool;
@@ -321,20 +357,33 @@ impl App {
             resolve_contacts(chunk.world_mut(), &contacts);
             self.last_contacts = contacts.len();
         } else if stepped {
-            // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
+            // シーン衝突（ゲーム側）: 家具（静的箱）→ 固体球カーソル → 床・壁
+            if self.room {
+                let _ = chunk.world_mut().collide_static_boxes();
+            }
             if let Some(sb) = sb_cursor {
                 let _ = sb.interact(chunk.world_mut(), 0.2);
             }
-            let _ = chunk
-                .world_mut()
-                .confine_box([-45.0, 0.0, -6.0], [45.0, 100.0, 6.0], 0.12, 0.06);
+            if self.room {
+                let _ = chunk
+                    .world_mut()
+                    .confine_box([-25.0, 0.0, -15.0], [25.0, 30.0, 15.0], 0.1, 0.05);
+            } else {
+                let _ = chunk
+                    .world_mut()
+                    .confine_box([-45.0, 0.0, -6.0], [45.0, 100.0, 6.0], 0.12, 0.06);
+            }
             // 粒子間接触（数が多いときは 1 フレームおきで負荷を抑える）
             self.sb_frame += 1;
-            if chunk.world().alive_count() < 8000 || self.sb_frame.is_multiple_of(2) {
+            if self.room {
+                let contacts = detect_collisions(chunk.world(), 3.0);
+                resolve_contacts(chunk.world_mut(), &contacts);
+                self.last_contacts = contacts.len();
+            } else if chunk.world().alive_count() < 8000 || self.sb_frame.is_multiple_of(2) {
                 contacts = detect_collisions(chunk.world(), 1.3);
                 resolve_contacts(chunk.world_mut(), &contacts);
+                self.last_contacts = contacts.len();
             }
-            self.last_contacts = contacts.len();
         }
         self.sb_prev_rmb = self.sb_rmb;
         // リセット（R）: 世界を初期状態から作り直す
@@ -435,6 +484,19 @@ impl App {
         let egui_state = self.egui_state.as_mut().unwrap();
         let raw_input = egui_state.take_egui_input(window);
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            // 部屋シーン: 家具（静的箱）を背景レイヤに描く
+            if self.room {
+                let painter =
+                    ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("room")));
+                let size = window.inner_size();
+                room_draw_overlay(
+                    &painter,
+                    &vp,
+                    size.width as f32,
+                    size.height as f32,
+                    window.scale_factor() as f32,
+                );
+            }
             egui::Window::new("Krapition").show(ctx, |ui| {
                 if sandbox {
                     ui.label(format!("entities: {entities}"));
@@ -544,7 +606,22 @@ impl ApplicationHandler for App {
         self.egui_state = Some(egui_state);
 
         let mut world = krapition_ecs::World::new();
-        if self.sandbox {
+        if self.sandbox && self.room {
+            // 部屋シーン: 家具（静的箱）と小物（球）。
+            add_room_furniture(&mut world);
+            populate_room_items(&mut world);
+            self.chunk = Some(Chunk::new(world, [0.0, -9.81, 0.0]));
+            self.mode = DisplayMode::Mixed;
+            self.camera = Camera {
+                eye: Vec3::new(0.0, 30.0, 75.0),
+                target: Vec3::new(0.0, 10.0, 0.0),
+                up: Vec3::Y,
+                fov_y_rad: 0.9,
+                aspect: 16.0 / 9.0,
+                near: 0.1,
+                far: 1000.0,
+            };
+        } else if self.sandbox {
             // サンドボックス（リアル指向）: 重力で床に堆積する。薄いスラブなので
             // カーソル平面との交点が安定する
             populate(
@@ -858,6 +935,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(600);
     if std::env::var("KRAPITION_SANDBOX").map(|v| v == "1").unwrap_or(false) {
         return run_capture_sandbox(&dir, frames);
+    }
+    if std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false) {
+        return run_capture_room(&dir, frames);
     }
     let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
@@ -1192,13 +1272,14 @@ fn sb_pour(
     x: f64,
     y_top: f64,
     count: usize,
+    pr: f32,
     burst: u64,
 ) -> usize {
     let spec = ParticleSpec {
         count,
         bounds: ([x - 4.0, y_top, 47.5], [x + 4.0, y_top + 8.0, 52.5]),
         speed: (0.2, 1.0),
-        radius: 0.5,
+        radius: pr,
         mass: 1.0,
         restitution: 0.15,
     };
@@ -1415,7 +1496,7 @@ fn spawn_sandbox_cluster(
                     let burst = step as u64;
                     owner
                         .with_world_mut(cid, move |w| {
-                            sb_pour(w, px, 88.0, n, burst);
+                            sb_pour(w, px, 88.0, n, 0.5, burst);
                         })
                         .await;
                     spawned += cmd.pour;
@@ -1648,6 +1729,840 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                         fr as f32,
                         egui::Stroke::new(2.5_f32, fc),
                     );
+                }
+            });
+            let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+            let frame = krapition_renderer::gpu::EguiFrame {
+                jobs: &paint_jobs,
+                textures_delta: &full_output.textures_delta,
+                screen: egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [cw, ch],
+                    pixels_per_point: ppp,
+                },
+            };
+            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            frames_done += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(tick_tx);
+        let _ = handle.join();
+        println!(
+            "capture done: {frames} frames in {:.1}s -> {dir}/capture.bgra (sim {:.1}s)",
+            start.elapsed().as_secs_f64(),
+            sim_time
+        );
+        Ok(())
+    })
+}
+
+// ===== 部屋シーン（家具と小物のシミュレーション） =====
+//
+// 家具は「静的な箱」（World::add_static_box、動かないコライダー）、小物は
+// 動的な球（ボール・缶・家具の上に載っている物）。ゲーム側がシーンを
+// 組み立て、物理エンジンは衝突だけを担当するという一般的な構成。
+// 家具の描画はカメラ平面への凸多角形投影（側面寄りの視点で見えるように）。
+
+/// 部屋の家具リスト: (min, max, RGB, 不透明度 0-255。0 は描画しない)。
+/// 半透明なので、家具の奥の小物も透けて見える。
+fn room_furniture() -> Vec<(([f64; 3], [f64; 3]), [f32; 3], u8)> {
+    vec![
+        // 部屋の殻: 床（描画する）・奥壁・左右の壁（描画しない）
+        (([-25.0, -0.6, -15.0], [25.0, 0.0, 15.0]), [0.16, 0.18, 0.21], 170),
+        (([-25.0, 0.0, -15.0], [25.0, 30.0, -14.0]), [0.34, 0.37, 0.42], 110),
+        (([-25.0, 0.0, -15.0], [-24.0, 30.0, 15.0]), [0.3, 0.33, 0.38], 110),
+        (([24.0, 0.0, -15.0], [25.0, 30.0, 15.0]), [0.3, 0.33, 0.38], 110),
+        // テーブル（天板 + 4 脚）。Chunk 境界 x=0 をまたぐ
+        (([-9.0, 13.0, -4.0], [3.0, 14.2, 4.0]), [0.55, 0.38, 0.22], 120),
+        (([-8.5, 0.0, -3.5], [-7.5, 13.0, -2.5]), [0.45, 0.3, 0.18], 120),
+        (([1.5, 0.0, -3.5], [2.5, 13.0, -2.5]), [0.45, 0.3, 0.18], 120),
+        (([-8.5, 0.0, 2.5], [-7.5, 13.0, 3.5]), [0.45, 0.3, 0.18], 120),
+        (([1.5, 0.0, 2.5], [2.5, 13.0, 3.5]), [0.45, 0.3, 0.18], 120),
+        // 棚（右奥）: 板3枚 + 側板 + 背板
+        (([16.0, 8.0, -12.0], [24.0, 9.2, -3.0]), [0.5, 0.35, 0.2], 120),
+        (([16.0, 15.0, -12.0], [24.0, 16.2, -3.0]), [0.5, 0.35, 0.2], 120),
+        (([16.0, 22.0, -12.0], [24.0, 23.2, -3.0]), [0.5, 0.35, 0.2], 120),
+        (([16.0, 0.0, -12.0], [17.2, 23.2, -3.0]), [0.42, 0.28, 0.16], 120),
+        (([22.8, 0.0, -12.0], [24.0, 23.2, -3.0]), [0.42, 0.28, 0.16], 120),
+        (([16.0, 0.0, -12.0], [24.0, 23.2, -10.8]), [0.36, 0.24, 0.14], 0),
+        // ソファ（左手前）
+        (([-24.0, 0.0, 3.0], [-13.0, 5.0, 13.0]), [0.28, 0.38, 0.52], 120),
+        (([-24.0, 5.0, 11.0], [-13.0, 13.0, 13.0]), [0.32, 0.42, 0.58], 120),
+        (([-24.0, 5.0, 3.0], [-22.5, 9.0, 13.0]), [0.3, 0.4, 0.55], 120),
+        (([-14.5, 5.0, 3.0], [-13.0, 9.0, 13.0]), [0.3, 0.4, 0.55], 120),
+        // 木箱（右手前）
+        (([8.0, 0.0, 8.0], [16.0, 6.0, 13.0]), [0.6, 0.44, 0.26], 120),
+    ]
+}
+
+/// 物理コライダーとして家具を登録する（摩擦は接地面で効く）。
+fn add_room_furniture(world: &mut krapition_ecs::World) {
+    for ((min, max), _, _) in room_furniture() {
+        world.add_static_box(min, max, 0.2, 0.12);
+    }
+}
+
+/// 小物（動的な球）を部屋に配置する。テーブル・棚・ソファ・床・大玉。
+fn populate_room_items(world: &mut krapition_ecs::World) {
+    let batches: [(&str, u64, ParticleSpec); 6] = [
+        (
+            "table",
+            0x70A1_0001,
+            ParticleSpec {
+                count: 150,
+                bounds: ([-8.0, 14.7, -3.0], [2.0, 15.8, 3.0]),
+                speed: (0.0, 0.4),
+                radius: 0.45,
+                mass: 1.0,
+                restitution: 0.3,
+            },
+        ),
+        (
+            "shelf1",
+            0x70A1_0002,
+            ParticleSpec {
+                count: 90,
+                bounds: ([17.5, 9.7, -10.0], [22.5, 10.6, -4.0]),
+                speed: (0.0, 0.3),
+                radius: 0.4,
+                mass: 1.0,
+                restitution: 0.25,
+            },
+        ),
+        (
+            "shelf2",
+            0x70A1_0003,
+            ParticleSpec {
+                count: 90,
+                bounds: ([17.5, 16.7, -10.0], [22.5, 17.6, -4.0]),
+                speed: (0.0, 0.3),
+                radius: 0.4,
+                mass: 1.0,
+                restitution: 0.25,
+            },
+        ),
+        (
+            "shelf3",
+            0x70A1_0004,
+            ParticleSpec {
+                count: 90,
+                bounds: ([17.5, 23.7, -10.0], [22.5, 24.6, -4.0]),
+                speed: (0.0, 0.3),
+                radius: 0.4,
+                mass: 1.0,
+                restitution: 0.25,
+            },
+        ),
+        (
+            "floor",
+            0x70A1_0005,
+            ParticleSpec {
+                count: 800,
+                bounds: ([-23.0, 0.5, -13.0], [23.0, 2.5, 13.0]),
+                speed: (0.0, 0.5),
+                radius: 0.6,
+                mass: 1.0,
+                restitution: 0.3,
+            },
+        ),
+        (
+            "sofa",
+            0x70A1_0006,
+            ParticleSpec {
+                count: 150,
+                bounds: ([-23.0, 5.5, 4.0], [-14.0, 7.0, 12.0]),
+                speed: (0.0, 0.4),
+                radius: 0.5,
+                mass: 1.0,
+                restitution: 0.3,
+            },
+        ),
+    ];
+    for (_, seed, spec) in batches {
+        populate(world, &generate_particles(seed, &spec));
+    }
+    // 大玉（転がすと目立つ）
+    populate(
+        world,
+        &generate_particles(
+            0x70A1_0007,
+            &ParticleSpec {
+                count: 60,
+                bounds: ([-20.0, 0.6, -12.0], [20.0, 3.0, 12.0]),
+                speed: (0.0, 0.5),
+                radius: 1.4,
+                mass: 2.0,
+                restitution: 0.5,
+            },
+        ),
+    );
+}
+
+/// 投影ヘルパ: ワールド座標 → egui ポイント座標。
+fn room_project(
+    vp: &glam::Mat4,
+    p: [f32; 3],
+    cw: f32,
+    ch: f32,
+    ppp: f32,
+) -> Option<egui::Pos2> {
+    let clip = vp * Vec4::new(p[0], p[1], p[2], 1.0);
+    if clip.w <= 1e-3 {
+        return None;
+    }
+    let ndc = [clip.x / clip.w, clip.y / clip.w];
+    Some(egui::pos2(
+        (ndc[0] * 0.5 + 0.5) * cw / ppp,
+        (1.0 - (ndc[1] * 0.5 + 0.5)) * ch / ppp,
+    ))
+}
+
+/// 凸包（モノトーンチェーン）。箱の投影多角形を整形するのに使う。
+fn convex_hull(mut pts: Vec<egui::Pos2>) -> Vec<egui::Pos2> {
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    pts.dedup();
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross =
+        |o: &egui::Pos2, a: &egui::Pos2, b: &egui::Pos2| {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        };
+    let mut lower: Vec<egui::Pos2> = Vec::new();
+    for p in &pts {
+        while lower.len() >= 2 && cross(&lower[lower.len() - 2], &lower[lower.len() - 1], p) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(*p);
+    }
+    let mut upper: Vec<egui::Pos2> = Vec::new();
+    for p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(&upper[upper.len() - 2], &upper[upper.len() - 1], p) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(*p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// 家具の箱を 1 つ描く（8 頂点を投影して凸多角形で塗る）。
+fn room_draw_box(
+    painter: &egui::Painter,
+    vp: &glam::Mat4,
+    min: [f64; 3],
+    max: [f64; 3],
+    rgb: [f32; 3],
+    alpha: u8,
+    cw: f32,
+    ch: f32,
+    ppp: f32,
+) {
+    let mut pts = Vec::with_capacity(8);
+    for i in 0..8 {
+        let p = [
+            if i & 1 == 0 { min[0] } else { max[0] },
+            if i & 2 == 0 { min[1] } else { max[1] },
+            if i & 4 == 0 { min[2] } else { max[2] },
+        ];
+        match room_project(vp, [p[0] as f32, p[1] as f32, p[2] as f32], cw, ch, ppp) {
+            Some(q) => pts.push(q),
+            None => return,
+        }
+    }
+    let hull = convex_hull(pts);
+    if hull.len() >= 3 {
+        let fill = egui::Color32::from_rgba_unmultiplied(
+            (rgb[0] * 255.0) as u8,
+            (rgb[1] * 255.0) as u8,
+            (rgb[2] * 255.0) as u8,
+            alpha,
+        );
+        let edge = egui::Color32::from_black_alpha(70);
+        painter.add(egui::Shape::convex_polygon(
+            hull,
+            fill,
+            egui::Stroke::new(1.0, edge),
+        ));
+    }
+}
+
+/// 部屋全体（殻 + 家具）を描く。3D 球の上に重ねるので、奥の家具が手前の
+/// 小物を隠すことがある（側面寄りの視点で最小限になるようカメラを調整）。
+fn room_draw_overlay(painter: &egui::Painter, vp: &glam::Mat4, cw: f32, ch: f32, ppp: f32) {
+    for ((min, max), rgb, alpha) in room_furniture() {
+        if alpha > 0 {
+            room_draw_box(painter, vp, min, max, rgb, alpha, cw, ch, ppp);
+        }
+    }
+}
+
+/// 部屋シーンの演出スクリプト（撮影用・実時間 0.5 倍速）。
+fn room_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
+    let crossed = |at: f64| prev_t < at && t >= at;
+    let lerp = |t0: f64, t1: f64, ax: f64, ay: f64, bx: f64, by: f64| {
+        let u = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        [ax + (bx - ax) * u, ay + (by - ay) * u, 0.0]
+    };
+    // カーソル経路（部屋座標。z は 0 平面）
+    let cursor = if t < 0.3 {
+        [-8.0, 16.0, 0.0]
+    } else if t < 1.3 {
+        lerp(0.3, 1.3, -8.0, 16.0, 2.0, 16.0)
+    } else if t < 1.8 {
+        [-2.0, 12.0, 0.0]
+    } else if t < 2.6 {
+        [-2.0, 12.0, 0.0]
+    } else if t < 3.6 {
+        lerp(2.6, 3.6, -6.0, 4.0, 6.0, 4.0)
+    } else if t < 4.0 {
+        [-5.0, 20.0, 0.0]
+    } else if t < 5.2 {
+        [-5.0, 20.0, 0.0]
+    } else if t < 5.8 {
+        [16.0, 16.0, 0.0]
+    } else if t < 6.8 {
+        lerp(5.8, 6.8, 14.0, 6.0, 0.0, 6.0)
+    } else if t < 7.0 {
+        [0.0, 20.0, 0.0]
+    } else {
+        [5.0, 20.0, 0.0]
+    };
+    let prev = if prev_t < 0.3 {
+        [-8.0, 16.0, 0.0]
+    } else if prev_t < 1.3 {
+        lerp_at(prev_t, 0.3, 1.3, -8.0, 16.0, 2.0, 16.0)
+    } else if prev_t < 2.6 {
+        [-2.0, 12.0, 0.0]
+    } else if prev_t < 3.6 {
+        lerp_at(prev_t, 2.6, 3.6, -6.0, 4.0, 6.0, 4.0)
+    } else if prev_t < 5.2 {
+        [-5.0, 20.0, 0.0]
+    } else if prev_t < 5.8 {
+        [16.0, 16.0, 0.0]
+    } else if prev_t < 6.8 {
+        lerp_at(prev_t, 5.8, 6.8, 14.0, 6.0, 0.0, 6.0)
+    } else {
+        [5.0, 20.0, 0.0]
+    };
+    let cursor_vel = [
+        ((cursor[0] - prev[0]) / dt) as f32,
+        ((cursor[1] - prev[1]) / dt) as f32,
+        0.0,
+    ];
+    let (pour_x, pour) = if crossed(4.0) {
+        (-5.0, 300)
+    } else if crossed(7.0) {
+        (5.0, 300)
+    } else {
+        (0.0, 0)
+    };
+    let (thrust, thrust_point) = if crossed(1.8) {
+        (true, [-2.0, 15.5, 0.0])
+    } else if crossed(5.2) {
+        (true, [19.0, 10.0, 0.0])
+    } else {
+        (false, [0.0; 3])
+    };
+    let mut mode = SbMode::Idle;
+    if thrust {
+        mode = SbMode::Thrust;
+    } else if pour > 0 {
+        mode = SbMode::Pour;
+    } else {
+        let sp = (cursor_vel[0] * cursor_vel[0] + cursor_vel[1] * cursor_vel[1]).sqrt();
+        if sp > 1.5 {
+            mode = SbMode::Push;
+        }
+    }
+    SbCmd {
+        cursor,
+        cursor_vel,
+        pour_x,
+        pour,
+        thrust,
+        thrust_point,
+        mode,
+    }
+}
+
+fn lerp_at(t: f64, t0: f64, t1: f64, ax: f64, ay: f64, bx: f64, by: f64) -> [f64; 3] {
+    let u = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    [ax + (bx - ax) * u, ay + (by - ay) * u, 0.0]
+}
+
+/// 部屋シーン（2ノード）のスナップショット。砂と同じ構造を使う。
+#[derive(Default, Clone)]
+struct RoomSnap {
+    a: Vec<[f32; 3]>,
+    b: Vec<[f32; 3]>,
+    ra: Vec<f32>,
+    rb: Vec<f32>,
+    handoffs: usize,
+    step: usize,
+    sim: f64,
+    mode: &'static str,
+    point: [f32; 3],
+    flash_age: f64,
+    spawned: usize,
+}
+
+fn spawn_room_cluster(
+    tick_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    snap: std::sync::Arc<std::sync::RwLock<RoomSnap>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            let hb = Duration::from_millis(20);
+            let dead = Duration::from_millis(500);
+            let a = Node::start("127.0.0.1:0", vec![], hb, dead).await;
+            let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], hb, dead).await;
+            let start = Instant::now();
+            loop {
+                if a.alive_peers().await.contains(&b.my_id())
+                    && b.alive_peers().await.contains(&a.my_id())
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "mesh timeout");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            const C1: u64 = 1;
+            const C2: u64 = 2;
+            // 部屋の境界（中央 x=0 で 2 ノードに分割）
+            let b1 = Bounds { min: [-25.0, 0.0, -15.0], max: [0.0, 30.0, 15.0] };
+            let b2 = Bounds { min: [0.0, 0.0, -15.0], max: [25.0, 30.0, 15.0] };
+            // 家具は両ノードに登録（静的なので同期不要）
+            let mut w1 = krapition_ecs::World::new();
+            let mut w2 = krapition_ecs::World::new();
+            for world in [&mut w1, &mut w2] {
+                add_room_furniture(world);
+            }
+            // 小物: 左半分（テーブル左・床左・ソファ）と右半分（テーブル右・床右・棚）
+            populate(
+                &mut w1,
+                &generate_particles(
+                    0x70A1_0011,
+                    &ParticleSpec {
+                        count: 80,
+                        bounds: ([-8.0, 14.7, -3.0], [-0.5, 15.8, 3.0]),
+                        speed: (0.0, 0.4),
+                        radius: 0.45,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            populate(
+                &mut w2,
+                &generate_particles(
+                    0x70A1_0012,
+                    &ParticleSpec {
+                        count: 70,
+                        bounds: ([0.5, 14.7, -3.0], [2.0, 15.8, 3.0]),
+                        speed: (0.0, 0.4),
+                        radius: 0.45,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            populate(
+                &mut w2,
+                &generate_particles(
+                    0x70A1_0013,
+                    &ParticleSpec {
+                        count: 240,
+                        bounds: ([17.5, 9.7, -10.0], [22.5, 24.6, -4.0]),
+                        speed: (0.0, 0.3),
+                        radius: 0.4,
+                        mass: 1.0,
+                        restitution: 0.25,
+                    },
+                ),
+            );
+            populate(
+                &mut w1,
+                &generate_particles(
+                    0x70A1_0014,
+                    &ParticleSpec {
+                        count: 400,
+                        bounds: ([-23.0, 0.5, -13.0], [-0.5, 2.5, 13.0]),
+                        speed: (0.0, 0.5),
+                        radius: 0.6,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            populate(
+                &mut w2,
+                &generate_particles(
+                    0x70A1_0015,
+                    &ParticleSpec {
+                        count: 400,
+                        bounds: ([0.5, 0.5, -13.0], [23.0, 2.5, 13.0]),
+                        speed: (0.0, 0.5),
+                        radius: 0.6,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            populate(
+                &mut w1,
+                &generate_particles(
+                    0x70A1_0016,
+                    &ParticleSpec {
+                        count: 140,
+                        bounds: ([-23.0, 5.5, 4.0], [-14.0, 7.0, 12.0]),
+                        speed: (0.0, 0.4),
+                        radius: 0.5,
+                        mass: 1.0,
+                        restitution: 0.3,
+                    },
+                ),
+            );
+            populate(
+                &mut w1,
+                &generate_particles(
+                    0x70A1_0017,
+                    &ParticleSpec {
+                        count: 30,
+                        bounds: ([-20.0, 0.6, -12.0], [-1.0, 3.0, 12.0]),
+                        speed: (0.0, 0.5),
+                        radius: 1.4,
+                        mass: 2.0,
+                        restitution: 0.5,
+                    },
+                ),
+            );
+            populate(
+                &mut w2,
+                &generate_particles(
+                    0x70A1_0018,
+                    &ParticleSpec {
+                        count: 30,
+                        bounds: ([1.0, 0.6, -12.0], [20.0, 3.0, 12.0]),
+                        speed: (0.0, 0.5),
+                        radius: 1.4,
+                        mass: 2.0,
+                        restitution: 0.5,
+                    },
+                ),
+            );
+            a.add_active_chunk(C1, Chunk::new(w1, [0.0, -9.81, 0.0]), 1).await;
+            a.set_bounds(C1, b1).await;
+            b.add_active_chunk(C2, Chunk::new(w2, [0.0, -9.81, 0.0]), 1).await;
+            b.set_bounds(C2, b2).await;
+            a.add_neighbor(C1, Neighbor { chunk: C2, owner: b.my_id(), bounds: b2 }).await;
+            b.add_neighbor(C2, Neighbor { chunk: C1, owner: a.my_id(), bounds: b1 }).await;
+
+            let dt = 1.0 / 60.0;
+            let mut t = 0.0f64;
+            let mut prev_t = 0.0f64;
+            let mut handoffs = 0usize;
+            let mut step = 0usize;
+            let mut spawned = 0usize;
+            let mut last_event_t = -10.0f64;
+            let mut tick_rx = tick_rx;
+            loop {
+                if tick_rx.recv().await.is_none()
+                    || stop.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
+                prev_t = t;
+                t += dt;
+                step += 1;
+                let cmd = room_timeline(t, prev_t, dt);
+                if cmd.pour > 0 {
+                    let (owner, cid) = if cmd.pour_x < 0.0 { (&a, C1) } else { (&b, C2) };
+                    let px = cmd.pour_x;
+                    let n = cmd.pour;
+                    let burst = step as u64;
+                    owner
+                        .with_world_mut(cid, move |w| {
+                            sb_pour(w, px, 26.0, n, 0.55, burst);
+                        })
+                        .await;
+                    spawned += cmd.pour;
+                }
+                if cmd.thrust {
+                    let p = cmd.thrust_point;
+                    let _ = a.with_world_mut(C1, move |w| {
+                        sb_thrust(w, p, 12.0, 45.0);
+                    })
+                    .await;
+                    let _ = b.with_world_mut(C2, move |w| {
+                        sb_thrust(w, p, 12.0, 45.0);
+                    })
+                    .await;
+                }
+                if cmd.pour > 0 || cmd.thrust {
+                    last_event_t = t;
+                }
+                // 物理（両ノード）+ 接触 + 家具衝突 + カーソル + 壁
+                let _ = a.step_chunk_until(C1, t).await;
+                let _ = b.step_chunk_until(C2, t).await;
+                let _ = a.with_world_mut(C1, |w| {
+                    let c = detect_collisions(w, 3.0);
+                    resolve_contacts(w, &c);
+                    let _ = w.collide_static_boxes();
+                })
+                .await;
+                let _ = b.with_world_mut(C2, |w| {
+                    let c = detect_collisions(w, 3.0);
+                    resolve_contacts(w, &c);
+                    let _ = w.collide_static_boxes();
+                })
+                .await;
+                let sb = Sandbox { point: cmd.cursor, vel: cmd.cursor_vel, radius: 2.5 };
+                let _ = a
+                    .with_world_mut(C1, move |w| {
+                        sb.interact(w, 0.2);
+                        let _ = w.confine_box([-25.0, 0.0, -15.0], [25.0, 30.0, 15.0], 0.1, 0.05);
+                    })
+                    .await;
+                let _ = b
+                    .with_world_mut(C2, move |w| {
+                        sb.interact(w, 0.2);
+                        let _ = w.confine_box([-25.0, 0.0, -15.0], [25.0, 30.0, 15.0], 0.1, 0.05);
+                    })
+                    .await;
+                if let Ok(rep) = a.sync_round(C1, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                if let Ok(rep) = b.sync_round(C2, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                let mut s = RoomSnap {
+                    handoffs,
+                    step,
+                    sim: t,
+                    mode: cmd.mode.name(),
+                    point: [cmd.cursor[0] as f32, cmd.cursor[1] as f32, cmd.cursor[2] as f32],
+                    flash_age: t - last_event_t,
+                    spawned,
+                    ..Default::default()
+                };
+                if let Some(w) = a.clone_world(C1).await {
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    let rad = w.col_radius();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.a.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.ra.push(rad[i]);
+                        }
+                    }
+                }
+                if let Some(w) = b.clone_world(C2).await {
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    let rad = w.col_radius();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.b.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.rb.push(rad[i]);
+                        }
+                    }
+                }
+                *snap.write().unwrap() = s;
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+        });
+    })
+}
+
+/// 部屋の小物をオーナー色 + 実半径でインスタンス化する。
+fn pack_room_instances(
+    a: &[([f32; 3], f32)],
+    b: &[([f32; 3], f32)],
+    camera: &Camera,
+    glow: bool,
+) -> Vec<Instance> {
+    let frustum = Frustum::from_view_proj(camera.view_proj());
+    let eye = camera.eye;
+    let mut items: Vec<Instance> = Vec::with_capacity(a.len() + b.len());
+    let mut push = |pts: &[([f32; 3], f32)], owner_a: bool, items: &mut Vec<Instance>| {
+        let col: [f32; 3] = if owner_a { [1.0, 0.55, 0.2] } else { [0.3, 0.8, 1.0] };
+        for (p, r) in pts {
+            let c = Vec3::new(p[0], p[1], p[2]);
+            if !frustum.sphere_visible(c, *r) {
+                continue;
+            }
+            items.push(Instance {
+                pos: [c.x, c.y, c.z],
+                scale: *r,
+                color: col,
+                _pad: 0.0,
+            });
+        }
+    };
+    push(a, true, &mut items);
+    push(b, false, &mut items);
+    // 手前から順に描くため距離でソート
+    items.sort_by(|x, y| {
+        let dx = x.pos[0] - eye.x;
+        let dy = x.pos[1] - eye.y;
+        let dz = x.pos[2] - eye.z;
+        let da = dx * dx + dy * dy + dz * dz;
+        let ex = y.pos[0] - eye.x;
+        let ey = y.pos[1] - eye.y;
+        let ez = y.pos[2] - eye.z;
+        let db = ex * ex + ey * ey + ez * ez;
+        da.total_cmp(&db)
+    });
+    let mut out = items;
+    if glow {
+        for inst in out.iter_mut() {
+            inst.color = [inst.color[0] * 0.42, inst.color[1] * 0.42, inst.color[2] * 0.42];
+        }
+    }
+    out
+}
+
+/// 画面なし部屋シーン撮影: KRAPITION_CAPTURE=<dir> + KRAPITION_ROOM=1。
+fn run_capture_room(dir: &str, frames: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
+    let (cw, ch) = std::env::var("KRAPITION_CAPTURE_SIZE")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split('x');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .unwrap_or((1280u32, 720u32));
+    let (cwf, chf) = (cw as f32, ch as f32);
+    let ppp = cwf / 1280.0;
+    std::fs::create_dir_all(dir)?;
+    pollster::block_on(async move {
+        let mut r = OffscreenRenderer::new(cw, ch).await.expect("offscreen renderer");
+        let egui_ctx = Renderer::egui_context();
+        let mut camera = Camera {
+            eye: Vec3::new(0.0, 34.0, 80.0),
+            target: Vec3::new(0.0, 10.0, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 0.85,
+            aspect: cw as f32 / ch as f32,
+            near: 0.1,
+            far: 1200.0,
+        };
+        let snap = std::sync::Arc::new(std::sync::RwLock::new(RoomSnap::default()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tick_tx, tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let handle = spawn_room_cluster(tick_rx, snap.clone(), stop.clone());
+        let cap = std::fs::File::create(format!("{dir}/capture.bgra"))?;
+        let mut file = std::io::BufWriter::new(cap);
+        let mut frames_done = 0u64;
+        let mut sim_time = 0f64;
+        let start = Instant::now();
+        while frames_done < frames as u64 {
+            let target = start + Duration::from_secs_f64(frames_done as f64 / 30.0);
+            let now = Instant::now();
+            if now < target {
+                std::thread::sleep(target - now);
+            }
+            sim_time += 1.0 / 30.0;
+            let _ = tick_tx.send(());
+            let (sa, sb_pos, ra, rb, handoffs, sim, mode_name, point, flash_age, spawned) = {
+                let s = snap.read().unwrap();
+                (
+                    s.a.clone(),
+                    s.b.clone(),
+                    s.ra.clone(),
+                    s.rb.clone(),
+                    s.handoffs,
+                    s.sim,
+                    s.mode,
+                    s.point,
+                    s.flash_age,
+                    s.spawned,
+                )
+            };
+            let pts_a: Vec<([f32; 3], f32)> =
+                sa.iter().zip(ra.iter()).map(|(p, r)| (*p, *r)).collect();
+            let pts_b: Vec<([f32; 3], f32)> =
+                sb_pos.iter().zip(rb.iter()).map(|(p, r)| (*p, *r)).collect();
+            let instances = pack_room_instances(&pts_a, &pts_b, &camera, glow);
+            let vp = camera.view_proj();
+            let fwd = (camera.target - camera.eye).normalize();
+            let right = fwd.cross(camera.up).normalize();
+            let up = right.cross(fwd).normalize();
+            let cols = vp.to_cols_array_2d();
+            let total = sa.len() + sb_pos.len();
+            let gpu_v = r.adapter_name().to_string();
+            let ball = room_project(&vp, point, cwf, chf, ppp).map(|q| (q.x, q.y));
+            let mode_c = SbMode::by_name(mode_name);
+            let flash = if flash_age < 0.45 && flash_age >= 0.0 {
+                Some((8.0 + flash_age * 40.0, mode_c.color()))
+            } else {
+                None
+            };
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(cw as f32, ch as f32),
+                )),
+                time: Some(sim_time),
+                ..Default::default()
+            };
+            let full_output = egui_ctx.run(raw_input, |ctx| {
+                // 家具（静的箱）は背景レイヤに描く（HUD より下）
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("room"),
+                ));
+                room_draw_overlay(&painter, &vp, cwf, chf, ppp);
+                egui::Window::new("Room — 2 nodes").show(ctx, |ui| {
+                    ui.label(format!("items: {total} (+{spawned} spawned)"));
+                    ui.label(format!("handoffs: {handoffs}"));
+                    ui.label(format!("sim time: {sim:.2}s"));
+                    ui.label(format!("mode: {mode_name}"));
+                    ui.label(format!("GPU: {gpu_v}"));
+                    ui.separator();
+                    ui.label("色 = 所有ノード (A=橙 / B=青)");
+                    ui.label("家具 = 静的箱（テーブル・棚・ソファ・木箱）");
+                });
+                if let Some((cx, cy)) = ball {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("room_ball"),
+                    ));
+                    let _ = (cx, cy);
+                    painter.circle_filled(egui::pos2(cx, cy), 6.0, mode_c.color());
+                }
+                if let Some((fr, fc)) = flash {
+                    if let Some((cx, cy)) = ball {
+                        let painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("room_flash"),
+                        ));
+                        painter.circle_stroke(
+                            egui::pos2(cx, cy),
+                            fr as f32,
+                            egui::Stroke::new(2.0, fc),
+                        );
+                    }
                 }
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
