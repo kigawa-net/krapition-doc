@@ -148,6 +148,40 @@ mod tests {
     use super::*;
     use crate::messages::{HeartbeatPayload, PeerHint};
 
+    /// Regression: `World` once carried `#[serde(skip_serializing_if)]` on
+    /// its trailing fields. postcard is not self-describing, so a skipped
+    /// trailing field leaves the decoder with no end-of-struct marker and
+    /// `SnapshotData` failed with `DeserializeUnexpectedEnd` — the receiving
+    /// node dropped the connection and the standby could never resync.
+    #[test]
+    fn snapshot_payload_roundtrips_with_empty_world() {
+        let src = [3u8; 32];
+        let world = krapition_physics::krapition_ecs::World::new();
+        let payload = SnapshotDataPayload {
+            chunk: 7,
+            snapshot: krapition_physics::Snapshot {
+                time: 2.6,
+                seq: 2600,
+                world,
+                gravity: [0.0, -9.81, 0.0],
+            },
+        };
+        let raw = postcard::to_allocvec(&payload).expect("serialize");
+        let back: SnapshotDataPayload =
+            postcard::from_bytes(&raw).expect("deserialize must not hit end of buffer");
+        assert_eq!(back.chunk, 7);
+        assert_eq!(back.snapshot.seq, 2600);
+
+        // Same through a full frame.
+        let m = Message::SnapshotData {
+            source: src,
+            epoch: 1,
+            payload: Box::new(payload),
+        };
+        let frame = encode_frame(src, 1, 2600, &m).expect("encode");
+        decode_frame(&frame[4..]).expect("frame decode");
+    }
+
     #[test]
     fn frame_roundtrip_all_types() {
         let src = [9u8; 32];

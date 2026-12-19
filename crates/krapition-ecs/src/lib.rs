@@ -61,12 +61,17 @@ pub struct World {
     radius: Vec<f32>,
     alive: Vec<bool>,
     /// 静的な箱（部屋の壁・家具・棚など）。ゲーム側が登録し、衝突だけを行う。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // NOTE: no `skip_serializing_if` here (or on `bonds`). postcard is not
+    // self-describing: a skipped trailing field leaves the decoder without an
+    // end-of-struct marker and it fails with `DeserializeUnexpectedEnd`,
+    // breaking every SnapshotData on the wire. See the regression test in
+    // krapition-protocol (`snapshot_payload_roundtrips_with_empty_world`).
+    #[serde(default)]
     static_boxes: Vec<StaticBox>,
     /// 距離拘束（ボンド）。球の集まりで好きな形の塊（ジェリー）を作る。
     /// (id_a, id_b, rest_length)。**EntityId 基準**にすることで、handoff による
     /// despawn（swap_remove でスロットが詰まる）や領域移動があっても追従できる。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     bonds: Vec<(EntityId, EntityId, f32)>,
 }
 
