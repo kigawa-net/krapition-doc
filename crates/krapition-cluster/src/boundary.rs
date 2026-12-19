@@ -123,6 +123,17 @@ impl Node {
         chunk_id: ChunkId,
         margin: f64,
     ) -> Result<SyncReport, crate::node::NodeError> {
+        let t0 = std::time::Instant::now();
+        let r = self.sync_round_inner(chunk_id, margin).await;
+        self.add_chunk_work(chunk_id, t0);
+        r
+    }
+
+    async fn sync_round_inner(
+        &self,
+        chunk_id: ChunkId,
+        margin: f64,
+    ) -> Result<SyncReport, crate::node::NodeError> {
         // Snapshot the world read-only data we need, then work lock-free.
         let (ghosts, time, neighbors) = {
             let roles = self.roles.lock().await;

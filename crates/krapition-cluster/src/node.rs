@@ -16,7 +16,7 @@ use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -136,6 +136,10 @@ pub struct Node {
     msg_recv: Mutex<[u64; MsgType::COUNT]>,
     tls_failures: Mutex<TlsFailures>,
     role_events: Mutex<RoleEvents>,
+    /// チャンクごとの累計作業時間（ns）。step / with_world_mut / sync_round の
+    /// 実行時間を積算し、take_chunk_loads() で負荷サンプルとして取り出す。
+    /// std::Mutex（await 中は持たない短いロック）。
+    pub(crate) work: std::sync::Mutex<HashMap<ChunkId, u64>>,
     /// Optional append-only audit sink (security-v0.2 §3); set at runtime.
     audit: Mutex<Option<crate::audit::AuditLog>>,
     /// In-flight RTT probes: `(peer, nonce) -> sent_at` (wide-area.md §4-1).
@@ -233,6 +237,7 @@ impl Node {
             msg_recv: Mutex::new([0; MsgType::COUNT]),
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
+            work: std::sync::Mutex::new(HashMap::new()),
             audit: Mutex::new(None),
             pending_pings: Mutex::new(HashMap::new()),
             probe_nonce: std::sync::atomic::AtomicU64::new(1),
@@ -404,6 +409,7 @@ impl Node {
 
     /// Advance an active chunk's simulation time (test/simulation driver).
     pub async fn step_chunk_until(&self, chunk_id: ChunkId, t: f64) -> Result<(), NodeError> {
+        let t0 = Instant::now();
         // Read the snapshot cadence point first so the roles lock is never
         // held while awaiting the cache lock (lock order: cache, then roles).
         let cached_seq = self
@@ -438,6 +444,7 @@ impl Node {
         if let Some(s) = snap {
             self.snap_cache.lock().await.insert(chunk_id, s);
         }
+        self.add_chunk_work(chunk_id, t0);
         result
     }
 
@@ -459,11 +466,47 @@ impl Node {
         chunk_id: ChunkId,
         f: impl FnOnce(&mut World) -> R,
     ) -> Option<R> {
-        let mut roles = self.roles.lock().await;
-        match roles.get_mut(&chunk_id) {
-            Some(Role::Active { chunk, .. }) => Some(f(chunk.world_mut())),
-            _ => None,
-        }
+        let t0 = Instant::now();
+        let out = {
+            let mut roles = self.roles.lock().await;
+            match roles.get_mut(&chunk_id) {
+                Some(Role::Active { chunk, .. }) => Some(f(chunk.world_mut())),
+                _ => None,
+            }
+        };
+        self.add_chunk_work(chunk_id, t0);
+        out
+    }
+
+    /// 負荷会計: この呼び出しに掛かった時間をチャンクへ積算する。
+    /// std::Mutex の短いロック（await はしない）。
+    pub(crate) fn add_chunk_work(&self, chunk_id: ChunkId, t0: Instant) {
+        let ns = t0.elapsed().as_nanos() as u64;
+        let mut map = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(chunk_id).or_insert(0) += ns;
+    }
+
+    /// チャンクごとの負荷スナップショットを取得して会計をリセットする。
+    /// 返るのはこのノードがロールを持つチャンクの (chunk, work_ns, entities)。
+    /// work_ns は前回の呼び出しからの増分（step / 物理 / 同期に掛かった実時間）、
+    /// entities は生存エンティティ数。所有権が移ったチャンクは新しい所有者が報告する。
+    pub async fn take_chunk_loads(&self) -> Vec<(ChunkId, u64, usize)> {
+        let mut work = std::mem::take(&mut *self.work.lock().unwrap_or_else(|e| e.into_inner()));
+        let roles = self.roles.lock().await;
+        let mut out: Vec<(ChunkId, u64, usize)> = roles
+            .iter()
+            .map(|(id, r)| {
+                let entities = match r {
+                    Role::Active { chunk, .. } | Role::Standby { chunk, .. } => {
+                        chunk.world().alive_count()
+                    }
+                    Role::Frozen { snapshot, .. } => snapshot.world.alive_count(),
+                };
+                (*id, work.remove(id).unwrap_or(0), entities)
+            })
+            .collect();
+        out.sort_by_key(|x| x.0);
+        out
     }
 
     pub async fn acked_seq(&self, chunk_id: ChunkId, peer: NodeId) -> u64 {
@@ -1787,6 +1830,44 @@ mod tests {
         assert!(ev.partitions_observed >= 1);
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chunk_load_accounting() {
+        let n = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let mut w = krapition_physics::krapition_ecs::World::new();
+        w.spawn(
+            EntityId(1),
+            Transform {
+                position: [5.0, 10.0, 5.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            Velocity {
+                linear: [0.0; 3],
+                angular: [0.0; 3],
+            },
+            RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.3,
+                restitution: 0.3,
+            },
+            0.5,
+        )
+        .unwrap();
+        n.add_active_chunk(1, Chunk::new(w, [0.0, -9.81, 0.0]), 1)
+            .await;
+        n.step_chunk_until(1, 0.5).await.unwrap();
+        n.with_world_mut(1, |w| w.alive_count()).await;
+        let loads = n.take_chunk_loads().await;
+        assert_eq!(loads.len(), 1, "only owned chunks are reported");
+        assert_eq!(loads[0].0, 1);
+        assert!(loads[0].1 > 0, "work_ns must record step/world time");
+        assert_eq!(loads[0].2, 1, "entities = alive count");
+        // take は会計をリセットする（entities は残る）
+        let again = n.take_chunk_loads().await;
+        assert_eq!(again[0].1, 0, "work resets after take");
+        assert_eq!(again[0].2, 1);
+        n.shutdown().await;
     }
 
     #[tokio::test]

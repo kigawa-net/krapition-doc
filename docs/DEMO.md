@@ -57,6 +57,28 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_CAPTURE_FRAMES=n` | 撮影フレーム数 |
 | `KRAPITION_CAPTURE_SIZE=WxH` | 撮影解像度 |
 | `KRAPITION_SANDBOX_AUTOTEST=1` | サンドボックスの操作を自動再生（回帰用） |
+| `KRAPITION_BALANCE=1` | 負荷均衡デモ（3チャンク/2ノード・撮影専用） |
+
+### 負荷均衡デモ（担当変更の実演）
+
+1 ノードが複数チャンクを担当した状態から、**実測負荷**の不均衡を検出して
+`Node::migrate_chunk_to` で担当を移すデモ（3 チャンク / 2 ノード、撮影専用）。
+
+```bash
+KRAPITION_BALANCE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=540 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+```
+
+- チャンクは x 方向の帯（C1[0,60] / C2[60,120] / C3[120,180]）。初期所有は A=C1+C2、B=C3
+- ホットスポットは 1.5〜5.5s が C2、8.5〜14.5s が C3。粒子を寄せることでそのチャンクの
+  接触解法が増え、`step_chunk_until` / `with_world_mut` / `sync_round` の実時間（=`Node::take_chunk_loads`）が上がる
+- `krapition_cluster::rebalance::decide` が最熱ノードの全候補を評価し、移譲後の不均衡度
+  （最熱÷最冷）が **5% 以上改善する場合だけ**移譲する。均一な負荷では改善しないため
+  ピングポングしない
+- 移譲後はアプリ側が topology から隣接（owner）を張り直す
+- HUD: チャンクごとの実測負荷バー / 不均衡度と移譲閾値 / 状態 / 直近の移譲
+- 移譲閾値は 2.4。3 チャンクを 2 ノードに割ると 2v1 になり、均一な負荷でも比が約 2.0
+  になるため、閾値は 2.0 を上回らせている（ホット時は最熱チャンクが基準の 1.5 倍超になる）
 
 ## 3. テスト・計測
 

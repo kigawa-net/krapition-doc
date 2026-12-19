@@ -25,6 +25,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+mod balance;
 mod weapon;
 
 const ENTITY_COUNT: usize = 20_000;
@@ -1305,6 +1306,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false) {
         return run_capture_room(&dir, frames);
+    }
+    if std::env::var("KRAPITION_BALANCE").map(|v| v == "1").unwrap_or(false) {
+        return balance::run_capture_balance(&dir, frames);
     }
     let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);

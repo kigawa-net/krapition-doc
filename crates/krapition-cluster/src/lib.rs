@@ -16,6 +16,7 @@ mod chaos;
 pub mod boundary;
 pub mod membership;
 pub mod node;
+pub mod rebalance;
 pub mod node_id;
 pub mod tls;
 pub mod transport;
