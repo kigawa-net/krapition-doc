@@ -35,10 +35,17 @@
   タイムアウトに埋もれる。一方で有効化にはチケット暗号鍵という
   新たなメモリ内秘密の管理が要り、再起動をまたぐ保持には
   persistent secret が要る。0-RTT はリプレイリスクのため対象外
-- 未実装（将来）:
-  - 失効（CRL/OCSP）。CA 差し替え＝全ノード再発行が現行の失効手段
-  - SAN 運用ルール（leaf は dial 可能アドレスと一致させること。
-    検証は `check_san_coverage` で行う。ロールアウト時の CI ゲート化は将来）
+- 失効: `TlsConfig.crls`（DER CRL）で検証。`server_config` は
+  `WebPkiClientVerifier::with_crls`、`client_config` は
+  `WebPkiServerVerifier::builder_with_provider().with_crls` を使い、
+  **両方向**で peer 証明書の serial を CRL と照合する（空なら従来どおり
+  非検査）。`load_from_files_with_crls` で CRL ファイルを読込。
+  CA は `KeyUsagePurpose::CrlSign` 必須（rcgen が CRL 署名を拒否するため）。
+  失効 leaf の拒否・未失効の受理を相互方向でテスト。
+  CRL の再発行・配布は運用（CA キーで CRL を署名して配り直す）。
+  OCSP は未対応（CRL で代替。低頻度の失効なら十分）
+- SAN 運用ルール（leaf は dial 可能アドレスと一致させること。
+  検証は `check_san_coverage` で行う。ロールアウト時の CI ゲート化は将来）
 
 ## 2. 鍵管理
 
@@ -132,7 +139,9 @@
 ## 6. 残課題チェックリスト
 
 - [x] handshake 失敗カウンタ（`TlsFailures`、PHASE-AUDIT。失敗内訳の分類は将来）
-- [ ] 失効手段（CRL/OCSP または CA ローテーション手順）
+- [x] 失効手段（CRL: `TlsConfig.crls` で両方向検証、
+  `load_from_files_with_crls`。PHASE-CRL。OCSP は未対応・CRL で代替。
+  CRL の再発行配布は運用）
 - [x] 本番 SAN 運用ルールと検証ヘルパー（`check_san_coverage`、完全一致＋
   DNS 大文字小文字無視。PHASE-SAN。CI ゲート化は将来）
 - [ ] leaf ローテーションの無停止手順と epoch との整合

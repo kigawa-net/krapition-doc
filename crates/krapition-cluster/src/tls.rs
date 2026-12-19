@@ -16,6 +16,10 @@ pub struct TlsConfig {
     pub cert_der: Vec<u8>,
     /// This node's private key (PKCS#8 DER).
     pub key_der: Vec<u8>,
+    /// Certificate revocation lists (DER), verified by both sides against
+    /// peer certificates (security-v0.2 §2 revocation). Empty = no
+    /// revocation checking (matches the historical behavior).
+    pub crls: Vec<Vec<u8>>,
 }
 
 /// Generate a cluster CA (self-signed, CA:true).
@@ -27,6 +31,8 @@ pub fn generate_cluster_ca() -> Result<(rcgen::Certificate, rcgen::KeyPair), rcg
     params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
         KeyUsagePurpose::DigitalSignature,
+        // Required to issue CRLs (rcgen rejects CRL signing otherwise).
+        KeyUsagePurpose::CrlSign,
     ];
     let key = rcgen::KeyPair::generate()?;
     let cert = params.self_signed(&key)?;
@@ -66,14 +72,18 @@ fn root_store(ca_der: &[u8]) -> Result<rustls::RootCertStore, rustls::Error> {
     Ok(roots)
 }
 
-fn ensure_provider() {
+/// Returns the process-wide ring provider (installing it once).
+fn ensure_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use std::sync::OnceLock;
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let _ = provider.install_default();
-    });
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let _ = provider.clone().install_default();
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 pub fn server_config(cfg: &TlsConfig) -> Result<rustls::ServerConfig, rustls::Error> {
@@ -81,7 +91,11 @@ pub fn server_config(cfg: &TlsConfig) -> Result<rustls::ServerConfig, rustls::Er
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::WebPkiClientVerifier;
     let roots = root_store(&cfg.ca_der)?;
-    let verifier = WebPkiClientVerifier::builder(roots.into())
+    let mut verifier = WebPkiClientVerifier::builder(roots.into());
+    if !cfg.crls.is_empty() {
+        verifier = verifier.with_crls(crl_derivs(&cfg.crls));
+    }
+    let verifier = verifier
         .build()
         .map_err(|e| rustls::Error::General(format!("client verifier: {e:?}")))?;
     let certs = vec![CertificateDer::from(cfg.cert_der.clone())];
@@ -91,15 +105,32 @@ pub fn server_config(cfg: &TlsConfig) -> Result<rustls::ServerConfig, rustls::Er
         .with_single_cert(certs, key)
 }
 
+fn crl_derivs(crls: &[Vec<u8>]) -> Vec<rustls::pki_types::CertificateRevocationListDer<'static>> {
+    crls.iter()
+        .map(|b| rustls::pki_types::CertificateRevocationListDer::from(b.clone()))
+        .collect()
+}
+
 pub fn client_config(cfg: &TlsConfig) -> Result<rustls::ClientConfig, rustls::Error> {
     ensure_provider();
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let roots = root_store(&cfg.ca_der)?;
     let certs = vec![CertificateDer::from(cfg.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cfg.key_der.clone()));
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
+    let builder = if cfg.crls.is_empty() {
+        rustls::ClientConfig::builder().with_root_certificates(roots)
+    } else {
+        let provider = ensure_provider();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots.into(),
+            provider,
+        )
+        .with_crls(crl_derivs(&cfg.crls))
+        .build()
+        .map_err(|e| rustls::Error::General(format!("server verifier: {e:?}")))?;
+        rustls::ClientConfig::builder().with_webpki_verifier(verifier)
+    };
+    builder.with_client_auth_cert(certs, key)
 }
 
 /// Server name used on loopback dials (matches the leaf SANs).
@@ -191,7 +222,27 @@ impl TlsConfig {
             ca_der,
             cert_der,
             key_der,
+            crls: vec![],
         };
+        server_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
+        client_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
+        Ok(cfg)
+    }
+
+    /// [`TlsConfig::load_from_files`] plus DER CRLs to check peer
+    /// certificates against (security-v0.2 §2 revocation). Both config
+    /// directions validate revocation when this is non-empty.
+    pub fn load_from_files_with_crls<P: AsRef<std::path::Path>>(
+        ca_path: impl AsRef<std::path::Path>,
+        cert_path: impl AsRef<std::path::Path>,
+        key_path: impl AsRef<std::path::Path>,
+        crl_paths: &[P],
+    ) -> Result<Self, LoadError> {
+        let mut cfg = Self::load_from_files(ca_path, cert_path, key_path)?;
+        for p in crl_paths {
+            cfg.crls.push(std::fs::read(p.as_ref()).map_err(LoadError::Io)?);
+        }
+        // Fail fast on unparsable CRLs rather than at first handshake.
         server_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
         client_config(&cfg).map_err(|e| LoadError::InvalidIdentity(format!("{e:?}")))?;
         Ok(cfg)
@@ -383,6 +434,7 @@ mod tests {
             ca_der,
             cert_der,
             key_der,
+            crls: vec![],
         };
         server_config(&cfg).unwrap();
         client_config(&cfg).unwrap();
@@ -485,11 +537,13 @@ mod tests {
             ca_der: ca_der.clone(),
             cert_der: s_cert,
             key_der: s_key,
+            crls: vec![],
         };
         let client_cfg = TlsConfig {
             ca_der,
             cert_der: c_cert,
             key_der: c_key,
+            crls: vec![],
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -526,6 +580,7 @@ mod tests {
             ca_der: ca_der(&ca_cert),
             cert_der: s_cert,
             key_der: s_key,
+            crls: vec![],
         };
         // Attacker mints their own CA + leaf.
         let (evil_ca, evil_key) = generate_cluster_ca().unwrap();
@@ -534,6 +589,7 @@ mod tests {
             ca_der: ca_der(&evil_ca),
             cert_der: e_cert,
             key_der: e_key,
+            crls: vec![],
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -581,6 +637,152 @@ mod tests {
             leaf.der().to_vec(),
             key.serialize_der(),
         )
+    }
+
+    /// Issue a CRL revoking `serial` (test helper; CA must have CrlSign).
+    fn make_crl(
+        ca_cert: &rcgen::Certificate,
+        ca_key: &rcgen::KeyPair,
+        serial: &[u8],
+    ) -> Vec<u8> {
+        use rcgen::{
+            CertificateRevocationListParams, KeyIdMethod, RevocationReason, RevokedCertParams,
+            SerialNumber, date_time_ymd,
+        };
+        let params = CertificateRevocationListParams {
+            this_update: date_time_ymd(2026, 1, 1),
+            next_update: date_time_ymd(2035, 1, 1),
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: vec![RevokedCertParams {
+                serial_number: SerialNumber::from_slice(serial),
+                revocation_time: date_time_ymd(2026, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+        params
+            .signed_by(ca_cert, ca_key)
+            .expect("crl signs")
+            .der()
+            .to_vec()
+    }
+
+    /// Raw DER serial bytes (leaf serials are 20-byte random values and do
+    /// not fit in a u64; rcgen normalizes to minimal DER on write).
+    fn leaf_serial(cert_der: &[u8]) -> Vec<u8> {
+        let (_, cert) = x509_parser::parse_x509_certificate(cert_der).unwrap();
+        cert.raw_serial().to_vec()
+    }
+
+    /// Run one TLS handshake with the given server/client configs.
+    async fn handshake_once(
+        server_cfg: TlsConfig,
+        client_cfg: TlsConfig,
+    ) -> bool {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor =
+                tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&server_cfg).unwrap()));
+            acceptor.accept(stream).await.is_ok()
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(client_config(&client_cfg).unwrap()));
+        let client_res = connector.connect(loopback_server_name(), stream).await;
+        let client_ok = client_res.as_ref().map(|_| true).unwrap_or_else(|e| {
+            eprintln!("client handshake error: {e:?}");
+            false
+        });
+        let server_ok = server.await.unwrap();
+        if !server_ok {
+            eprintln!("server handshake failed (accept err)");
+        }
+        client_ok && server_ok
+    }
+
+    /// A revoked client certificate must fail the handshake even though it
+    /// chains to the trusted CA (this is what CRL checking buys us).
+    #[tokio::test]
+    async fn revoked_client_cert_is_rejected() {
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let ca_der = ca_der(&ca_cert);
+        let (s_cert, s_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let (c_cert, c_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let crl = make_crl(&ca_cert, &ca_key, &leaf_serial(&c_cert));
+        let server_cfg = TlsConfig {
+            ca_der: ca_der.clone(),
+            cert_der: s_cert,
+            key_der: s_key,
+            crls: vec![crl],
+        };
+        let client_cfg = TlsConfig {
+            ca_der,
+            cert_der: c_cert,
+            key_der: c_key,
+            crls: vec![],
+        };
+        assert!(
+            !handshake_once(server_cfg, client_cfg).await,
+            "revoked client cert must be rejected"
+        );
+    }
+
+    /// The same CRL configured but a non-revoked serial: handshake passes.
+    #[tokio::test]
+    async fn unrevoked_cert_passes_with_crl_configured() {
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let ca_der = ca_der(&ca_cert);
+        let (s_cert, s_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let (c_cert, c_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        // Revoke a serial nobody presents.
+        let crl = make_crl(&ca_cert, &ca_key, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        let server_cfg = TlsConfig {
+            ca_der: ca_der.clone(),
+            cert_der: s_cert,
+            key_der: s_key,
+            crls: vec![crl.clone()],
+        };
+        let client_cfg = TlsConfig {
+            ca_der,
+            cert_der: c_cert,
+            key_der: c_key,
+            crls: vec![crl],
+        };
+        assert!(
+            handshake_once(server_cfg, client_cfg).await,
+            "unrevoked certs must pass with CRLs configured"
+        );
+    }
+
+    /// A revoked server certificate must fail the client's verification.
+    #[tokio::test]
+    async fn revoked_server_cert_is_rejected_by_client() {
+        let (ca_cert, ca_key) = generate_cluster_ca().unwrap();
+        let ca_der = ca_der(&ca_cert);
+        let (s_cert, s_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let (c_cert, c_key) = issue_node_cert(&ca_cert, &ca_key).unwrap();
+        let crl = make_crl(&ca_cert, &ca_key, &leaf_serial(&s_cert));
+        let server_cfg = TlsConfig {
+            ca_der: ca_der.clone(),
+            cert_der: s_cert,
+            key_der: s_key,
+            crls: vec![],
+        };
+        let client_cfg = TlsConfig {
+            ca_der,
+            cert_der: c_cert,
+            key_der: c_key,
+            crls: vec![crl],
+        };
+        assert!(
+            !handshake_once(server_cfg, client_cfg).await,
+            "revoked server cert must be rejected by the client"
+        );
     }
 
     #[cfg(unix)]
@@ -668,6 +870,7 @@ mod tests {
             ca_der,
             cert_der,
             key_der,
+            crls: vec![],
         };
         let st = cfg.expiry_status().unwrap();
         assert_eq!(st.len(), 2);
@@ -688,6 +891,7 @@ mod tests {
             ca_der,
             cert_der,
             key_der,
+            crls: vec![],
         };
         let st = cfg.expiry_status().unwrap();
         let leaf = st.iter().find(|s| s.which == "leaf").unwrap();
@@ -703,6 +907,7 @@ mod tests {
             ca_der: b"not a cert".to_vec(),
             cert_der: vec![],
             key_der: vec![],
+            crls: vec![],
         };
         match cfg.expiry_status() {
             Err(LoadError::InvalidIdentity(_)) => {}
@@ -770,11 +975,13 @@ mod tests {
             ca_der: ca_der.clone(),
             cert_der: s_cert,
             key_der: s_key,
+            crls: vec![],
         };
         let client_cfg = TlsConfig {
             ca_der,
             cert_der: c_cert,
             key_der: c_key,
+            crls: vec![],
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

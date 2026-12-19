@@ -1683,11 +1683,13 @@ mod tests {
                 ca_der: ca_der.clone(),
                 cert_der: c1,
                 key_der: k1,
+                crls: vec![],
             },
             crate::tls::TlsConfig {
                 ca_der,
                 cert_der: c2,
                 key_der: k2,
+                crls: vec![],
             },
         )
     }
@@ -1767,6 +1769,7 @@ mod tests {
             ca_der: crate::tls::ca_der(&evil_ca),
             cert_der: ec,
             key_der: ek,
+            crls: vec![],
         };
         let a = Node::start_tls("127.0.0.1:0", vec![], HB, DEAD, ta)
             .await
