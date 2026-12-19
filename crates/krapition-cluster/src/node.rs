@@ -138,6 +138,10 @@ pub struct Node {
     role_events: Mutex<RoleEvents>,
     /// Optional append-only audit sink (security-v0.2 §3); set at runtime.
     audit: Mutex<Option<crate::audit::AuditLog>>,
+    /// Test-only link impairment (delay + stall), `chaos.rs`. Absent from
+    /// production builds so the frame pump costs nothing there.
+    #[cfg(test)]
+    chaos: std::sync::Arc<crate::chaos::LinkChaos>,
 }
 
 /// TLS handshake failure counters (security-v0.2 §3 audit hook).
@@ -225,6 +229,8 @@ impl Node {
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
             audit: Mutex::new(None),
+            #[cfg(test)]
+            chaos: crate::chaos::LinkChaos::new(),
         });
         // Single dispatcher: connection pumps forward decoded messages here,
         // so handler futures never nest inside transport futures (no cycles).
@@ -745,8 +751,12 @@ impl Node {
         }
         let inbox = self.inbox_tx.clone();
         let _ = inbox.send((peer, first));
+        #[cfg(test)]
+        let chaos_w = self.chaos.clone();
         let write_task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
+                #[cfg(test)]
+                chaos_w.gate_send().await;
                 if writer.write_all(&frame).await.is_err() {
                     break;
                 }
@@ -758,6 +768,8 @@ impl Node {
                 if me2.is_shut_down() {
                     break;
                 }
+                #[cfg(test)]
+                me2.chaos.gate_recv().await;
                 match read_message(&mut reader).await {
                     Ok(msg) => {
                         if inbox.send((peer, msg)).is_err() {
@@ -1052,6 +1064,20 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// Ownership/liveness events (audit hook, security-v0.2 §3).
     pub async fn role_event_stats(&self) -> RoleEvents {
         *self.role_events.lock().await
+    }
+
+    /// Test-only: one-way delay added to every frame this node sends
+    /// (`chaos.rs`). RTT seen by the peer is the sum of both nodes' delays.
+    #[cfg(test)]
+    pub fn set_link_delay(&self, delay: Duration) {
+        self.chaos.set_delay(delay);
+    }
+
+    /// Test-only: freeze both directions of this node's links for `period`
+    /// (a WAN-style outage/spike). Recovers on its own.
+    #[cfg(test)]
+    pub fn stall_link(&self, period: Duration) {
+        self.chaos.stall_for(period);
     }
 
     /// Enable the append-only audit log (hash-chained, tamper-evident).
@@ -1884,6 +1910,110 @@ mod tests {
             "wide-area b sees a",
         )
         .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// `chaos.rs`: both directions freeze for `period`. Wide-area nodes
+    /// (HB 500ms / dead 5s) must ride out a spike shorter than the dead
+    /// timeout instead of failing over — the whole point of the wide-area
+    /// timing (wide-area.md §2).
+    #[tokio::test]
+    async fn wide_area_link_stall_does_not_failover() {
+        let a = Node::start_wide_area("127.0.0.1:0", vec![]).await;
+        let b = Node::start_wide_area("127.0.0.1:0", vec![a.addr().to_string()]).await;
+        // WAN-ish one-way delay: RTT 100ms, still well under the 500ms HB gap.
+        a.set_link_delay(Duration::from_millis(50));
+        b.set_link_delay(Duration::from_millis(50));
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "wide-area a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            8000,
+            "wide-area b sees a",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(7, active, 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+
+        // 1.5s outage: 3x the LAN dead timeout, far under the wide-area 5s.
+        a.stall_link(Duration::from_millis(1500));
+        b.stall_link(Duration::from_millis(1500));
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+
+        // No false failover: the standby still waits for the owner.
+        assert!(!b.is_active(7).await, "standby must not promote on a short stall");
+        assert_eq!(b.role_epoch(7).await, Some(1));
+        assert_eq!(b.role_event_stats().await.failover_promotions, 0);
+
+        // The link recovers on its own and the mesh heals.
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "recovered a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            8000,
+            "recovered b sees a",
+        )
+        .await;
+        assert_eq!(b.role_event_stats().await.failover_promotions, 0);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Same spike under the LAN defaults (HB 100ms / dead 500ms): the
+    /// standby *does* promote while the owner is merely partitioned. This
+    /// is the false failover the wide-area timing exists to avoid, pinned
+    /// so the LAN defaults are never reused on a WAN link unnoticed.
+    #[tokio::test]
+    async fn lan_defaults_failover_during_same_stall() {
+        let a = Node::start("127.0.0.1:0", vec![], DEFAULT_HB_INTERVAL, DEFAULT_DEAD_TIMEOUT)
+            .await;
+        let b = Node::start(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            DEFAULT_HB_INTERVAL,
+            DEFAULT_DEAD_TIMEOUT,
+        )
+        .await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "lan a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            8000,
+            "lan b sees a",
+        )
+        .await;
+
+        a.add_active_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1).await;
+        b.add_standby_chunk(7, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+
+        a.stall_link(Duration::from_millis(1500));
+        b.stall_link(Duration::from_millis(1500));
+        wait_for(
+            || async { b.is_active(7).await },
+            5000,
+            "lan standby promotes during the stall",
+        )
+        .await;
+        assert!(b.role_event_stats().await.failover_promotions >= 1);
         a.shutdown().await;
         b.shutdown().await;
     }
