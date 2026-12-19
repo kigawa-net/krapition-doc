@@ -84,4 +84,4 @@ v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバ�
 
 ## ライセンス
 
-MIT License
+MIT License（[LICENSE](./LICENSE)）
