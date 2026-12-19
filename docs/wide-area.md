@@ -46,8 +46,8 @@ Node::start_wide_area(listen, bootstrap)
 
 ## 4. 将来課題
 
-1. **RTT 測定と HB 間隔の自動適応**: 心拍 RTT を測り、dead を
-   `max(10×HB, k×RTT)` で動的に決める。現状は固定値の 2 案のみ
+1. ~~**RTT 測定と HB 間隔の自動適応**~~ → **実装済み**（下記 §4-1）。
+   HB 間隔の自動適応は未実装（dead timeout のみ RTT に適応）
 2. **拠点グルーピング**: 拠点内は密（短 HB・高頻度 ghost）、拠点間は疎
    （長 HB・低頻度）。トポロジ-aware な gossip（拠点 ID を PeerHint に載せる）
 3. **ghost の圧縮・間引き**: `docs/delivery-v0.2.md` の tier 方針は
@@ -57,6 +57,24 @@ Node::start_wide_area(listen, bootstrap)
    別設計（精度トレードオフの明示が必要）
 4. **拠点障害のフェイルドメイン**: 拠点が落ちても他の拠点が止まらない
    構成（1 拠点=複製グループ）は、所有権の拠点割当と組み合わせて設計
+
+## 4-1. RTT 測定と dead timeout の自動適応（実装済み）
+
+- **プロトコル v4**: `Ping { nonce }` / `Pong { nonce }` を追加。nonce を
+  そのまま echo し、**送信側が往復を自 clocks で計る**ため両ノード間の
+  時計同期は不要。v3 ノードは未知のメッセージ型で接続を切るため、
+  バージョンゲートが混在クラスタの半動作を防ぐ
+- **測定**: 接続先ごとに 10 HB 間隔おきに Ping（test 200ms / 広域 5s）。
+  心拍より目立たないコスト。 unanswered は次のラウンドで古い分を破棄
+- **EWMA（α=1/4・上下対称）**: スパイク 1 回で値が飛び、回復後は下がる。
+  片方向だけ更新すると推定値が過去の最悪値に固定される（実装時に踏んだ）
+- **適応**: `dead_timeout(peer) = max(設定値, 4×RTT)`
+  （`RTT_DEAD_MULT`）。**設定値が上限ではなく下限**——速いリンクでは
+  設定値のまま（RTT が小さく detectionを遅らせない）、遅いリンクでのみ
+  4往復分のマージンを確保。`Membership::timeout_for` が `is_alive` と
+  `prune` の双方に効く
+- RTT サンプルは prune と同時に消える（再ダイアルは再計測。古いリンクの
+  滞空サンプルで新しいリンクを誤って保護しない）
 
 ## 5. 検証
 
@@ -72,4 +90,11 @@ Node::start_wide_area(listen, bootstrap)
   - `lan_defaults_failover_during_same_stall`: **同じ停電**を LAN 既定
     （HB 100ms / dead 500ms）で受けると誤検出で promote する。
     広域タイミングが必要である根拠をテストで固定
+- **RTT 適応のテスト**:
+  - `rtt_probe_raises_dead_timeout`: 片方向 100ms → RTT ≈200ms が測定され、
+    dead timeout が設定値 200ms から 4×RTT ≈800ms に上がる
+  - `rtt_floor_tolerates_outage_within_four_round_trips`: 500ms の停電
+    （設定値 200ms 超・4×RTT 未満）で promote しない
+  - membership ユニット: EWMA の上下対称性、フロアが prune を遅らせるが
+    止めないこと、サンプルが peer と同時に消えること
 - 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題

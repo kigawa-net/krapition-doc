@@ -178,6 +178,8 @@ async fn main() {
         "ghost_batch",
         "entity_handoff",
         "entity_handoff_ack",
+        "ping",
+        "pong",
     ];
     // Labels track MsgType discriminants 1:1 (index 0 unused); a new
     // message type must extend this table, not just MsgType::COUNT.

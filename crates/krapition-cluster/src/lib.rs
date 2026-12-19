@@ -1,8 +1,9 @@
 //! Multi-node cluster: membership, transport, replication, failover.
 //!
 //! Scope (v0.2 §6/§8/§9/§11/§12): TCP with the v0.2 packet header
-//! (protocol v3: heartbeat gossip carries the ownership map, World always
-//! serializes its trailing fields), per-chunk Active/Standby roles, ordered
+//! (protocol v4: heartbeat gossip carries the ownership map, World always
+//! serializes its trailing fields, Ping/Pong probes measure RTT so the
+//! dead timeout scales with the link), per-chunk Active/Standby roles, ordered
 //! log replication, timeout-based
 //! failover (stop, never split brain), and voluntary migration
 //! (freeze + snapshot + claim). Connections are plaintext (`Node::start`)

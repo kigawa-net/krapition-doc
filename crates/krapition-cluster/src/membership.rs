@@ -8,6 +8,13 @@ use crate::NodeId;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Dead timeout floor from measured RTT (wide-area.md §4-1): a peer is
+/// never declared dead faster than this many round trips, so a delay spike
+/// on a long link cannot outrun the configured timeout. The configured
+/// `dead_timeout` stays the ceiling for fast links (RTT is tiny on a LAN
+/// and must not shorten detection).
+pub const RTT_DEAD_MULT: u32 = 4;
+
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
     pub addr: String,
@@ -21,6 +28,10 @@ pub struct Membership {
     me: NodeId,
     peers: HashMap<NodeId, PeerInfo>,
     dead_timeout: Duration,
+    /// Measured RTT (EWMA) per peer; drives [`RTT_DEAD_MULT`] in
+    /// [`Membership::timeout_for`]. Kept out of `PeerInfo` so a pruned
+    /// peer's sample survives a re-dial instead of restarting cold.
+    rtt: HashMap<NodeId, Duration>,
 }
 
 impl Membership {
@@ -29,7 +40,38 @@ impl Membership {
             me,
             peers: HashMap::new(),
             dead_timeout,
+            rtt: HashMap::new(),
         }
+    }
+
+    /// Record a measured RTT sample as an EWMA (alpha 1/4): one spike
+    /// moves the estimate a little, a sustained change moves it fully.
+    pub fn note_rtt(&mut self, from: NodeId, sample: Duration) {
+        let next = match self.rtt.get(&from) {
+            None => sample,
+            // Symmetric EWMA: a spike moves the estimate up by a quarter
+            // of the gap, a recovery moves it down by the same fraction.
+            // (Using `saturating_sub` in one direction only would freeze
+            // the estimate at its worst-ever value.)
+            Some(prev) if sample >= *prev => *prev + (sample - *prev) / 4,
+            Some(prev) => *prev - (*prev - sample) / 4,
+        };
+        self.rtt.insert(from, next);
+    }
+
+    pub fn rtt(&self, id: &NodeId) -> Option<Duration> {
+        self.rtt.get(id).copied()
+    }
+
+    /// Effective dead timeout for one peer: the configured timeout, raised
+    /// to `RTT_DEAD_MULT` round trips when the link is slower than that.
+    pub fn timeout_for(&self, id: &NodeId) -> Duration {
+        let floor = self
+            .rtt
+            .get(id)
+            .map(|r| r.saturating_mul(RTT_DEAD_MULT))
+            .unwrap_or(Duration::ZERO);
+        self.dead_timeout.max(floor)
     }
 
     pub fn me(&self) -> NodeId {
@@ -87,7 +129,7 @@ impl Membership {
     pub fn is_alive(&self, id: &NodeId) -> bool {
         self.peers
             .get(id)
-            .map(|p| p.direct && p.last_seen.elapsed() < self.dead_timeout)
+            .map(|p| p.direct && p.last_seen.elapsed() < self.timeout_for(id))
             .unwrap_or(false)
     }
 
@@ -96,11 +138,12 @@ impl Membership {
         let dead: Vec<NodeId> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.last_seen.elapsed() >= self.dead_timeout)
+            .filter(|(id, p)| p.last_seen.elapsed() >= self.timeout_for(id))
             .map(|(id, _)| *id)
             .collect();
         for id in &dead {
             self.peers.remove(id);
+            self.rtt.remove(id);
         }
         dead
     }
@@ -128,6 +171,60 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         assert!(!m.is_alive(&peer));
         assert_eq!(m.prune(), vec![peer]);
+    }
+
+    #[test]
+    fn rtt_raises_the_dead_timeout_floor() {
+        let me = NodeId([0u8; 32]);
+        let mut m = Membership::new(me, Duration::from_millis(200));
+        let peer = NodeId([1u8; 32]);
+        m.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        // No sample yet: the configured timeout applies unchanged.
+        assert_eq!(m.timeout_for(&peer), Duration::from_millis(200));
+
+        // A 500ms-RTT link must not be judged by a 200ms timeout.
+        m.note_rtt(peer, Duration::from_millis(500));
+        assert_eq!(m.timeout_for(&peer), Duration::from_millis(2000));
+        assert!(m.is_alive(&peer));
+
+        // The EWMA damps a single spike: from a 10ms baseline one 500ms
+        // sample must not jump to 500ms.
+        let mut m2 = Membership::new(me, Duration::from_millis(200));
+        m2.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        for _ in 0..20 {
+            m2.note_rtt(peer, Duration::from_millis(10));
+        }
+        assert_eq!(m2.rtt(&peer), Some(Duration::from_millis(10)));
+        m2.note_rtt(peer, Duration::from_millis(500));
+        let spiked = m2.rtt(&peer).unwrap();
+        assert!(spiked > Duration::from_millis(10) && spiked < Duration::from_millis(140));
+
+        // ...and sustained fast samples pull a stale estimate back down,
+        // so a recovered link stops paying the old penalty.
+        for _ in 0..40 {
+            m.note_rtt(peer, Duration::from_millis(10));
+        }
+        assert!(m.rtt(&peer).unwrap() < Duration::from_millis(50));
+        assert_eq!(m.timeout_for(&peer), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn rtt_floor_delays_prune_but_does_not_block_it() {
+        let me = NodeId([0u8; 32]);
+        let mut m = Membership::new(me, Duration::from_millis(50));
+        let peer = NodeId([1u8; 32]);
+        m.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        m.note_rtt(peer, Duration::from_millis(100)); // floor = 400ms
+        std::thread::sleep(Duration::from_millis(150));
+        // Past the configured 50ms, still inside the RTT floor: alive.
+        assert!(m.is_alive(&peer));
+        assert_eq!(m.prune(), Vec::new());
+        std::thread::sleep(Duration::from_millis(300));
+        // Past the floor too: the peer is pruned as before.
+        assert!(!m.is_alive(&peer));
+        assert_eq!(m.prune(), vec![peer]);
+        // The sample goes with the peer; a re-dial starts cold.
+        assert_eq!(m.rtt(&peer), None);
     }
 
     #[test]

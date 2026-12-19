@@ -6,9 +6,16 @@
 //! both directions can be frozen for a period, which is exactly the
 //! "delay spike" the wide-area timing has to survive.
 //!
+//! The delay is a **delay line**, not a per-frame sleep in the write loop:
+//! each frame is written at `enqueue + delay`, in order. Sleeping per frame
+//! would serialize the link at `1/delay` frames per second, so a 200ms
+//! delay with 20ms heartbeats would silently turn into a 5/s link and
+//! break the very timing under test.
+//!
 //! Compiled only for this crate's tests (`#[cfg(test)] mod chaos` in
 //! `lib.rs`); production builds contain none of it.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -41,13 +48,18 @@ impl LinkChaos {
         *self.stall_until.lock().unwrap() = Some(Instant::now() + period);
     }
 
-    /// Sender side: propagation delay, then any ongoing stall.
-    pub(crate) async fn gate_send(&self) {
+    /// Due time for a frame leaving the pump now (delay line: constant
+    /// latency without serializing the link).
+    pub(crate) fn due_at(&self) -> tokio::time::Instant {
         let delay = Duration::from_nanos(self.delay_nanos.load(Ordering::Relaxed));
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
+        tokio::time::Instant::now() + delay
+    }
+
+    /// Sender side: hold while the link is down, then return the time the
+    /// frame becomes due. Lock is dropped before any await.
+    pub(crate) async fn gate_send(&self) -> tokio::time::Instant {
         self.wait_stall().await;
+        self.due_at()
     }
 
     /// Receiver side: hold the read while the link is down, so nothing
@@ -58,7 +70,6 @@ impl LinkChaos {
 
     async fn wait_stall(&self) {
         loop {
-            // Lock is dropped before sleeping: no guard across await.
             let until = *self.stall_until.lock().unwrap();
             let Some(until) = until else { return };
             let now = Instant::now();
@@ -67,5 +78,32 @@ impl LinkChaos {
             }
             tokio::time::sleep(until - now).await;
         }
+    }
+}
+
+/// Ordered write queue: frames become due at `enqueue + delay` and are
+/// written in FIFO order as their due time arrives.
+pub(crate) struct DelayLine {
+    queue: VecDeque<(tokio::time::Instant, Vec<u8>)>,
+}
+
+impl DelayLine {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, due: tokio::time::Instant, frame: Vec<u8>) {
+        self.queue.push_back((due, frame));
+    }
+
+    /// Time to wait until the head frame is due, if any.
+    pub(crate) fn next_due(&self) -> Option<tokio::time::Instant> {
+        self.queue.front().map(|(due, _)| *due)
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+        self.queue.pop_front().map(|(_, frame)| frame)
     }
 }
