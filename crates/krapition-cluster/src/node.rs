@@ -44,6 +44,12 @@ pub const COMPACT_KEEP_N: usize = 1000;
 /// heartbeat interval (design §15-4: 3〜5 heartbeat intervals).
 pub const DEFAULT_HB_INTERVAL: Duration = Duration::from_millis(100);
 pub const DEFAULT_DEAD_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wide-area (WAN) timing for links with RTT 10-100ms (wide-area.md).
+/// Heartbeats are spaced far above the RTT so latency does not masquerade
+/// as failure, and the dead timeout is 10x (not 5x) the interval so
+/// 200-500ms delay spikes do not trigger false failovers.
+pub const WIDE_AREA_HB_INTERVAL: Duration = Duration::from_millis(500);
+pub const WIDE_AREA_DEAD_TIMEOUT: Duration = Duration::from_millis(5000);
 /// v0.3-4 (continued): operation timeouts. All are generous upper bounds,
 /// an order of magnitude above failure detection, so transient stalls take
 /// the local-fallback path instead of hanging a task forever:
@@ -281,6 +287,19 @@ impl Node {
     /// ([`DEFAULT_HB_INTERVAL`], [`DEFAULT_DEAD_TIMEOUT`]).
     pub async fn start_default(listen: &str, bootstrap: Vec<String>) -> Arc<Self> {
         Self::start(listen, bootstrap, DEFAULT_HB_INTERVAL, DEFAULT_DEAD_TIMEOUT).await
+    }
+
+    /// Same as [`Node::start`] with wide-area timing
+    /// ([`WIDE_AREA_HB_INTERVAL`], [`WIDE_AREA_DEAD_TIMEOUT`]) for links
+    /// with RTT 10-100ms. See `docs/wide-area.md`.
+    pub async fn start_wide_area(listen: &str, bootstrap: Vec<String>) -> Arc<Self> {
+        Self::start(
+            listen,
+            bootstrap,
+            WIDE_AREA_HB_INTERVAL,
+            WIDE_AREA_DEAD_TIMEOUT,
+        )
+        .await
     }
 
     pub fn my_id(&self) -> NodeId {
@@ -1837,6 +1856,36 @@ mod tests {
     #[test]
     fn default_timing_is_five_heartbeats() {
         assert_eq!(DEFAULT_DEAD_TIMEOUT, DEFAULT_HB_INTERVAL * 5);
+    }
+
+    #[test]
+    fn wide_area_timing_is_tens_of_heartbeats() {
+        // 10x the interval: absorbs 200-500ms WAN spikes (wide-area.md).
+        assert_eq!(WIDE_AREA_DEAD_TIMEOUT, WIDE_AREA_HB_INTERVAL * 10);
+        // Spacing must exceed a 100ms-RTT round trip by a clear margin.
+        assert!(WIDE_AREA_HB_INTERVAL > Duration::from_millis(100));
+        // Wide-area detection stays conservative vs. the LAN default.
+        assert!(WIDE_AREA_DEAD_TIMEOUT > DEFAULT_DEAD_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn wide_area_mesh_forms() {
+        let a = Node::start_wide_area("127.0.0.1:0", vec![]).await;
+        let b = Node::start_wide_area("127.0.0.1:0", vec![a.addr().to_string()]).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "wide-area a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            8000,
+            "wide-area b sees a",
+        )
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     /// Two-node mesh with chunk 1 active on `a` (for resolve tests).
