@@ -50,4 +50,11 @@ ack（`CLAIM_ACK_TIMEOUT` 等）・dial・TLS は 100ms RTT でも問題なし�
 
 - `cargo test -p krapition-cluster wide_area`（2 件）: 定数の関係
   （10×・HB>100ms・LAN 既定より保守的）、広域パラメータでの mesh 形成（両方向）
-- 実 WAN での試験（`tc netem` 等による RTT 注入）は**未実施**（将来課題）
+- **リンク障害注入テスト**（後続 `wt/link-chaos`、`chaos.rs`）:
+  `tc netem` は root・名前空間が要るため、フレームポンプに `#[cfg(test)]`
+  の gate（送信=片方向遅延＋停電、受信=停電）を入れた
+  - `wide_area_link_stall_does_not_failover`: RTT 100ms ＋ 1.5s 停電で
+    promote せず自己回復（設計の主張を実証）
+  - `lan_defaults_failover_during_same_stall`: 同じ停電を LAN 既定で受けると
+    誤検出する（広域タイミングが必要な根拠を固定）
+- 実 WAN（物理的に離れた拠点間）での試験は**未実施**（将来課題）
