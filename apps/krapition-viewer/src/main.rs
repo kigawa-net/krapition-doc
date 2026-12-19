@@ -175,6 +175,14 @@ struct App {
     sb_burst: u64,
     /// 1-5 キー: 図形スタンプのリクエスト（丸/四角/三角/星/ハート）
     sb_stamp_req: Option<u8>,
+    /// 6 キー: 攻城兵器の組立リクエスト
+    sb_machine_req: bool,
+    /// 7 キー: 城の構築リクエスト
+    sb_castle_req: bool,
+    /// A/D キー: 走行（0 / +1）
+    sb_drive_keys: [bool; 2],
+    /// 組み立てた兵器（走行の対象）
+    sb_vehicle: Option<Machine>,
 }
 
 impl App {
@@ -223,6 +231,10 @@ impl App {
             sb_frame: 0,
             sb_burst: 0,
             sb_stamp_req: None,
+            sb_machine_req: false,
+            sb_castle_req: false,
+            sb_drive_keys: [false; 2],
+            sb_vehicle: None,
             cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
@@ -262,6 +274,10 @@ impl App {
                 } else {
                     None
                 };
+                // 攻城兵器: 組立 → 城 → 走行（ヘッドレス検証）
+                self.sb_machine_req = t > 10.0 && t < 10.2;
+                self.sb_castle_req = t > 11.0 && t < 11.2;
+                self.sb_drive_keys = [false, t > 11.5 && t < 16.0];
                 let px = 640.0 + 220.0 * (t as f32 * 0.8).sin();
                 let py = 400.0 + 140.0 * (t as f32 * 0.6).cos();
                 self.sb_point_px = Some((px, py));
@@ -327,6 +343,33 @@ impl App {
                             let _ = sb_stamp(chunk.world_mut(), kind, point, pr, burst);
                             self.sb_burst += 1;
                             tool = SbMode::Stamp;
+                        }
+                        if std::mem::take(&mut self.sb_machine_req) {
+                            // 6: 攻城兵器を組み立てる（車体→車輪→ラム）
+                            let burst = self.sb_burst;
+                            let origin = [point[0].clamp(-34.0, 12.0), 0.0, 0.0];
+                            let mut m = Machine::default();
+                            for p in 1..=3u8 {
+                                let part =
+                                    sb_machine_part(chunk.world_mut(), p, origin, burst, &m.hubs);
+                                m.chassis.extend(part.chassis);
+                                m.hubs.extend(part.hubs);
+                                m.wheels.extend(part.wheels);
+                            }
+                            self.sb_vehicle = Some(m);
+                            self.sb_burst += 1;
+                            tool = SbMode::Build;
+                        }
+                        if std::mem::take(&mut self.sb_castle_req) {
+                            // 7: 城を組む（カーソル位置の床に）
+                            let burst = self.sb_burst;
+                            let _ = sb_castle(
+                                chunk.world_mut(),
+                                [point[0], 0.0, -0.95],
+                                burst,
+                            );
+                            self.sb_burst += 1;
+                            tool = SbMode::Build;
                         }
                         if self.sb_pour_held {
                             // Space 長押し: カーソル上空から連続注入
@@ -405,11 +448,23 @@ impl App {
                 let _ = chunk.world_mut().solve_bonds(2);
                 self.last_contacts = contacts.len();
             }
+            // 攻城兵器の走行（A/D）: 車体に駆動力 + 車輪の転がり速度ブレンド
+            let drive_dir =
+                (self.sb_drive_keys[1] as i32 - self.sb_drive_keys[0] as i32) as f64;
+            if let Some(v) = &self.sb_vehicle {
+                if drive_dir != 0.0 {
+                    sb_drive(chunk.world_mut(), v, drive_dir, 76.0, SIM_SLICE);
+                }
+                // ボンドは位置しか直さないので、支えられた球の速度が重力で
+                // 伸びるのを防ぐ減衰も毎チック掛ける（砂には触らない）
+                sb_damp_machine(chunk.world_mut(), v, 0.94);
+            }
         }
         self.sb_prev_rmb = self.sb_rmb;
         // リセット（R）: 世界を初期状態から作り直す
         if self.sandbox && self.sb_reset {
             self.sb_reset = false;
+            self.sb_vehicle = None;
             let mut w = krapition_ecs::World::new();
             populate(
                 &mut w,
@@ -742,6 +797,10 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(KeyCode::Digit3) if pressed => self.sb_stamp_req = Some(3),
                     PhysicalKey::Code(KeyCode::Digit4) if pressed => self.sb_stamp_req = Some(4),
                     PhysicalKey::Code(KeyCode::Digit5) if pressed => self.sb_stamp_req = Some(5),
+                    PhysicalKey::Code(KeyCode::Digit6) if pressed => self.sb_machine_req = true,
+                    PhysicalKey::Code(KeyCode::Digit7) if pressed => self.sb_castle_req = true,
+                    PhysicalKey::Code(KeyCode::KeyA) => self.sb_drive_keys[0] = pressed,
+                    PhysicalKey::Code(KeyCode::KeyD) => self.sb_drive_keys[1] = pressed,
                     _ => {}
                 }
             }
@@ -960,6 +1019,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
+    if std::env::var("KRAPITION_BESIEGE").map(|v| v == "1").unwrap_or(false) {
+        return run_capture_besiege(&dir, frames);
+    }
     if std::env::var("KRAPITION_SANDBOX").map(|v| v == "1").unwrap_or(false) {
         return run_capture_sandbox(&dir, frames);
     }
@@ -1213,6 +1275,8 @@ enum SbMode {
     Pour,
     Erase,
     Stamp,
+    Build,
+    Drive,
 }
 
 impl SbMode {
@@ -1224,6 +1288,8 @@ impl SbMode {
             SbMode::Pour => "注入",
             SbMode::Erase => "削る",
             SbMode::Stamp => "図形を置く",
+            SbMode::Build => "組立",
+            SbMode::Drive => "走行",
         }
     }
     fn color(&self) -> egui::Color32 {
@@ -1234,6 +1300,8 @@ impl SbMode {
             SbMode::Pour => egui::Color32::from_rgba_unmultiplied(140, 230, 160, 230),
             SbMode::Erase => egui::Color32::from_rgba_unmultiplied(255, 130, 170, 230),
             SbMode::Stamp => egui::Color32::from_rgba_unmultiplied(200, 190, 255, 230),
+            SbMode::Build => egui::Color32::from_rgba_unmultiplied(170, 220, 255, 230),
+            SbMode::Drive => egui::Color32::from_rgba_unmultiplied(150, 255, 170, 230),
         }
     }
     fn by_name(n: &str) -> SbMode {
@@ -1243,6 +1311,8 @@ impl SbMode {
             "注入" => SbMode::Pour,
             "削る" => SbMode::Erase,
             "図形を置く" => SbMode::Stamp,
+            "組立" => SbMode::Build,
+            "走行" => SbMode::Drive,
             _ => SbMode::Idle,
         }
     }
@@ -1554,6 +1624,8 @@ struct SbSnap {
     point: [f32; 3],
     flash_age: f64,
     spawned: usize,
+    /// 破断したボンドの数（攻城兵器セグメントの HUD 用）
+    broken: usize,
 }
 
 fn spawn_sandbox_cluster(
@@ -1926,6 +1998,738 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                         egui::Stroke::new(2.5_f32, fc),
                     );
                 }
+            });
+            let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+            let frame = krapition_renderer::gpu::EguiFrame {
+                jobs: &paint_jobs,
+                textures_delta: &full_output.textures_delta,
+                screen: egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [cw, ch],
+                    pixels_per_point: ppp,
+                },
+            };
+            let bytes = r.render(cols, right.to_array(), up.to_array(), &instances, Some(frame))?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            frames_done += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(tick_tx);
+        let _ = handle.join();
+        println!(
+            "capture done: {frames} frames in {:.1}s -> {dir}/capture.bgra (sim {:.1}s)",
+            start.elapsed().as_secs_f64(),
+            sim_time
+        );
+        Ok(())
+    })
+}
+
+// ===== 攻城兵器（Besiege 風: 兵器を作って城を崩す） =====
+//
+// 「建造 → 走行 → 破壊」を1本のデモにする:
+//   * 兵器は球の塊 + ボンドで剛体化。車輪はハブ中心の距離拘束で自由に
+//     回れる（ハブ-リング拘束は回転を妨げないので車輪が転がって見える）
+//   * 城はブロック（2×2×2 球の立方体）の積み上げ。ブロック内ボンドは強く、
+//     ブロック間ボンドは弱い → 衝撃で弱い側から先に破断して崩れる
+//   * 兵器は x=100 の境界を越えて走る（handoff）。ボンドは EntityId 基準で
+//     両ノードに複製してあるので、移籍中も形が保たれる
+
+/// 兵器・城の球半径と球間隔
+const MR: f64 = 0.85;
+const MS: f64 = 1.9;
+/// ボンドの破断限界（|dist-rest|/rest の上限。小さいほど脆い）
+const MLIMIT: f32 = 0.6; // 兵器（強い）
+const WLIMIT: f32 = 0.4; // 城のブロック内
+const XLIMIT: f32 = 0.10; // 城のブロック間（衝撃で外れる）
+/// 車輪の半径 / ブロックのピッチ（隣接ブロックの球が接する距離 1.9+0.85*2=3.6）
+const RING: f64 = 3.0;
+const BPITCH: f64 = 3.6;
+/// 兵器の組み立て位置（A 側。走行して境界 x=100 を越える）
+const MACHINE_ORIGIN: [f64; 3] = [48.0, 0.0, 50.0];
+
+/// ボンド仕様 (a, b, rest, limit)
+type BondSpec = (
+    krapition_ecs::EntityId,
+    krapition_ecs::EntityId,
+    f32,
+    f32,
+);
+
+/// 兵器（車両）の構成 EntityId。走行トルクと車輪の速度ブレンドに使う。
+#[derive(Default, Clone)]
+struct Machine {
+    /// 車体の球（デッキ・上部レール・ハブ・ラム）。駆動力はこちらに掛かる
+    chassis: Vec<krapition_ecs::EntityId>,
+    /// ハブ（車輪の回転中心。車体から2本のボンドで受ける）
+    hubs: Vec<krapition_ecs::EntityId>,
+    /// 車輪: (ハブ, リング球一覧, リング半径)
+    wheels: Vec<(krapition_ecs::EntityId, Vec<krapition_ecs::EntityId>, f64)>,
+}
+
+/// 1 回の組立で追加される部品
+#[derive(Default)]
+struct MachinePart {
+    chassis: Vec<krapition_ecs::EntityId>,
+    hubs: Vec<krapition_ecs::EntityId>,
+    wheels: Vec<(krapition_ecs::EntityId, Vec<krapition_ecs::EntityId>, f64)>,
+    bonds: Vec<BondSpec>,
+    balls: usize,
+}
+
+fn apply_bond_specs(w: &mut krapition_ecs::World, specs: &[BondSpec]) {
+    for (a, b, rest, limit) in specs {
+        w.add_bond_limited(*a, *b, *rest, *limit);
+    }
+}
+
+/// 球を1個 spawn（静止・質量1）。重複 ID は黙って無視。
+fn sb_spawn_ball(
+    world: &mut krapition_ecs::World,
+    id: krapition_ecs::EntityId,
+    p: [f64; 3],
+) {
+    let _ = world.spawn(
+        id,
+        krapition_ecs::Transform {
+            position: p,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+        krapition_ecs::Velocity {
+            linear: [0.0; 3],
+            angular: [0.0; 3],
+        },
+        krapition_ecs::RigidBody {
+            inverse_mass: 1.0,
+            friction: 0.0,
+            restitution: 0.25,
+        },
+        MR as f32,
+    );
+}
+
+/// 兵器の一部を生成する。part: 1=車体 2=車輪 3=ラム。
+/// 球は格子どおりの正確な位置に spawnし、ボンドは自ノードにも追加しつつ
+/// 複製用の仕様も返す（もう一方のノードに貼る）。
+/// part は同じ seed で ID 空間を共有する（part3 が part1 の ID を参照するため）。
+fn sb_machine_part(
+    world: &mut krapition_ecs::World,
+    part: u8,
+    origin: [f64; 3],
+    burst: u64,
+    hubs_in: &[krapition_ecs::EntityId],
+) -> MachinePart {
+    // ID 空間: 1=デッキ 0-8 / 上部レール 9-17 / ハブ 18-19
+    //          2=車輪0 リング 20-31 / 車輪1 リング 32-43 / 3=ラム 44-46
+    let seed = 0x6B00_0000_0000_0001u64.wrapping_add(burst.wrapping_mul(16));
+    let id_of = |i: usize| krapition_ecs::EntityId(((seed as u128) << 64) | i as u128);
+    let mut out = MachinePart::default();
+    let mut specs: Vec<BondSpec> = Vec::new();
+    match part {
+        1 => {
+            // 車体: デッキ + 上部レール + ハブ（車輪の回転中心）
+            for k in 0..9 {
+                let x = origin[0] + 1.0 + MS * k as f64;
+                sb_spawn_ball(world, id_of(k), [x, origin[1] + 9.0, origin[2]]);
+                sb_spawn_ball(world, id_of(9 + k), [x, origin[1] + 11.4, origin[2]]);
+                out.chassis.push(id_of(k));
+                out.chassis.push(id_of(9 + k));
+                out.balls += 2;
+            }
+            let hub_pos = [
+                [origin[0] + 2.9, origin[1] + 3.85, origin[2]],
+                [origin[0] + 12.4, origin[1] + 3.85, origin[2]],
+            ];
+            for (h, p) in hub_pos.iter().enumerate() {
+                sb_spawn_ball(world, id_of(18 + h), *p);
+                out.chassis.push(id_of(18 + h));
+                out.hubs.push(id_of(18 + h));
+                out.balls += 1;
+            }
+            // デッキ/レールの鎖（横方向に並べる）
+            for k in 0..8 {
+                specs.push((id_of(k), id_of(k + 1), MS as f32, MLIMIT));
+                specs.push((id_of(9 + k), id_of(9 + k + 1), MS as f32, MLIMIT));
+            }
+            // 垂直支柱3本 + 長方形の対角線2本（せん変を止める）
+            for k in [0usize, 4, 8] {
+                specs.push((id_of(k), id_of(9 + k), 2.4, MLIMIT));
+            }
+            let diag = ((8.0 * MS).powi(2) + 2.4f64.powi(2)).sqrt() as f32;
+            specs.push((id_of(0), id_of(17), diag, MLIMIT));
+            specs.push((id_of(8), id_of(9), diag, MLIMIT));
+            // ハブ支柱: 各ハブをデッキの2点で受ける → 位置が固定され、
+            // リングだけがハブ周りで自由に回れる（車輪になる）
+            specs.push((id_of(18), id_of(1), 5.15, MLIMIT));
+            specs.push((id_of(18), id_of(2), 5.49, MLIMIT));
+            specs.push((id_of(19), id_of(6), 5.15, MLIMIT));
+            specs.push((id_of(19), id_of(7), 5.49, MLIMIT));
+        }
+        2 => {
+            // 車輪: リング8球。ハブ↔リング（rest=半径）は回転を妨げないので
+            // 車輪はハブ周りで自由に転がる
+            let edge = (2.0 * RING * (std::f64::consts::PI / 12.0).sin()) as f32;
+            for (w, hub) in hubs_in.iter().enumerate() {
+                let Some(hs) = world.slot_of(*hub) else {
+                    continue;
+                };
+                let hp = world.col_pos()[hs];
+                let mut ring = Vec::with_capacity(12);
+                for i in 0..12 {
+                    let ang = std::f64::consts::TAU * i as f64 / 12.0;
+                    let p = [
+                        hp[0] + RING * ang.cos(),
+                        hp[1] + RING * ang.sin(),
+                        hp[2],
+                    ];
+                    let id = id_of(20 + w * 12 + i);
+                    sb_spawn_ball(world, id, p);
+                    ring.push(id);
+                    out.balls += 1;
+                }
+                for i in 0..12 {
+                    specs.push((*hub, ring[i], RING as f32, MLIMIT));
+                    specs.push((ring[i], ring[(i + 1) % 12], edge, MLIMIT));
+                }
+                for i in 0..6 {
+                    specs.push((ring[i], ring[i + 6], (2.0 * RING) as f32, MLIMIT));
+                }
+                out.wheels.push((*hub, ring, RING));
+            }
+        }
+        3 => {
+            // ラム（前方の突角）
+            for (i, dx) in [18.1, 20.0, 21.9].iter().enumerate() {
+                sb_spawn_ball(
+                    world,
+                    id_of(44 + i),
+                    [origin[0] + *dx, origin[1] + 7.9, origin[2]],
+                );
+                out.chassis.push(id_of(44 + i));
+                out.balls += 1;
+            }
+            specs.push((id_of(8), id_of(44), 2.195, MLIMIT));
+            specs.push((id_of(17), id_of(44), 3.98, MLIMIT));
+            specs.push((id_of(44), id_of(45), MS as f32, MLIMIT));
+            specs.push((id_of(45), id_of(46), MS as f32, MLIMIT));
+            specs.push((id_of(8), id_of(45), 3.956, MLIMIT));
+        }
+        _ => {}
+    }
+    apply_bond_specs(world, &specs);
+    out.bonds = specs;
+    out
+}
+
+/// 城（ブロックの積み上げ）。ブロック内は強いボンドで立方体を維持し、
+/// ブロック間は弱いボンド → 衝撃が入ると外れて崩れる。
+/// 戻り値は (追加した球数, もう一方のノードに複製するボンド仕様)。
+fn sb_castle(
+    world: &mut krapition_ecs::World,
+    origin: [f64; 3],
+    burst: u64,
+) -> (usize, Vec<BondSpec>) {
+    let seed = 0x6C00_0000_0000_0001u64.wrapping_add(burst);
+    let id_of = |bi: usize, li: usize| {
+        krapition_ecs::EntityId(((seed as u128) << 64) | ((bi * 8 + li) as u128))
+    };
+    // ブロック配置: 壁 6列×4段 + 両端の塔 2列×5段
+    let mut blocks: Vec<(i32, i32)> = Vec::new();
+    for bx in 0..6 {
+        for by in 0..4 {
+            blocks.push((bx, by));
+        }
+    }
+    for bx in [-2i32, -1] {
+        for by in 0..5 {
+            blocks.push((bx, by));
+        }
+    }
+    for bx in [6i32, 7] {
+        for by in 0..5 {
+            blocks.push((bx, by));
+        }
+    }
+    let mut specs: Vec<BondSpec> = Vec::new();
+    let mut balls = 0usize;
+    for (bi, &(bx, by)) in blocks.iter().enumerate() {
+        let base = [
+            origin[0] + bx as f64 * BPITCH,
+            // 床に半径ぶん浮かせる（y=0 spawn だと床に押し上げられて
+            // ボンドが即破断する）
+            origin[1] + MR + by as f64 * BPITCH,
+            origin[2],
+        ];
+        // 8球の立方体 (i,j,k ∈ {0,1}) → li = i*4 + j*2 + k
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..2 {
+                    let p = [
+                        base[0] + i as f64 * MS,
+                        base[1] + j as f64 * MS,
+                        base[2] + k as f64 * MS,
+                    ];
+                    sb_spawn_ball(world, id_of(bi, i * 4 + j * 2 + k), p);
+                    balls += 1;
+                }
+            }
+        }
+        // ブロック内: 辺12本（各軸に1方向ずつ）
+        for li in 0..8usize {
+            for a in 0..3u8 {
+                if li & (1 << a) == 0 {
+                    specs.push((id_of(bi, li), id_of(bi, li | (1 << a)), MS as f32, WLIMIT));
+                }
+            }
+        }
+        // 面対角線6本 + 体対角線1本（立方体を剛性化）
+        let face = (MS * std::f64::consts::SQRT_2) as f32;
+        let body = (MS * 3.0f64.sqrt()) as f32;
+        for (x, y) in [(0usize, 6usize), (1, 7), (0, 5), (2, 7), (0, 3), (4, 7)] {
+            specs.push((id_of(bi, x), id_of(bi, y), face, WLIMIT));
+        }
+        specs.push((id_of(bi, 0), id_of(bi, 7), body, WLIMIT));
+    }
+    // ブロック間ボンド（弱い: 衝撃で外れて崩れる）
+    let mut index_of = std::collections::HashMap::new();
+    for (bi, &(bx, by)) in blocks.iter().enumerate() {
+        index_of.insert((bx, by), bi);
+    }
+    for &(bx, by) in &blocks.clone() {
+        // 上段 (bx, by+1): 下面 ↔ 上面 4本
+        if let Some(&up) = index_of.get(&(bx, by + 1)) {
+            for i in 0..2 {
+                for k in 0..2 {
+                    specs.push((
+                        id_of(index_of[&(bx, by)], i * 4 + 2 + k),
+                        id_of(up, i * 4 + k),
+                        MS as f32 - 0.2,
+                        XLIMIT,
+                    ));
+                }
+            }
+        }
+        // 右隣 (bx+1, by): 右面 ↔ 左面 4本
+        if let Some(&rt) = index_of.get(&(bx + 1, by)) {
+            for j in 0..2 {
+                for k in 0..2 {
+                    specs.push((
+                        id_of(index_of[&(bx, by)], 4 + j * 2 + k),
+                        id_of(rt, j * 2 + k),
+                        MS as f32 - 0.2,
+                        XLIMIT,
+                    ));
+                }
+            }
+        }
+    }
+    apply_bond_specs(world, &specs);
+    (balls, specs)
+}
+
+/// 走行: 車体に駆動力を掛け、車輪のリング球を「転がり」の速度へブレンドする。
+/// 目標は v_ring = v_hub + ω×r（ω = -v_hub.x / 半径）で、接地点の対地速度が
+/// ほぼ0になるようにする → 車輪が転がって見える。
+fn sb_drive(world: &mut krapition_ecs::World, m: &Machine, dir: f64, accel: f64, dt: f64) {
+    if dir == 0.0 {
+        return;
+    }
+    let dv = (dir * accel * dt) as f32;
+    let mut vx = 0.0f32;
+    let mut n = 0u32;
+    for id in &m.chassis {
+        if let Some(s) = world.slot_of(*id) {
+            let vel = world.col_vel_mut();
+            // 最高速度で頭打ち（追い越しはしない）
+            if vel[s][0].abs() < 20.0 || vel[s][0] * dv < 0.0 {
+                vel[s][0] += dv;
+            }
+            vx += vel[s][0];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    vx /= n as f32;
+    if vx.abs() < 0.3 {
+        return; // 停止中の微小ブレンドはしない
+    }
+    let k = 0.3f32;
+    for (hub, ring, r) in &m.wheels {
+        let Some(hs) = world.slot_of(*hub) else {
+            continue;
+        };
+        let hp = world.col_pos()[hs];
+        let hv = world.col_vel()[hs];
+        let rr = *r as f32;
+        for id in ring {
+            let Some(s) = world.slot_of(*id) else {
+                continue;
+            };
+            let p = world.col_pos()[s];
+            let dx = (p[0] - hp[0]) as f32;
+            let dy = (p[1] - hp[1]) as f32;
+            // ω_z = -hv.x / r → 接線速度 = (hv.x + hv.x*dy/r, hv.y - hv.x*dx/r)
+            let tx = hv[0] + (hv[0] / rr) * dy;
+            let ty = hv[1] - (hv[0] / rr) * dx;
+            let vel = world.col_vel_mut();
+            vel[s][0] += (tx - vel[s][0]) * k;
+            vel[s][1] += (ty - vel[s][1]) * k;
+        }
+    }
+}
+
+/// 全球を減衰する。ボンドは位置しか直さないため、支えられた球の速度が
+/// 重力で勝手に伸びて揺れが増幅するのを防ぐ（城の自壊防止にも効く）。
+fn sb_damp_all(world: &mut krapition_ecs::World, k: f32) {
+    let vel = world.col_vel_mut();
+    for v in vel.iter_mut() {
+        v[0] *= k;
+        v[1] *= k;
+        v[2] *= k;
+    }
+}
+
+/// 兵器の速度を減衰する（インタラクティブ用。砂には触らない）。
+fn sb_damp_machine(world: &mut krapition_ecs::World, m: &Machine, k: f32) {
+    let slots: Vec<usize> = m
+        .chassis
+        .iter()
+        .chain(m.wheels.iter().flat_map(|(_, r, _)| r.iter()))
+        .filter_map(|id| world.slot_of(*id))
+        .collect();
+    if slots.is_empty() {
+        return;
+    }
+    let vel = world.col_vel_mut();
+    for s in slots {
+        vel[s][0] *= k;
+        vel[s][1] *= k;
+        vel[s][2] *= k;
+    }
+}
+
+struct BesCmd {
+    build: Vec<u8>,
+    drive: f64,
+    mode: SbMode,
+}
+
+/// 攻城兵器セグメントのタイムライン（sim 秒）。
+/// 0.15-0.95 組立（車体→車輪→ラム）→ 1.4-7.2 走行 → 衝突で城壁崩壊 → 9.0 終了
+fn sb_besiege_timeline(t: f64, prev_t: f64) -> BesCmd {
+    let crossed = |at: f64| prev_t < at && t >= at;
+    let mut build = Vec::new();
+    if crossed(0.15) {
+        build.push(1);
+    }
+    if crossed(0.55) {
+        build.push(2);
+    }
+    if crossed(0.95) {
+        build.push(3);
+    }
+    let drive = if (1.4..7.2).contains(&t) { 1.0 } else { 0.0 };
+    let mode = if !build.is_empty() {
+        SbMode::Build
+    } else if drive != 0.0 {
+        SbMode::Drive
+    } else {
+        SbMode::Idle
+    };
+    BesCmd { build, drive, mode }
+}
+
+fn spawn_besiege_cluster(
+    tick_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    snap: std::sync::Arc<std::sync::RwLock<SbSnap>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            let hb = Duration::from_millis(20);
+            let dead = Duration::from_millis(500);
+            let a = Node::start("127.0.0.1:0", vec![], hb, dead).await;
+            let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], hb, dead).await;
+            let start = Instant::now();
+            loop {
+                if a.alive_peers().await.contains(&b.my_id())
+                    && b.alive_peers().await.contains(&a.my_id())
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "mesh timeout");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            const C1: u64 = 1;
+            const C2: u64 = 2;
+            let b1 = Bounds { min: [0.0, 0.0, 0.0], max: [100.0, 100.0, 100.0] };
+            let b2 = Bounds { min: [100.0, 0.0, 0.0], max: [200.0, 100.0, 100.0] };
+            // 砂はいない: 建造と破壊に集中する
+            let w1 = krapition_ecs::World::new();
+            let mut w2 = krapition_ecs::World::new();
+            // 城は最初から B 側に建っている（x108-150 はすべて B）
+            let (castle_n, castle_bonds) = sb_castle(&mut w2, [120.0, 0.0, 49.05], 0);
+            a.add_active_chunk(C1, Chunk::new(w1, [0.0, -9.81, 0.0]), 1).await;
+            a.set_bounds(C1, b1).await;
+            b.add_active_chunk(C2, Chunk::new(w2, [0.0, -9.81, 0.0]), 1).await;
+            b.set_bounds(C2, b2).await;
+            a.add_neighbor(C1, Neighbor { chunk: C2, owner: b.my_id(), bounds: b2 }).await;
+            b.add_neighbor(C2, Neighbor { chunk: C1, owner: a.my_id(), bounds: b1 }).await;
+            // ボンドは両ノードに複製（デブリが境界を越えても形が保たれる）
+            let _ = a
+                .with_world_mut(C1, move |w| apply_bond_specs(w, &castle_bonds))
+                .await;
+
+            let dt = 1.0 / 60.0;
+            let mut t = 0.0f64;
+            let mut prev_t;
+            let mut prev_drive = 0.0f64;
+            let mut handoffs = 0usize;
+            let mut step = 0usize;
+            let mut spawned = castle_n;
+            let mut last_event_t = -10.0f64;
+            let mut machine = Machine::default();
+            let mut tick_rx = tick_rx;
+            loop {
+                if tick_rx.recv().await.is_none()
+                    || stop.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
+                prev_t = t;
+                t += dt;
+                step += 1;
+                let cmd = sb_besiege_timeline(t, prev_t);
+                // 組立（波ごとに車体→車輪→ラムを追加）
+                for part in &cmd.build {
+                    let p = *part;
+                    let hubs = machine.hubs.clone();
+                    let res = a
+                        .with_world_mut(C1, move |w| {
+                            // build_id は部品間で同じもの（part3 が part1 の
+                            // EntityId を参照するため）。step は使わないこと
+                            sb_machine_part(w, p, MACHINE_ORIGIN, 0, &hubs)
+                        })
+                        .await;
+                    if let Some(mp) = res {
+                        let specs = mp.bonds.clone();
+                        let _ = b
+                            .with_world_mut(C2, move |w| apply_bond_specs(w, &specs))
+                            .await;
+                        spawned += mp.balls;
+                        machine.chassis.extend(mp.chassis);
+                        machine.hubs.extend(mp.hubs);
+                        machine.wheels.extend(mp.wheels);
+                        last_event_t = t;
+                    }
+                }
+                // 走行（両ノードに掛ける。EntityId 解決なので所有している分だけ効く）
+                if cmd.drive != 0.0 {
+                    let dir = cmd.drive;
+                    let _ = a
+                        .with_world_mut(C1, |w| sb_drive(w, &machine, dir, 76.0, dt))
+                        .await;
+                    let _ = b
+                        .with_world_mut(C2, |w| sb_drive(w, &machine, dir, 76.0, dt))
+                        .await;
+                    if prev_drive == 0.0 {
+                        last_event_t = t;
+                    }
+                }
+                prev_drive = cmd.drive;
+                // 物理ステップ（両ノード）+ ボンド + 接触解決 + 全球減衰
+                // （減衰 0.94: 支えられた球の速度蓄積 vy≈-2.6 → 0.043/チック、
+                //   XLIMIT 0.10*1.7=0.17 の内側で城が安定して立つ）
+                let _ = a.step_chunk_until(C1, t).await;
+                let _ = b.step_chunk_until(C2, t).await;
+                let _ = a
+                    .with_world_mut(C1, |w| {
+                        w.solve_bonds(6);
+                        let c = detect_collisions(w, 2.5);
+                        resolve_contacts(w, &c);
+                        w.solve_bonds(4);
+                        sb_damp_all(w, 0.94);
+                    })
+                    .await;
+                let _ = b
+                    .with_world_mut(C2, |w| {
+                        w.solve_bonds(6);
+                        let c = detect_collisions(w, 2.5);
+                        resolve_contacts(w, &c);
+                        w.solve_bonds(4);
+                        sb_damp_all(w, 0.94);
+                    })
+                    .await;
+                // 床・壁（砂と同じ制限ボックス）
+                let _ = a
+                    .with_world_mut(C1, |w| {
+                        w.confine_box([0.0, 0.0, 45.0], [200.0, 100.0, 55.0], 0.12, 0.05);
+                    })
+                    .await;
+                let _ = b
+                    .with_world_mut(C2, |w| {
+                        w.confine_box([0.0, 0.0, 45.0], [200.0, 100.0, 55.0], 0.12, 0.05);
+                    })
+                    .await;
+                // 同期（ghost 更新と handoff）
+                if let Ok(rep) = a.sync_round(C1, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                if let Ok(rep) = b.sync_round(C2, 5.0).await {
+                    for (_, o) in &rep.handoffs {
+                        if matches!(o, krapition_cluster::boundary::HandoffOutcome::Remote(_)) {
+                            handoffs += 1;
+                        }
+                    }
+                }
+                let mut broken = 0usize;
+                let mut s = SbSnap {
+                    handoffs,
+                    step,
+                    sim: t,
+                    mode: cmd.mode.name(),
+                    point: [0.0; 3],
+                    flash_age: t - last_event_t,
+                    spawned,
+                    ..Default::default()
+                };
+                if let Some(w) = a.clone_world(C1).await {
+                    broken += w.bond_breaks();
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    let rad = w.col_radius();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.a.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.ra.push(rad[i]);
+                        }
+                    }
+                }
+                if let Some(w) = b.clone_world(C2).await {
+                    broken += w.bond_breaks();
+                    let pos = w.col_pos();
+                    let alive = w.col_alive();
+                    let rad = w.col_radius();
+                    for (i, al) in alive.iter().enumerate() {
+                        if *al {
+                            s.b.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.rb.push(rad[i]);
+                        }
+                    }
+                }
+                s.broken = broken;
+                *snap.write().unwrap() = s;
+            }
+            a.shutdown().await;
+            b.shutdown().await;
+        });
+    })
+}
+
+/// 画面なし攻城兵器撮影: KRAPITION_CAPTURE=<dir> + KRAPITION_BESIEGE=1。
+/// 描画フレームが物理チックを駆動する（1 フレーム = 1 チック = 1/60 sim）。
+fn run_capture_besiege(
+    dir: &str,
+    frames: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
+    let (cw, ch) = std::env::var("KRAPITION_CAPTURE_SIZE")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split('x');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .unwrap_or((1280, 720));
+    let ppp = cw as f32 / 1280.0;
+    std::fs::create_dir_all(dir)?;
+    pollster::block_on(async move {
+        let mut r = OffscreenRenderer::new(cw, ch).await.expect("offscreen renderer");
+        let egui_ctx = Renderer::egui_context();
+        let camera = Camera {
+            eye: Vec3::new(99.0, 30.0, 145.0),
+            target: Vec3::new(99.0, 9.0, 50.0),
+            up: Vec3::Y,
+            fov_y_rad: 1.0,
+            aspect: cw as f32 / ch as f32,
+            near: 0.1,
+            far: 1200.0,
+        };
+        let snap = std::sync::Arc::new(std::sync::RwLock::new(SbSnap::default()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tick_tx, tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let handle = spawn_besiege_cluster(tick_rx, snap.clone(), stop.clone());
+        let cap = std::fs::File::create(format!("{dir}/capture.bgra"))?;
+        let mut file = std::io::BufWriter::new(cap);
+        let mut frames_done = 0u64;
+        let mut sim_time = 0f64;
+        let start = Instant::now();
+        while frames_done < frames as u64 {
+            // 壁時計 30fps に同期（動画＝実時間）
+            let target = start + Duration::from_secs_f64(frames_done as f64 / 30.0);
+            let now = Instant::now();
+            if now < target {
+                std::thread::sleep(target - now);
+            }
+            sim_time += 1.0 / 30.0;
+            // このフレームの物理チックを依頼（1 フレーム = 1 チック）
+            let _ = tick_tx.send(());
+            let (sa, sb_pos, ra, rb, handoffs, step, sim, mode_name, spawned, broken) = {
+                let s = snap.read().unwrap();
+                (
+                    s.a.clone(),
+                    s.b.clone(),
+                    s.ra.clone(),
+                    s.rb.clone(),
+                    s.handoffs,
+                    s.step,
+                    s.sim,
+                    s.mode,
+                    s.spawned,
+                    s.broken,
+                )
+            };
+            let pts_a: Vec<([f32; 3], f32)> =
+                sa.iter().zip(ra.iter()).map(|(p, r)| (*p, *r)).collect();
+            let pts_b: Vec<([f32; 3], f32)> =
+                sb_pos.iter().zip(rb.iter()).map(|(p, r)| (*p, *r)).collect();
+            let instances = pack_room_instances(&pts_a, &pts_b, &camera, glow);
+            let vp = camera.view_proj();
+            let fwd = (camera.target - camera.eye).normalize();
+            let right = fwd.cross(camera.up).normalize();
+            let up = right.cross(fwd).normalize();
+            let cols = vp.to_cols_array_2d();
+            let total = sa.len() + sb_pos.len();
+            let gpu_v = r.adapter_name().to_string();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(cw as f32, ch as f32),
+                )),
+                time: Some(sim_time),
+                ..Default::default()
+            };
+            let full_output = egui_ctx.run(raw_input, |ctx| {
+                egui::Window::new("Besiege — 攻城兵器 (2 nodes)").show(ctx, |ui| {
+                    ui.label(format!("entities: {total} (+{spawned} spawned)"));
+                    ui.label(format!("handoffs: {handoffs}"));
+                    ui.label(format!("破壊したボンド: {broken}"));
+                    ui.label(format!("sim time: {sim:.2}s / step: {step}"));
+                    ui.label(format!("mode: {mode_name}"));
+                    ui.label(format!("GPU: {gpu_v}"));
+                    ui.separator();
+                    ui.label("色 = 所有ノード (A=橙 / B=青)");
+                    ui.label("操作: 6 兵器を組立 / 7 城を築く / A・D 走行");
+                });
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
             let frame = krapition_renderer::gpu::EguiFrame {

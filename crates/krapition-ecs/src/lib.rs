@@ -69,10 +69,27 @@ pub struct World {
     #[serde(default)]
     static_boxes: Vec<StaticBox>,
     /// 距離拘束（ボンド）。球の集まりで好きな形の塊（ジェリー）を作る。
-    /// (id_a, id_b, rest_length)。**EntityId 基準**にすることで、handoff による
-    /// despawn（swap_remove でスロットが詰まる）や領域移動があっても追従できる。
+    /// **EntityId 基準**にすることで、handoff による despawn（swap_remove で
+    /// スロットが詰まる）や領域移動があっても追従できる。
+    // NOTE: no `skip_serializing_if` here (or on `bond_breaks`): postcard is
+    // not self-describing — a skipped trailing field breaks SnapshotData
+    // decode. See the NOTE on `static_boxes` above.
     #[serde(default)]
-    bonds: Vec<(EntityId, EntityId, f32)>,
+    bonds: Vec<Bond>,
+    /// 破断したボンドの累計（HUD 表示・デモ用）。
+    #[serde(default)]
+    bond_breaks: usize,
+}
+
+/// 距離拘束 1 本。`limit` は相対伸長の破断限界（|dist-rest| / rest）。
+/// `f32::INFINITY` なら破断しない（図形ジェリー用）。城壁のように衝撃で
+/// 崩れる構造には小さな limit を与える（弱いボンドから先に切れる）。
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Bond {
+    pub a: EntityId,
+    pub b: EntityId,
+    pub rest: f32,
+    pub limit: f32,
 }
 
 /// 静的な箱コライダー（家具・小物の受け皿）。ゲーム側で `add_static_box` する。
@@ -412,9 +429,15 @@ impl World {
     }
 
     /// ボンド（距離拘束）を追加する。EntityId 基準なので handoff や
-    /// swap_remove があっても壊れない。
+    /// swap_remove があっても壊れない。破断しないボンド（図形ジェリー用）。
     pub fn add_bond(&mut self, id_a: EntityId, id_b: EntityId, rest: f32) {
-        self.bonds.push((id_a, id_b, rest));
+        self.add_bond_limited(id_a, id_b, rest, f32::INFINITY);
+    }
+
+    /// 破断限界つきボンド。伸長が rest * limit を超えるとボンドが切れる
+    /// （城壁など「衝撃で崩れる」構造用）。limit が小さいほど脆い。
+    pub fn add_bond_limited(&mut self, id_a: EntityId, id_b: EntityId, rest: f32, limit: f32) {
+        self.bonds.push(Bond { a: id_a, b: id_b, rest, limit });
     }
 
     /// ボンド数（デバッグ・表示用）。
@@ -422,36 +445,74 @@ impl World {
         self.bonds.len()
     }
 
+    /// 破断したボンドの累計。
+    pub fn bond_breaks(&self) -> usize {
+        self.bond_breaks
+    }
+
     /// 距離拘束を緩和する（PBD 方式: inv_mass で重みづけした補正）。
+    /// limit が有限のボンドは最初のパスで伸長を調べ、超えたら**破断**する。
     /// 死んでいるスロットのボンドは飛ばす。戻り値は処理したボンド数。
     pub fn solve_bonds(&mut self, iterations: usize) -> usize {
+        // 破断判定: 有限 limit のボンドが1本でもあれば位置を検査して除去する
+        if self.bonds.iter().any(|b| b.limit.is_finite()) {
+            let bonds = std::mem::take(&mut self.bonds);
+            let mut kept = Vec::with_capacity(bonds.len());
+            for b in bonds {
+                let mut broken = false;
+                if b.limit.is_finite() {
+                    if let (Some(sa), Some(sb)) =
+                        (self.index.get(&b.a), self.index.get(&b.b))
+                    {
+                        let (sa, sb) = (*sa, *sb);
+                        if self.alive[sa] && self.alive[sb] {
+                            let pa = self.pos[sa];
+                            let pb = self.pos[sb];
+                            let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                            if dist > 0.0
+                                && (dist - b.rest as f64).abs()
+                                    > b.rest as f64 * b.limit as f64
+                            {
+                                broken = true;
+                                self.bond_breaks += 1;
+                            }
+                        }
+                    }
+                }
+                if !broken {
+                    kept.push(b);
+                }
+            }
+            self.bonds = kept;
+        }
         let mut solved = 0usize;
         for _ in 0..iterations {
             // EntityId → slot は都度解決する（swap_remove で slot は動くため）
-            for (ida, idb, rest) in &self.bonds {
+            for b in &self.bonds {
                 let (Some(sa), Some(sb)) =
-                    (self.index.get(ida), self.index.get(idb))
+                    (self.index.get(&b.a), self.index.get(&b.b))
                 else {
                     continue; // 移籍中 / 未存在
                 };
-                let (a, b) = (*sa, *sb);
-                if !self.alive[a] || !self.alive[b] {
+                let (a, c) = (*sa, *sb);
+                if !self.alive[a] || !self.alive[c] {
                     continue;
                 }
                 let wa = self.inv_mass[a] as f64;
-                let wb = self.inv_mass[b] as f64;
+                let wb = self.inv_mass[c] as f64;
                 let wsum = wa + wb;
                 if wsum <= 0.0 {
                     continue;
                 }
                 let pa = self.pos[a];
-                let pb = self.pos[b];
+                let pb = self.pos[c];
                 let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
                 let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 if dist < 1e-6 {
                     continue;
                 }
-                let diff = (dist - *rest as f64) / dist;
+                let diff = (dist - b.rest as f64) / dist;
                 let wa_w = wa / wsum;
                 let wb_w = wb / wsum;
                 self.pos[a] = [
@@ -459,7 +520,7 @@ impl World {
                     pa[1] + d[1] * wa_w * diff,
                     pa[2] + d[2] * wa_w * diff,
                 ];
-                self.pos[b] = [
+                self.pos[c] = [
                     pb[0] - d[0] * wb_w * diff,
                     pb[1] - d[1] * wb_w * diff,
                     pb[2] - d[2] * wb_w * diff,
@@ -731,5 +792,36 @@ mod bond_tests {
         w.remove_radius([0.0, 0.0, 0.0], 1.0);
         let n = w.solve_bonds(3);
         assert_eq!(n, 0);
+    }
+
+    /// 伸長が限界を超えるとボンドが破断する（城壁崩壊の検証）。
+    #[test]
+    fn bonds_break_when_stretched() {
+        let mut w = World::new();
+        let a = ball(&mut w, 1, [0.0, 0.0, 0.0]);
+        let b = ball(&mut w, 2, [8.0, 0.0, 0.0]); // rest 5.0 → 60% 伸長
+        w.add_bond_limited(a, b, 5.0, 0.1); // 10% で切れる
+        assert_eq!(w.bond_count(), 1);
+        let n = w.solve_bonds(1);
+        assert_eq!(w.bond_count(), 0, "限界を超えたボンドは破断する");
+        assert_eq!(w.bond_breaks(), 1);
+        assert_eq!(n, 0, "破断したボンドは解決されない");
+        // 破断後は solve が何もしない
+        assert_eq!(w.solve_bonds(4), 0);
+        assert_eq!(w.bond_count(), 0);
+    }
+
+    /// 定格距離なら有限 limit のボンドも破断しない（城が立ったまま維持される）。
+    #[test]
+    fn limited_bond_survives_at_rest() {
+        let mut w = World::new();
+        let a = ball(&mut w, 1, [0.0, 0.0, 0.0]);
+        let b = ball(&mut w, 2, [5.0, 0.0, 0.0]);
+        w.add_bond_limited(a, b, 5.0, 0.1);
+        for _ in 0..50 {
+            w.solve_bonds(2);
+        }
+        assert_eq!(w.bond_count(), 1);
+        assert_eq!(w.bond_breaks(), 0);
     }
 }
