@@ -70,6 +70,18 @@ cargo run --release -p krapition-viewer             # GPUビューア（要GPU�
 v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバー分割の見直し等）は [`docs/v0.2-design.md`](./docs/v0.2-design.md) §14 に整理しています。
 セキュリティの現行判断は [`docs/security-v0.2.md`](./docs/security-v0.2.md)（v0.1 からの継承表つき）を参照してください。
 
+## 作業記録（PHASE-*）
+
+各段階の実装記録・判断の根拠はリポジトリルートの `PHASE-*.md` にあります。
+
+| 分野 | 記録 |
+|---|---|
+| TLS・鍵管理 | `PHASE-TLS`（相互 TLS）、`PHASE-KEYFILES`（鍵権限）、`PHASE-VALIDITY`（有効期限）、`PHASE-CERTLIFE`（監視フック・ローテーション手順）、`PHASE-SAN`（SAN 検証）、`PHASE-CRL`（失効検証）、`PHASE-RESUME`（再開は無効維持と判断） |
+| 監査 | `PHASE-AUDIT`（handshake 失敗）、`PHASE-ROLE-AUDIT`（所有権・liveness）、`PHASE-AUDITLOG`（ハッシュチェーン）、`PHASE-AUDITROT`（保持期間） |
+| 物理・同期 | `PHASE-SNAP`（定期スナップショット＋圧縮）、`PHASE-QUANTUM`（時刻量子化）、`PHASE-GHOST`（速度閾値＋差分抑制）、`PHASE-GHOSTFIX`（再起動時陳腐化の修正）、`PHASE-TIMEOUTS`（方針定数化）、`PHASE-MSGCOUNT`（カウンタ正本化） |
+| URI 解決 | `PHASE-URI-TYPES`（parse/format）、`PHASE-RESOLVE`（問合せ窓口）、`PHASE-CLIENTLOOP`（反復ループ）、`PHASE-GOSHIPOWN`（gossip 所有マップ）、`PHASE-RESOLVE-CACHE`（見送り判断） |
+| その他 | `PHASE-BYZANTINE-NOTE`（将来の検証つき宣言の骨子・実装しない） |
+
 ## ライセンス
 
 MIT License
