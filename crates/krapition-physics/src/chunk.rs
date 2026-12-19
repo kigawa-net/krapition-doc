@@ -5,7 +5,7 @@
 //! integrating forward. [`Chunk::advance_to`] integrates positions with
 //! semi-implicit Euler; gravity is a constant acceleration here (uniform
 //! gravity, v0.1 P0). The applied-event log carries the `seq` counter that
-//! later phases use as the cross-node sync point (v0.2 §7).
+//! `krapition-cluster` uses as the cross-node sync point (v0.2 §7).
 
 use crate::event::{Event, EventKind};
 use crate::queue::EventQueue;
