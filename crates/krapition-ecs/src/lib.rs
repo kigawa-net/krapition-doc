@@ -63,6 +63,11 @@ pub struct World {
     /// 静的な箱（部屋の壁・家具・棚など）。ゲーム側が登録し、衝突だけを行う。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     static_boxes: Vec<StaticBox>,
+    /// 距離拘束（ボンド）。球の集まりで好きな形の塊（ジェリー）を作る。
+    /// (id_a, id_b, rest_length)。**EntityId 基準**にすることで、handoff による
+    /// despawn（swap_remove でスロットが詰まる）や領域移動があっても追従できる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bonds: Vec<(EntityId, EntityId, f32)>,
 }
 
 /// 静的な箱コライダー（家具・小物の受け皿）。ゲーム側で `add_static_box` する。
@@ -401,6 +406,65 @@ impl World {
         &self.static_boxes
     }
 
+    /// ボンド（距離拘束）を追加する。EntityId 基準なので handoff や
+    /// swap_remove があっても壊れない。
+    pub fn add_bond(&mut self, id_a: EntityId, id_b: EntityId, rest: f32) {
+        self.bonds.push((id_a, id_b, rest));
+    }
+
+    /// ボンド数（デバッグ・表示用）。
+    pub fn bond_count(&self) -> usize {
+        self.bonds.len()
+    }
+
+    /// 距離拘束を緩和する（PBD 方式: inv_mass で重みづけした補正）。
+    /// 死んでいるスロットのボンドは飛ばす。戻り値は処理したボンド数。
+    pub fn solve_bonds(&mut self, iterations: usize) -> usize {
+        let mut solved = 0usize;
+        for _ in 0..iterations {
+            // EntityId → slot は都度解決する（swap_remove で slot は動くため）
+            for (ida, idb, rest) in &self.bonds {
+                let (Some(sa), Some(sb)) =
+                    (self.index.get(ida), self.index.get(idb))
+                else {
+                    continue; // 移籍中 / 未存在
+                };
+                let (a, b) = (*sa, *sb);
+                if !self.alive[a] || !self.alive[b] {
+                    continue;
+                }
+                let wa = self.inv_mass[a] as f64;
+                let wb = self.inv_mass[b] as f64;
+                let wsum = wa + wb;
+                if wsum <= 0.0 {
+                    continue;
+                }
+                let pa = self.pos[a];
+                let pb = self.pos[b];
+                let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if dist < 1e-6 {
+                    continue;
+                }
+                let diff = (dist - *rest as f64) / dist;
+                let wa_w = wa / wsum;
+                let wb_w = wb / wsum;
+                self.pos[a] = [
+                    pa[0] + d[0] * wa_w * diff,
+                    pa[1] + d[1] * wa_w * diff,
+                    pa[2] + d[2] * wa_w * diff,
+                ];
+                self.pos[b] = [
+                    pb[0] - d[0] * wb_w * diff,
+                    pb[1] - d[1] * wb_w * diff,
+                    pb[2] - d[2] * wb_w * diff,
+                ];
+                solved += 1;
+            }
+        }
+        solved
+    }
+
     /// ゲーム統合用: 全エンティティと静的箱（家具）の衝突を解決する。
     /// 球 vs AABB: 最近接点への押し出し + 反発 + 接線摩擦。
     /// 戻り値は接触したエンティティ数。
@@ -588,5 +652,79 @@ mod tests {
         let slot = w.slot_of(EntityId(3)).unwrap();
         assert!(w.is_slot_alive(slot));
         assert_eq!(w.id_at(slot), EntityId(3));
+    }
+}
+
+#[cfg(test)]
+mod bond_tests {
+    use super::*;
+
+    fn ball(w: &mut World, id: u128, p: [f64; 3]) -> EntityId {
+        let id = EntityId(id);
+        w.spawn(
+            id,
+            Transform { position: p, rotation: [0.0; 4] },
+            Velocity { linear: [0.0; 3], angular: [0.0; 3] },
+            RigidBody { inverse_mass: 1.0, friction: 0.0, restitution: 0.0 },
+            0.5,
+        )
+        .unwrap();
+        id
+    }
+
+    /// 正方形のボンドで形が維持されるか（乱れを修正する検証）。
+    #[test]
+    fn bonds_hold_square() {
+        let mut w = World::new();
+        // 正方形の角に配置（少し乱す）
+        let corners = [
+            [-2.5, -2.5, 0.0],
+            [2.5, -2.5, 0.0],
+            [2.5, 2.5, 0.0],
+            [-2.5, 2.5, 0.0],
+        ];
+        let ids: Vec<EntityId> = corners
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                ball(&mut w, 100 + i as u128, [p[0], p[1] + 0.3 * i as f64, p[2]])
+            })
+            .collect();
+        let s = 5.0f32;
+        w.add_bond(ids[0], ids[1], s);
+        w.add_bond(ids[1], ids[2], s);
+        w.add_bond(ids[2], ids[3], s);
+        w.add_bond(ids[3], ids[0], s);
+        // spawn 時に少し乱している（+0.3*i）ので、ボンドがそれを修正する
+        for _ in 0..50 {
+            w.solve_bonds(4);
+        }
+        let pos = w.col_pos();
+        let d01 = dist(pos[0], pos[1]);
+        let d12 = dist(pos[1], pos[2]);
+        let d23 = dist(pos[2], pos[3]);
+        let d03 = dist(pos[0], pos[3]);
+        // すべての拘束距離が rest に戻っている
+        assert!((d01 - 5.0).abs() < 0.5, "d01={d01}");
+        assert!((d12 - 5.0).abs() < 0.5, "d12={d12}");
+        assert!((d23 - 5.0).abs() < 0.5, "d23={d23}");
+        assert!((d03 - 5.0).abs() < 0.5, "d03={d03}");
+    }
+
+    fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    }
+
+    /// 死んだスロットのボンドはスキップされる（パニックしない）。
+    #[test]
+    fn bonds_skip_dead_slots() {
+        let mut w = World::new();
+        let a = ball(&mut w, 1, [0.0, 0.0, 0.0]);
+        let b = ball(&mut w, 2, [1.0, 0.0, 0.0]);
+        w.add_bond(a, b, 5.0);
+        w.remove_radius([0.0, 0.0, 0.0], 1.0);
+        let n = w.solve_bonds(3);
+        assert_eq!(n, 0);
     }
 }

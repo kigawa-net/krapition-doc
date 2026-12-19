@@ -173,6 +173,8 @@ struct App {
     sb_reset: bool,
     sb_frame: u64,
     sb_burst: u64,
+    /// 1-5 キー: 図形スタンプのリクエスト（丸/四角/三角/星/ハート）
+    sb_stamp_req: Option<u8>,
 }
 
 impl App {
@@ -220,6 +222,7 @@ impl App {
             sb_reset: false,
             sb_frame: 0,
             sb_burst: 0,
+            sb_stamp_req: None,
             cycle_sec: std::env::var("KRAPITION_CYCLE_SEC")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
@@ -253,6 +256,12 @@ impl App {
                 self.sb_rmb = (t * 3.0).fract() < 0.05;
                 self.sb_pan_keys[0] = t > 9.0;
                 self.sb_zoom = 1.0 + 0.3 * ((t * 0.5).sin() as f32);
+                // 図形スタンプ（丸・星・ハート）
+                self.sb_stamp_req = if (t * 2.0).fract() < 0.03 && t > 0.5 && t < 9.0 {
+                    Some(1 + ((t * 2.0) as u8) % 5)
+                } else {
+                    None
+                };
                 let px = 640.0 + 220.0 * (t as f32 * 0.8).sin();
                 let py = 400.0 + 140.0 * (t as f32 * 0.6).cos();
                 self.sb_point_px = Some((px, py));
@@ -310,6 +319,14 @@ impl App {
                             let er = if self.room { 3.5 } else { 12.0 };
                             let _ = chunk.world_mut().remove_radius(point, er);
                             tool = SbMode::Erase;
+                        }
+                        if let Some(kind) = self.sb_stamp_req.take() {
+                            // 1-5: 好きな形の図形（球の塊 + ボンド）を置く
+                            let pr = if self.room { 0.8 } else { 0.65 };
+                            let burst = self.sb_burst;
+                            let _ = sb_stamp(chunk.world_mut(), kind, point, pr, burst);
+                            self.sb_burst += 1;
+                            tool = SbMode::Stamp;
                         }
                         if self.sb_pour_held {
                             // Space 長押し: カーソル上空から連続注入
@@ -376,12 +393,16 @@ impl App {
             // 粒子間接触（数が多いときは 1 フレームおきで負荷を抑える）
             self.sb_frame += 1;
             if self.room {
+                let _ = chunk.world_mut().solve_bonds(3);
                 let contacts = detect_collisions(chunk.world(), 3.0);
                 resolve_contacts(chunk.world_mut(), &contacts);
+                let _ = chunk.world_mut().solve_bonds(2);
                 self.last_contacts = contacts.len();
             } else if chunk.world().alive_count() < 8000 || self.sb_frame.is_multiple_of(2) {
+                let _ = chunk.world_mut().solve_bonds(3);
                 contacts = detect_collisions(chunk.world(), 1.3);
                 resolve_contacts(chunk.world_mut(), &contacts);
+                let _ = chunk.world_mut().solve_bonds(2);
                 self.last_contacts = contacts.len();
             }
         }
@@ -509,6 +530,7 @@ impl App {
                     ui.separator();
                     ui.label(format!("mode: {sb_hud_mode}"));
                     ui.label("左ドラッグ: 固体球 / 右クリック: 押し出し / Space: 砂を注入（連続）");
+                    ui.label("1-5: 図形を置く（丸/四角/三角/星/ハート）");
                     ui.label("E: 削る / R: リセット / P: 一時停止");
                     ui.label("ホイール: ズーム / 矢印キー: パン");
                 } else {
@@ -715,6 +737,11 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(KeyCode::ArrowRight) => self.sb_pan_keys[1] = pressed,
                     PhysicalKey::Code(KeyCode::ArrowUp) => self.sb_pan_keys[2] = pressed,
                     PhysicalKey::Code(KeyCode::ArrowDown) => self.sb_pan_keys[3] = pressed,
+                    PhysicalKey::Code(KeyCode::Digit1) if pressed => self.sb_stamp_req = Some(1),
+                    PhysicalKey::Code(KeyCode::Digit2) if pressed => self.sb_stamp_req = Some(2),
+                    PhysicalKey::Code(KeyCode::Digit3) if pressed => self.sb_stamp_req = Some(3),
+                    PhysicalKey::Code(KeyCode::Digit4) if pressed => self.sb_stamp_req = Some(4),
+                    PhysicalKey::Code(KeyCode::Digit5) if pressed => self.sb_stamp_req = Some(5),
                     _ => {}
                 }
             }
@@ -1185,6 +1212,7 @@ enum SbMode {
     Thrust,
     Pour,
     Erase,
+    Stamp,
 }
 
 impl SbMode {
@@ -1195,6 +1223,7 @@ impl SbMode {
             SbMode::Thrust => "押し出し",
             SbMode::Pour => "注入",
             SbMode::Erase => "削る",
+            SbMode::Stamp => "図形を置く",
         }
     }
     fn color(&self) -> egui::Color32 {
@@ -1204,6 +1233,7 @@ impl SbMode {
             SbMode::Thrust => egui::Color32::from_rgba_unmultiplied(255, 150, 90, 230),
             SbMode::Pour => egui::Color32::from_rgba_unmultiplied(140, 230, 160, 230),
             SbMode::Erase => egui::Color32::from_rgba_unmultiplied(255, 130, 170, 230),
+            SbMode::Stamp => egui::Color32::from_rgba_unmultiplied(200, 190, 255, 230),
         }
     }
     fn by_name(n: &str) -> SbMode {
@@ -1212,6 +1242,7 @@ impl SbMode {
             "押し出し" => SbMode::Thrust,
             "注入" => SbMode::Pour,
             "削る" => SbMode::Erase,
+            "図形を置く" => SbMode::Stamp,
             _ => SbMode::Idle,
         }
     }
@@ -1297,6 +1328,116 @@ fn sb_pour(
     count
 }
 
+/// 図形の球オフセット一覧（中心基準の hex 格子）。
+/// kind: 1=丸 2=四角 3=三角 4=星 5=ハート
+fn shape_points(kind: u8, spacing: f64) -> Vec<[f64; 2]> {
+    // 5 角星の頂点（外径 6 / 内径 2.7、尖りが上）
+    let star_poly: Vec<[f64; 2]> = (0..10)
+        .map(|i| {
+            let ang = std::f64::consts::FRAC_PI_2 + (i as f64) * std::f64::consts::TAU / 10.0;
+            let r = if i % 2 == 0 { 8.0 } else { 3.4 };
+            [ang.cos() * r, ang.sin() * r]
+        })
+        .collect();
+    let point_in_poly = |px: f64, py: f64, poly: &[[f64; 2]]| -> bool {
+        let mut inside = false;
+        let n = poly.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = (poly[i][0], poly[i][1]);
+            let (xj, yj) = (poly[j][0], poly[j][1]);
+            if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let mut pts = Vec::new();
+    let mut row = 0i32;
+    let mut y = -8.0f64;
+    while y <= 8.0 {
+        let x0 = if row % 2 == 0 { 0.0 } else { -spacing * 0.5 };
+        let mut x = -8.0f64 + x0;
+        while x <= 8.0 {
+            let keep = match kind {
+                1 => x * x + y * y <= 56.0,
+                2 => x.abs() <= 6.5 && y.abs() <= 6.5,
+                3 => y >= -6.5 && y <= 6.5 && x.abs() <= (y + 6.5) * 0.95,
+                4 => point_in_poly(x, y, &star_poly),
+                _ => {
+                    // ハート: (u²+v²−1)³ − u²·v³ ≤ 0（ふくらみが上、尖りが下）
+                    let u = x / 3.9;
+                    let v = y / 3.9 + 0.25;
+                    let f = (u * u + v * v - 1.0).powi(3) - u * u * v.powi(3);
+                    f <= 0.0
+                }
+            };
+            if keep {
+                pts.push([x, y]);
+            }
+            x += spacing;
+        }
+        y += spacing * 0.87;
+        row += 1;
+    }
+    pts
+}
+
+/// 好きな形の図形を「球の塊 + ボンド」で置く。
+/// 戻り値は (追加した球数, ボンド一覧)。ボンド一覧は他ノードにも複製して
+/// 使う（EntityId 基準なので、自ノードに実体があるときだけ活性化する）。
+fn sb_stamp(
+    world: &mut krapition_ecs::World,
+    kind: u8,
+    center: [f64; 3],
+    pr: f32,
+    burst: u64,
+) -> (usize, Vec<(krapition_ecs::EntityId, krapition_ecs::EntityId, f32)>) {
+    let spacing = (pr * 2.0 * 1.15).max(1.15) as f64;
+    let pts = shape_points(kind, spacing);
+    if pts.is_empty() {
+        return (0, Vec::new());
+    }
+    let seed = 0x5C00_0000_0000_0001u64.wrapping_add(burst);
+    let id_of = |i: usize| krapition_ecs::EntityId(((seed as u128) << 64) | (i as u128));
+    // 格子どおりの**正確な位置**に球を直接 spawn する（形は出現時から正しい）。
+    // ボンドはその形を維持するための距離拘束（PBD）。固めた状態から展開させる
+    // のは不安定だったため、この方式にした。
+    for (i, [dx, dy]) in pts.iter().enumerate() {
+        let _ = world.spawn(
+            id_of(i),
+            krapition_ecs::Transform {
+                position: [center[0] + dx, center[1] + dy, center[2]],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            krapition_ecs::Velocity { linear: [0.0; 3], angular: [0.0; 3] },
+            krapition_ecs::RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.0,
+                restitution: 0.25,
+            },
+            pr,
+        );
+    }
+    let n = pts.len();
+    let link = (spacing * 1.55) as f32;
+    let mut bond_list = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let dx = pts[i][0] - pts[j][0];
+            let dy = pts[i][1] - pts[j][1];
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= link as f64 {
+                let rest = d as f32;
+                world.add_bond(id_of(i), id_of(j), rest);
+                bond_list.push((id_of(i), id_of(j), rest));
+            }
+        }
+    }
+    (n, bond_list)
+}
+
 /// 撮影用の演出スクリプト（実時間 1 倍速前提）。カーソル経路は sb_path。
 fn sb_path(tt: f64) -> [f64; 3] {
     let lerp = |t0: f64, t1: f64, ax: f64, ay: f64, bx: f64, by: f64| {
@@ -1313,18 +1454,20 @@ fn sb_path(tt: f64) -> [f64; 3] {
         [62.0, 12.0, 50.0]
     } else if tt < 3.2 {
         lerp(2.2, 3.2, 100.0, 14.0, 118.0, 11.0)
-    } else if tt < 4.1 {
-        [110.0, 16.0, 50.0]
-    } else if tt < 4.5 {
-        [118.0, 16.0, 50.0]
-    } else if tt < 5.75 {
-        lerp(4.5, 5.75, 135.0, 16.0, 140.0, 8.0)
-    } else if tt < 6.6 {
-        [120.0, 18.0, 50.0]
-    } else if tt < 7.25 {
-        [120.0, 20.0, 50.0]
+    } else if tt < 4.3 {
+        [70.0, 18.0, 50.0]
+    } else if tt < 5.0 {
+        lerp(4.3, 5.0, 70.0, 18.0, 60.0, 10.0)
+    } else if tt < 5.9 {
+        [60.0, 10.0, 50.0]
+    } else if tt < 6.0 {
+        // ハート（x=150 の床に落ちた図形）のもとへダッシュ
+        lerp(5.9, 6.0, 60.0, 10.0, 150.0, 8.0)
+    } else if tt < 7.5 {
+        // ハートを掴んで境界 x=100 を越えて引きずる（所有権が移り色が変わる）
+        lerp(6.0, 7.5, 150.0, 8.0, 60.0, 8.0)
     } else {
-        lerp(7.25, 8.0, 120.0, 20.0, 88.0, 14.0)
+        [60.0, 8.0, 50.0]
     }
 }
 
@@ -1335,6 +1478,7 @@ struct SbCmd {
     pour: usize,
     thrust: bool,
     thrust_point: [f64; 3],
+    stamps: Vec<(u8, f64, f64)>,
     mode: SbMode,
 }
 
@@ -1351,17 +1495,23 @@ fn sb_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
         (55.0, 2500)
     } else if crossed(2.2) {
         (100.0, 2500)
-    } else if crossed(4.5) {
-        (150.0, 2500)
     } else {
         (0.0, 0)
     };
+    // 好きな形を置く（球の塊 + ボンド = ジェリー）
+    let stamps = [
+        (3.5, 4u8, 55.0, 24.0),  // 星（A 側）
+        (3.6, 5u8, 150.0, 24.0), // ハート（B 側。後半で境界を越えて引きずる）
+        (4.5, 1u8, 70.0, 30.0),  // 丸
+    ]
+    .iter()
+    .filter(|(at, _, _, _)| crossed(*at))
+    .map(|(_, k, x, y)| (*k, *x, *y))
+    .collect::<Vec<_>>();
     let (thrust, thrust_point) = if crossed(1.5) {
         (true, [62.0, 8.0, 50.0])
     } else if crossed(3.0) {
         (true, [100.0, 8.0, 50.0])
-    } else if crossed(6.2) {
-        (true, [145.0, 8.0, 50.0])
     } else {
         (false, [0.0; 3])
     };
@@ -1370,6 +1520,8 @@ fn sb_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
         mode = SbMode::Thrust;
     } else if pour > 0 {
         mode = SbMode::Pour;
+    } else if !stamps.is_empty() {
+        mode = SbMode::Stamp;
     } else {
         let sp = (cursor_vel[0] * cursor_vel[0] + cursor_vel[1] * cursor_vel[1]).sqrt();
         if sp > 1.5 {
@@ -1383,6 +1535,7 @@ fn sb_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
         pour,
         thrust,
         thrust_point,
+        stamps,
         mode,
     }
 }
@@ -1392,6 +1545,8 @@ fn sb_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
 struct SbSnap {
     a: Vec<[f32; 3]>,
     b: Vec<[f32; 3]>,
+    ra: Vec<f32>,
+    rb: Vec<f32>,
     handoffs: usize,
     step: usize,
     sim: f64,
@@ -1512,20 +1667,51 @@ fn spawn_sandbox_cluster(
                     })
                     .await;
                 }
-                if cmd.pour > 0 || cmd.thrust {
+                if !cmd.stamps.is_empty() {
+                    // 図形を置く。ボンドは両ノードに複製する（EntityId 基準なので
+                    // 自ノードに実体があるときだけ活性化する → 境界を越えても
+                    // 形が保たれる。handoff とボンドが連携するデモになる）
+                    for (kind, sx, sy) in &cmd.stamps {
+                        let (owner, cid, other, ocid) =
+                            if *sx < 100.0 { (&a, C1, &b, C2) } else { (&b, C2, &a, C1) };
+                        let k = *kind;
+                        let p = [*sx, *sy, 50.0];
+                        let burst = step as u64;
+                        let bonds = owner
+                            .with_world_mut(cid, move |w| {
+                                sb_stamp(w, k, p, 0.8, burst)
+                            })
+                            .await;
+                        if let Some((_, bond_list)) = bonds {
+                            other
+                                .with_world_mut(ocid, move |w| {
+                                    for (ida, idb, r) in &bond_list {
+                                        w.add_bond(*ida, *idb, *r);
+                                    }
+                                })
+                                .await;
+                        }
+                    }
+                    spawned += cmd.stamps.len();
+                }
+                if cmd.pour > 0 || cmd.thrust || !cmd.stamps.is_empty() {
                     last_event_t = t;
                 }
-                // 物理ステップ（両ノード）+ 粒子間の接触解決（堆積させる）
+                // 物理ステップ（両ノード）+ ボンド + 粒子間の接触解決（堆積させる）
                 let _ = a.step_chunk_until(C1, t).await;
                 let _ = b.step_chunk_until(C2, t).await;
                 let _ = a.with_world_mut(C1, |w| {
+                    w.solve_bonds(6);
                     let c = detect_collisions(w, 1.15);
                     resolve_contacts(w, &c);
+                    w.solve_bonds(4);
                 })
                 .await;
                 let _ = b.with_world_mut(C2, |w| {
+                    w.solve_bonds(6);
                     let c = detect_collisions(w, 1.15);
                     resolve_contacts(w, &c);
+                    w.solve_bonds(4);
                 })
                 .await;
                 // シーン衝突（ゲーム側）: 固体球カーソルと床・壁
@@ -1570,18 +1756,22 @@ fn spawn_sandbox_cluster(
                 if let Some(w) = a.clone_world(C1).await {
                     let pos = w.col_pos();
                     let alive = w.col_alive();
+                    let rad = w.col_radius();
                     for (i, al) in alive.iter().enumerate() {
                         if *al {
                             s.a.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.ra.push(rad[i]);
                         }
                     }
                 }
                 if let Some(w) = b.clone_world(C2).await {
                     let pos = w.col_pos();
                     let alive = w.col_alive();
+                    let rad = w.col_radius();
                     for (i, al) in alive.iter().enumerate() {
                         if *al {
                             s.b.push([pos[i][0] as f32, pos[i][1] as f32, pos[i][2] as f32]);
+                            s.rb.push(rad[i]);
                         }
                     }
                 }
@@ -1639,11 +1829,13 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
             sim_time += 1.0 / 30.0;
             // このフレームの物理チックを依頼（1 フレーム = 1 チック）
             let _ = tick_tx.send(());
-            let (sa, sb_pos, handoffs, step, sim, mode_name, point, flash_age, spawned) = {
+            let (sa, sb_pos, ra, rb, handoffs, step, sim, mode_name, point, flash_age, spawned) = {
                 let s = snap.read().unwrap();
                 (
                     s.a.clone(),
                     s.b.clone(),
+                    s.ra.clone(),
+                    s.rb.clone(),
                     s.handoffs,
                     s.step,
                     s.sim,
@@ -1653,8 +1845,12 @@ fn run_capture_sandbox(dir: &str, frames: usize) -> Result<(), Box<dyn std::erro
                     s.spawned,
                 )
             };
-            let instances =
-                pack_owner_instances(&sa, &sb_pos, &camera, entity_count(), glow, 1.0);
+            // 小物は実半径で描く（図形スタンプの球が砂より大きく見えて識別できる）
+            let pts_a: Vec<([f32; 3], f32)> =
+                sa.iter().zip(ra.iter()).map(|(p, r)| (*p, *r)).collect();
+            let pts_b: Vec<([f32; 3], f32)> =
+                sb_pos.iter().zip(rb.iter()).map(|(p, r)| (*p, *r)).collect();
+            let instances = pack_room_instances(&pts_a, &pts_b, &camera, glow);
             let vp = camera.view_proj();
             let fwd = (camera.target - camera.eye).normalize();
             let right = fwd.cross(camera.up).normalize();
@@ -2087,6 +2283,7 @@ fn room_timeline(t: f64, prev_t: f64, dt: f64) -> SbCmd {
         pour,
         thrust,
         thrust_point,
+        stamps: Vec::new(),
         mode,
     }
 }
