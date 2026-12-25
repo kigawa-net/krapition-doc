@@ -80,6 +80,7 @@ pub enum NodeError {
     Timeout,
     ShutDown,
     BadTime(String),
+    InvalidArg(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -92,11 +93,34 @@ impl std::fmt::Display for NodeError {
             NodeError::Timeout => write!(f, "timed out waiting for peer"),
             NodeError::ShutDown => write!(f, "node is shut down"),
             NodeError::BadTime(e) => write!(f, "bad time advance: {e}"),
+            NodeError::InvalidArg(e) => write!(f, "invalid argument: {e}"),
         }
     }
 }
 
 impl std::error::Error for NodeError {}
+
+/// 動的リサイズ（分割）の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitReport {
+    pub chunk: ChunkId,
+    pub new_chunk: ChunkId,
+    /// 新しいチャンクへ移ったエンティティ数
+    pub moved: usize,
+    /// 元のチャンクに残ったエンティティ数
+    pub remaining: usize,
+    /// 平面をまたいで切ったボンド数
+    pub cut_bonds: usize,
+}
+
+/// 動的リサイズ（統合）の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReport {
+    pub keep: ChunkId,
+    pub absorbed: ChunkId,
+    /// 統合後のエンティティ数
+    pub entities: usize,
+}
 
 pub struct Node {
     id: NodeId,
@@ -705,6 +729,172 @@ impl Node {
             .await;
         }
         Ok(accepted)
+    }
+
+    // ---- dynamic resize (split / merge) ----
+
+    /// 所有チャンクを平面 `pos[axis] = coord` で 2 つに分割する（動的リサイズ）。
+    ///
+    /// 元のチャンクは `coord` 未満の側を保持し（bounds の max を coord に詰める）、
+    /// `coord` 以上側が新しいチャンク `new_id` として同じノードの Active になる
+    /// （bounds の min を coord にする）。新しいチャンクはそのまま
+    /// [`Node::migrate_chunk_to`] で別ノードへ移せる。
+    /// 隣接（neighbors）の張り直しは移譲と同じくアプリ側の責任。
+    pub async fn split_chunk(
+        &self,
+        chunk_id: ChunkId,
+        new_id: ChunkId,
+        axis: usize,
+        coord: f64,
+    ) -> Result<SplitReport, NodeError> {
+        if axis > 2 {
+            return Err(NodeError::InvalidArg(format!(
+                "split axis {axis} out of range"
+            )));
+        }
+        let old_bounds = {
+            let b = self.bounds.lock().await;
+            match b.get(&chunk_id) {
+                Some(bounds) => *bounds,
+                None => {
+                    return Err(NodeError::InvalidArg(format!(
+                        "chunk {chunk_id} has no bounds"
+                    )))
+                }
+            }
+        };
+        if !(coord > old_bounds.min[axis] && coord < old_bounds.max[axis]) {
+            return Err(NodeError::InvalidArg(format!(
+                "split coord {coord} outside ({}, {}) on axis {axis}",
+                old_bounds.min[axis], old_bounds.max[axis]
+            )));
+        }
+        let mut roles = self.roles.lock().await;
+        if roles.contains_key(&new_id) {
+            return Err(NodeError::InvalidArg(format!(
+                "chunk {new_id} already exists"
+            )));
+        }
+        let (new_chunk, cut_bonds, remaining, epoch) = match roles.get_mut(&chunk_id) {
+            Some(Role::Active { chunk, epoch }) => {
+                let (world, cut) = chunk.world_mut().split_by_plane(axis, coord);
+                let remaining = chunk.world().alive_count();
+                let new_chunk = Chunk::new_split(chunk, world);
+                (new_chunk, cut, remaining, *epoch)
+            }
+            Some(_) => return Err(NodeError::NotActive(chunk_id)),
+            None => return Err(NodeError::NoRole(chunk_id)),
+        };
+        let moved = new_chunk.world().alive_count();
+        roles.insert(new_id, Role::Active { chunk: new_chunk, epoch });
+        drop(roles);
+
+        let mut b = self.bounds.lock().await;
+        let mut lo = old_bounds;
+        lo.max[axis] = coord;
+        let mut hi = old_bounds;
+        hi.min[axis] = coord;
+        b.insert(chunk_id, lo);
+        b.insert(new_id, hi);
+        Ok(SplitReport {
+            chunk: chunk_id,
+            new_chunk: new_id,
+            moved,
+            remaining,
+            cut_bonds,
+        })
+    }
+
+    /// 同じノード上の 2 つの Active チャンクを 1 つに統合する。
+    ///
+    /// `absorb` の全エンティティを `keep` に移し、`absorb` のロールを消す。
+    /// bounds は 2 つの和集合になる。別ノードにあるチャンクは、先に
+    /// [`Node::migrate_chunk_to`] で同じノードへ寄せてから呼ぶ。
+    /// `absorb` を指していた隣接・ゴースト・キャッシュは掃除するが、
+    /// 新しい隣接関係の張り直しはアプリ側の責任。
+    pub async fn merge_chunks(
+        &self,
+        keep: ChunkId,
+        absorb: ChunkId,
+    ) -> Result<MergeReport, NodeError> {
+        if keep == absorb {
+            return Err(NodeError::InvalidArg("merge keep == absorb".into()));
+        }
+        let (kb, ab) = {
+            let b = self.bounds.lock().await;
+            match (b.get(&keep), b.get(&absorb)) {
+                (Some(k), Some(a)) => (*k, *a),
+                _ => {
+                    return Err(NodeError::InvalidArg(format!(
+                        "merge: missing bounds for {keep} or {absorb}"
+                    )))
+                }
+            }
+        };
+        let mut roles = self.roles.lock().await;
+        if !matches!(roles.get(&keep), Some(Role::Active { .. })) {
+            return Err(NodeError::NotActive(keep));
+        }
+        let absorb_chunk = match roles.remove(&absorb) {
+            Some(Role::Active { chunk, .. }) => chunk,
+            Some(other) => {
+                roles.insert(absorb, other);
+                return Err(NodeError::NotActive(absorb));
+            }
+            None => return Err(NodeError::NoRole(absorb)),
+        };
+        let entities = match roles.get_mut(&keep) {
+            Some(Role::Active { chunk, .. }) => {
+                chunk.world_mut().absorb(absorb_chunk.world());
+                chunk.world().alive_count()
+            }
+            _ => unreachable!("checked Active above"),
+        };
+        drop(roles);
+
+        let bounds = Bounds {
+            min: [
+                kb.min[0].min(ab.min[0]),
+                kb.min[1].min(ab.min[1]),
+                kb.min[2].min(ab.min[2]),
+            ],
+            max: [
+                kb.max[0].max(ab.max[0]),
+                kb.max[1].max(ab.max[1]),
+                kb.max[2].max(ab.max[2]),
+            ],
+        };
+        {
+            let mut b = self.bounds.lock().await;
+            b.insert(keep, bounds);
+            b.remove(&absorb);
+        }
+        {
+            let mut nb = self.neighbors.lock().await;
+            nb.remove(&absorb);
+            for list in nb.values_mut() {
+                list.retain(|n| n.chunk != absorb);
+            }
+        }
+        self.ghosts
+            .lock()
+            .await
+            .retain(|&(mine, other), _| mine != absorb && other != absorb);
+        self.ghost_baseline
+            .lock()
+            .await
+            .retain(|&(mine, other), _| mine != absorb && other != absorb);
+        self.pending_handoffs.lock().await.retain(|&(c, _), _| c != absorb);
+        self.snap_cache.lock().await.remove(&absorb);
+        self.work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&absorb);
+        Ok(MergeReport {
+            keep,
+            absorbed: absorb,
+            entities,
+        })
     }
 
     // ---- transport plumbing ----
@@ -1868,6 +2058,135 @@ mod tests {
         assert_eq!(again[0].1, 0, "work resets after take");
         assert_eq!(again[0].2, 1);
         n.shutdown().await;
+    }
+
+    fn world_with_xs(xs: &[f64]) -> krapition_physics::krapition_ecs::World {
+        use krapition_physics::krapition_ecs::{EntityId, RigidBody, Transform, Velocity};
+        let mut w = krapition_physics::krapition_ecs::World::new();
+        for (i, x) in xs.iter().enumerate() {
+            w.spawn(
+                EntityId(i as u128 + 1),
+                Transform {
+                    position: [*x, 5.0, 5.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                Velocity {
+                    linear: [1.0, 0.0, 0.0],
+                    angular: [0.0; 3],
+                },
+                RigidBody {
+                    inverse_mass: 1.0,
+                    friction: 0.3,
+                    restitution: 0.3,
+                },
+                0.5,
+            )
+            .unwrap();
+        }
+        w
+    }
+
+    #[tokio::test]
+    async fn split_chunk_partitions_bounds_and_can_migrate() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
+
+        let bounds = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [100.0, 10.0, 10.0],
+        };
+        a.add_active_chunk(
+            7,
+            Chunk::new(world_with_xs(&[10.0, 30.0, 70.0, 90.0]), [0.0; 3]),
+            1,
+        )
+        .await;
+        a.set_bounds(7, bounds).await;
+
+        let rep = a.split_chunk(7, 8, 0, 50.0).await.unwrap();
+        assert_eq!(rep.moved, 2);
+        assert_eq!(rep.remaining, 2);
+        assert_eq!(rep.cut_bonds, 0);
+        // 新しいチャンクは同じノードの Active で、境界が 2 つに割れる
+        assert!(a.is_active(8).await);
+        assert_eq!(
+            a.bounds_of(7).await,
+            Some(Bounds {
+                min: [0.0, 0.0, 0.0],
+                max: [50.0, 10.0, 10.0]
+            })
+        );
+        assert_eq!(
+            a.bounds_of(8).await,
+            Some(Bounds {
+                min: [50.0, 0.0, 0.0],
+                max: [100.0, 10.0, 10.0]
+            })
+        );
+        let w7 = a.clone_world(7).await.unwrap();
+        let w8 = a.clone_world(8).await.unwrap();
+        assert_eq!(w7.alive_count(), 2);
+        assert_eq!(w8.alive_count(), 2);
+        assert!(w8.col_pos().iter().all(|p| p[0] >= 50.0));
+        assert!(w7.col_pos().iter().all(|p| p[0] < 50.0));
+        // 速度も保たれている
+        assert!(w8.col_vel().iter().all(|v| v[0] == 1.0));
+
+        // 新チャンクを peer へ移せる（owner が変わる）
+        assert!(a.migrate_chunk_to(8, b.my_id()).await.unwrap());
+        assert!(!a.is_active(8).await);
+        wait_for(|| async { b.is_active(8).await }, 3000, "b active 8").await;
+        assert_eq!(b.clone_world(8).await.unwrap().alive_count(), 2);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn merge_chunks_unions_entities_and_bounds() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let bounds = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [100.0, 10.0, 10.0],
+        };
+        a.add_active_chunk(
+            7,
+            Chunk::new(world_with_xs(&[10.0, 30.0, 70.0, 90.0]), [0.0; 3]),
+            1,
+        )
+        .await;
+        a.set_bounds(7, bounds).await;
+        a.split_chunk(7, 8, 0, 50.0).await.unwrap();
+
+        let rep = a.merge_chunks(7, 8).await.unwrap();
+        assert_eq!(rep.keep, 7);
+        assert_eq!(rep.absorbed, 8);
+        assert_eq!(rep.entities, 4);
+        assert!(a.is_active(7).await);
+        assert_eq!(a.chunk_seq(8).await, None, "absorbed chunk is gone");
+        assert_eq!(a.bounds_of(7).await, Some(bounds));
+        assert_eq!(a.bounds_of(8).await, None);
+        assert_eq!(a.clone_world(7).await.unwrap().alive_count(), 4);
+
+        // 消えたチャンクの統合・同じチャンク同士・範囲外の分割はエラー
+        assert!(a.merge_chunks(7, 8).await.is_err());
+        assert!(a.merge_chunks(7, 7).await.is_err());
+        assert!(a.split_chunk(7, 9, 0, 500.0).await.is_err());
+        assert!(a.split_chunk(7, 9, 3, 50.0).await.is_err());
+
+        a.shutdown().await;
     }
 
     #[tokio::test]

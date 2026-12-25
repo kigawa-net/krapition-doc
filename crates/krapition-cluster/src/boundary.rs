@@ -45,6 +45,11 @@ impl Node {
         self.bounds.lock().await.insert(chunk, bounds);
     }
 
+    /// 登録されているチャンク境界を返す。
+    pub async fn bounds_of(&self, chunk: ChunkId) -> Option<Bounds> {
+        self.bounds.lock().await.get(&chunk).copied()
+    }
+
     pub async fn add_neighbor(&self, chunk: ChunkId, neighbor: Neighbor) {
         // One entry per neighbor chunk: re-adding (e.g. after an ownership
         // change) replaces instead of duplicating sends.
@@ -54,6 +59,17 @@ impl Node {
             list[pos] = neighbor;
         } else {
             list.push(neighbor);
+        }
+    }
+
+    /// チャンクの隣接リストを丸ごと差し替える（分割・統合後の張り直し用）。
+    /// 空なら項目ごと消す。
+    pub async fn set_neighbors(&self, chunk: ChunkId, list: Vec<Neighbor>) {
+        let mut map = self.neighbors.lock().await;
+        if list.is_empty() {
+            map.remove(&chunk);
+        } else {
+            map.insert(chunk, list);
         }
     }
 

@@ -74,6 +74,24 @@ impl Chunk {
         }
     }
 
+    /// 分割で子チャンクを作る: world と重力を引き継ぎ、時計（time）を元チャンクに揃える。
+    /// seq / log は 0 から始まる（新しいチャンクのログは独立）。
+    pub fn new_split(parent: &Chunk, world: World) -> Self {
+        Self {
+            world,
+            queue: EventQueue::new(),
+            time: parent.time,
+            seq: 0,
+            gravity: parent.gravity,
+            log: Vec::new(),
+            log_base: 0,
+        }
+    }
+
+    pub fn gravity(&self) -> [f64; 3] {
+        self.gravity
+    }
+
     pub fn time(&self) -> f64 {
         self.time
     }
@@ -421,5 +439,19 @@ mod tests {
         c2.restore(&old); // seq 3 <= base 6: nothing retained, no panic.
         assert!(c2.log().is_empty());
         assert_eq!(c2.seq(), 3);
+    }
+
+    #[test]
+    fn new_split_inherits_time_and_gravity() {
+        let mut parent = Chunk::new(genesis(), [0.0, -3.0, 0.0]);
+        parent.step_until(2.0).unwrap();
+        let child = Chunk::new_split(&parent, World::new());
+        assert_eq!(child.time(), 2.0);
+        assert_eq!(child.gravity(), [0.0, -3.0, 0.0]);
+        assert_eq!(child.seq(), 0);
+        // 新しいチャンクはそのまま時刻を進められる（dt=0 ではなく前進）
+        let mut child = child;
+        child.advance_to(2.5).unwrap();
+        assert_eq!(child.time(), 2.5);
     }
 }

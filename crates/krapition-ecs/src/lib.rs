@@ -166,6 +166,116 @@ impl World {
         true
     }
 
+    /// 平面 `pos[axis] = coord` でエンティティを 2 つに分ける（動的チャンク分割の土台）。
+    ///
+    /// `coord` 以上側の生きているエンティティを新しい [`World`] に移して返す。
+    /// `self` には `coord` 未満が残る。
+    /// - 静的箱は両方の World に複製する（シーン形状はどちらのチャンクにも要る）
+    /// - ボンドは両端が同じ側にあるものだけ残し、平面をまたぐものは切る
+    ///   （戻り値の 2 番目 = 切った本数）
+    pub fn split_by_plane(&mut self, axis: usize, coord: f64) -> (World, usize) {
+        assert!(axis < 3, "axis must be 0..=2");
+        let mut child = World::new();
+        child.bond_dt = self.bond_dt;
+        child.static_boxes = self.static_boxes.clone();
+
+        // 移動対象を先に確定する（despawn は swap_remove でスロットを詰めるため）。
+        let mut moving: Vec<(EntityId, Transform, Velocity, RigidBody, f32)> = Vec::new();
+        for slot in 0..self.ids.len() {
+            if self.alive[slot] && self.pos[slot][axis] >= coord {
+                moving.push((
+                    self.ids[slot],
+                    Transform {
+                        position: self.pos[slot],
+                        rotation: self.rot[slot],
+                    },
+                    Velocity {
+                        linear: self.vel[slot],
+                        angular: self.ang[slot],
+                    },
+                    RigidBody {
+                        inverse_mass: self.inv_mass[slot],
+                        friction: 0.0,
+                        restitution: self.restitution[slot],
+                    },
+                    self.radius[slot],
+                ));
+            }
+        }
+        let moved: std::collections::HashSet<EntityId> =
+            moving.iter().map(|(id, ..)| *id).collect();
+        for (id, transform, velocity, body, radius) in moving {
+            child
+                .spawn(id, transform, velocity, body, radius)
+                .expect("split ids are unique");
+            self.despawn(id);
+        }
+
+        // ボンド: 両端が同じ側のものだけ残す。またぐものは切る。
+        let mut stay_bonds = Vec::new();
+        let mut moved_bonds = Vec::new();
+        let mut cut = 0usize;
+        for b in self.bonds.drain(..) {
+            match (moved.contains(&b.a), moved.contains(&b.b)) {
+                (true, true) => moved_bonds.push(b),
+                (false, false) => stay_bonds.push(b),
+                _ => cut += 1,
+            }
+        }
+        self.bonds = stay_bonds;
+        child.bonds = moved_bonds;
+        (child, cut)
+    }
+
+    /// 別の [`World`] の全エンティティ・ボンド・静的箱を取り込む（チャンク統合の土台）。
+    /// 既に同じ ID があるエンティティはスキップする。戻り値は取り込んだエンティティ数。
+    pub fn absorb(&mut self, other: &World) -> usize {
+        let mut n = 0usize;
+        for slot in 0..other.ids.len() {
+            if !other.alive[slot] || self.index.contains_key(&other.ids[slot]) {
+                continue;
+            }
+            let transform = Transform {
+                position: other.pos[slot],
+                rotation: other.rot[slot],
+            };
+            let velocity = Velocity {
+                linear: other.vel[slot],
+                angular: other.ang[slot],
+            };
+            let body = RigidBody {
+                inverse_mass: other.inv_mass[slot],
+                friction: 0.0,
+                restitution: other.restitution[slot],
+            };
+            if self
+                .spawn(other.ids[slot], transform, velocity, body, other.radius[slot])
+                .is_ok()
+            {
+                n += 1;
+            }
+        }
+        for b in &other.bonds {
+            let known = self.bonds.iter().any(|x| x.a == b.a && x.b == b.b);
+            if !known && self.index.contains_key(&b.a) && self.index.contains_key(&b.b) {
+                self.bonds.push(*b);
+            }
+        }
+        for sb in &other.static_boxes {
+            let dup = self.static_boxes.iter().any(|x| {
+                x.min == sb.min
+                    && x.max == sb.max
+                    && x.restitution == sb.restitution
+                    && x.friction == sb.friction
+            });
+            if !dup {
+                self.static_boxes.push(sb.clone());
+            }
+        }
+        self.bond_breaks += other.bond_breaks;
+        n
+    }
+
     pub fn slot_of(&self, id: EntityId) -> Option<usize> {
         self.index.get(&id).copied()
     }
@@ -788,6 +898,67 @@ mod tests {
         assert!(w.is_slot_alive(slot));
         assert_eq!(w.id_at(slot), EntityId(3));
     }
+
+    #[test]
+    fn split_by_plane_partitions_and_preserves_state() {
+        let mut w = World::new();
+        for i in 1..=4u128 {
+            let (id, mut t, mut v, b) = sample(i);
+            t.position = [i as f64 * 10.0, 1.0, 2.0];
+            v.linear = [i as f32, 0.0, 0.0];
+            v.angular = [0.0, i as f32, 0.0];
+            w.spawn(id, t, v, b, 0.5).unwrap();
+        }
+        w.add_static_box([0.0, 0.0, 0.0], [100.0, 5.0, 5.0], 0.5, 0.2);
+        w.add_bond(EntityId(1), EntityId(2), 1.0);
+        w.add_bond(EntityId(2), EntityId(3), 2.0); // 平面をまたぐ
+        w.add_bond(EntityId(3), EntityId(4), 3.0);
+
+        let (child, cut) = w.split_by_plane(0, 25.0); // 25 以上 → 3, 4 が移る
+        assert_eq!(cut, 1, "またぐボンドは 1 本だけ");
+        assert_eq!(w.alive_count(), 2);
+        assert_eq!(child.alive_count(), 2);
+        assert_eq!(w.bond_count(), 1);
+        assert_eq!(child.bond_count(), 1);
+        // 静的な箱は両方に複製される
+        assert_eq!(w.static_boxes().len(), 1);
+        assert_eq!(child.static_boxes().len(), 1);
+        // 位置・速度・半径が保たれる
+        let s3 = child.slot_of(EntityId(3)).unwrap();
+        assert_eq!(child.col_pos()[s3], [30.0, 1.0, 2.0]);
+        assert_eq!(child.col_vel()[s3], [3.0, 0.0, 0.0]);
+        assert_eq!(child.col_radius()[s3], 0.5);
+        assert_eq!(child.col_restitution()[s3], 0.5);
+        // 元側は残った側だけ
+        assert_eq!(w.slot_of(EntityId(1)).is_some(), true);
+        assert_eq!(w.slot_of(EntityId(3)), None);
+    }
+
+    #[test]
+    fn absorb_merges_split_back_and_dedups_boxes() {
+        let mut w = World::new();
+        for i in 1..=4u128 {
+            let (id, mut t, _, b) = sample(i);
+            t.position = [i as f64 * 10.0, 1.0, 2.0];
+            w.spawn(id, t, Velocity { linear: [0.0; 3], angular: [0.0; 3] }, b, 0.5)
+                .unwrap();
+        }
+        w.add_static_box([0.0; 3], [1.0; 3], 0.5, 0.1);
+        w.add_bond(EntityId(1), EntityId(2), 1.0);
+        w.add_bond(EntityId(3), EntityId(4), 2.0);
+
+        let (child, _) = w.split_by_plane(0, 25.0);
+        let n = w.absorb(&child);
+        assert_eq!(n, 2);
+        assert_eq!(w.alive_count(), 4);
+        // 箱は複製されていたので重複追加されない
+        assert_eq!(w.static_boxes().len(), 1);
+        // ボンドは両側のものが揃う
+        assert_eq!(w.bond_count(), 2);
+        // 同じ child をもう一度吸収しても増えない（重複 ID はスキップ）
+        assert_eq!(w.absorb(&child), 0);
+        assert_eq!(w.alive_count(), 4);
+    }
 }
 
 #[cfg(test)]
@@ -923,4 +1094,5 @@ mod bond_tests {
         let p = w.col_pos()[slot];
         assert!((p[1] - 4.0).abs() < 0.3, "位置が飛んだ {:?}", p[1]);
     }
+
 }

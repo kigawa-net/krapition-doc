@@ -58,6 +58,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_CAPTURE_SIZE=WxH` | 撮影解像度 |
 | `KRAPITION_SANDBOX_AUTOTEST=1` | サンドボックスの操作を自動再生（回帰用） |
 | `KRAPITION_BALANCE=1` | 負荷均衡デモ（3チャンク/2ノード・撮影専用） |
+| `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -79,6 +80,28 @@ KRAPITION_BALANCE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=540 \
 - HUD: チャンクごとの実測負荷バー / 不均衡度と移譲閾値 / 状態 / 直近の移譲
 - 移譲閾値は 2.4。3 チャンクを 2 ノードに割ると 2v1 になり、均一な負荷でも比が約 2.0
   になるため、閾値は 2.0 を上回らせている（ホット時は最熱チャンクが基準の 1.5 倍超になる）
+
+### 動的リサイズデモ（チャンクの分割・統合）
+
+v0.2 設計 §4「Chunk のサイズは動的。負荷に応じて分割・統合・移譲する。
+分割・統合にはヒステリシスとクールダウンを設ける」の実演（撮影専用）。
+
+```bash
+KRAPITION_RESIZE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+```
+
+- 2 チャンク / 2 ノード（A=C1[0,90]、B=C2[90,180]）から開始
+- ホットスポットが C1 の左寄りを加熱 → 1 エンティティあたり負荷が他の 1.6 倍を超えると
+  `Node::split_chunk` で中央分割（C1[0,45] + C3[45,90]、両方 A）
+- 次の判定で `rebalance::decide` が軽い半分 C3 を B へ移譲（A=C1 のみ、B=C3+C2）
+- 冷却して兄弟チャンクの 1 エンティティあたり負荷が他の 1.25 倍以下になると
+  `Node::merge_chunks` で統合（別ノードなら先に移譲で寄せてから統合）。元の 2 チャンクに復帰
+- 同じ流れを C2 側でもう一度実施。分割・統合は 4 秒のクールダウンとエンティティ数/幅の
+  下限（細分化の歯止め）で抑制する
+- 負荷は指数移動平均でならしてから判定する（単一区間のノイズ対策）。処理順は tick ごとに
+  回して、先頭チャンクだけが余計に時間を払う偏りを消す
+- HUD: チャンクごとの幅・実測負荷バー・不均衡度・状態・直近の操作・累計（分割/統合/移譲）
 
 ## 3. テスト・計測
 

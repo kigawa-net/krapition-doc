@@ -12,6 +12,12 @@
 //! * 移後の不均衡度が現在より5%以上改善しないなら何もしない
 //!   （均一な負荷でのピングポングを防ぐ）
 //! * 単一チャンクしか持たないノードからは動かせない（分割はサイズ変更の仕事）
+//!
+//! サイズ変更（動的リサイズ）の判断も同じサンプルから導く:
+//! * [`split_candidate`]: 最熱チャンクが他の平均より `factor` 倍以上重い時に分割
+//! * [`merge_candidate`]: 分割で生まれた兄弟チャンクの平均が他の最大の `factor` 倍
+//!   以下の時に統合（分割とは別の閾値＝ヒステリシス）
+//! * [`ResizeCooldown`]: 同じチャンクの再変更を一定時間禁止するクールダウン
 
 use crate::node_id::NodeId;
 use krapition_protocol::ChunkId;
@@ -78,6 +84,107 @@ pub fn decide(samples: &[LoadSample], threshold: f32) -> Option<(ChunkId, NodeId
     }
 }
 
+/// 1 エンティティあたりの負荷（ns/entity）。サイズの違うチャンクを比べる物差し。
+fn per_entity(s: &LoadSample) -> f32 {
+    if s.entities == 0 {
+        0.0
+    } else {
+        s.work_ns as f32 / s.entities as f32
+    }
+}
+
+/// 分割対象の候補。最熱チャンクの **1 エンティティあたり** の負荷が、他のチャンクの
+/// 平均の `factor` 倍以上ならそのチャンクを返す（分割側のヒステリシス閾値）。
+///
+/// エンティティ数で割るので、すでに細かく割った小さいチャンクは分割対象になりにくい。
+/// 他のチャンクがすべて 0 なら、分割して片方を暇なノードへ回せるので候補にする。
+pub fn split_candidate(samples: &[LoadSample], factor: f32) -> Option<ChunkId> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let hot = samples
+        .iter()
+        .max_by(|a, b| per_entity(a).total_cmp(&per_entity(b)).then_with(|| b.chunk.cmp(&a.chunk)))?;
+    let hot_pe = per_entity(hot);
+    if hot_pe <= 0.0 {
+        return None;
+    }
+    let others: Vec<f32> = samples
+        .iter()
+        .filter(|s| s.chunk != hot.chunk)
+        .map(per_entity)
+        .collect();
+    let others_avg = others.iter().sum::<f32>() / others.len() as f32;
+    if others_avg <= 0.0 || hot_pe >= others_avg * factor {
+        Some(hot.chunk)
+    } else {
+        None
+    }
+}
+
+/// 分割で生まれた兄弟チャンク `keep` / `absorb` を統合してよいか（統合側の閾値）。
+/// 2 つを合わせた **1 エンティティあたり** の負荷が、それ以外のチャンクの平均の
+/// `factor` 倍以下なら、分割の原因だった過負荷が解消したと判断する。
+/// 比較対象のチャンクが無い／すべて 0 の時は判定材料が無いので false。
+pub fn merge_candidate(keep: ChunkId, absorb: ChunkId, samples: &[LoadSample], factor: f32) -> bool {
+    let Some(a) = samples.iter().find(|s| s.chunk == keep) else {
+        return false;
+    };
+    let Some(b) = samples.iter().find(|s| s.chunk == absorb) else {
+        return false;
+    };
+    let pair_entities = a.entities + b.entities;
+    if pair_entities == 0 {
+        return false;
+    }
+    let pair_pe = (a.work_ns + b.work_ns) as f32 / pair_entities as f32;
+    let others: Vec<f32> = samples
+        .iter()
+        .filter(|s| s.chunk != keep && s.chunk != absorb)
+        .map(per_entity)
+        .collect();
+    if others.is_empty() {
+        return false;
+    }
+    let others_avg = others.iter().sum::<f32>() / others.len() as f32;
+    if others_avg <= 0.0 {
+        return false;
+    }
+    pair_pe <= others_avg * factor
+}
+
+/// 分割・統合のクールダウン。チャンクごとに最後にサイズを変えた時刻（ns）を覚え、
+/// 一定時間は再変更を許さない（分割直後の再分割・再統合を防ぐ）。
+#[derive(Debug, Clone)]
+pub struct ResizeCooldown {
+    cooldown_ns: u64,
+    last_change_ns: std::collections::HashMap<ChunkId, u64>,
+}
+
+impl ResizeCooldown {
+    pub fn new(cooldown_ns: u64) -> Self {
+        Self {
+            cooldown_ns,
+            last_change_ns: std::collections::HashMap::new(),
+        }
+    }
+
+    /// `chunk` を `now_ns` にサイズ変更してよいか。
+    pub fn allows(&self, chunk: ChunkId, now_ns: u64) -> bool {
+        match self.last_change_ns.get(&chunk) {
+            None => true,
+            Some(&t) => now_ns.saturating_sub(t) >= self.cooldown_ns,
+        }
+    }
+
+    /// サイズ変更を記録する（親と子など関係するチャンク全部）。
+    pub fn mark(&mut self, chunks: &[ChunkId], now_ns: u64) {
+        for &c in chunks {
+            self.last_change_ns.insert(c, now_ns);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +241,60 @@ mod tests {
     fn single_node_is_static() {
         let samples = [s(1, nid(1), 100), s(2, nid(1), 10)];
         assert_eq!(decide(&samples, 1.6), None);
+    }
+
+    fn s_e(chunk: u64, owner: NodeId, work: u64, entities: usize) -> LoadSample {
+        LoadSample {
+            chunk,
+            owner,
+            work_ns: work,
+            entities,
+        }
+    }
+
+    #[test]
+    fn split_candidate_uses_per_entity_load() {
+        // 同じ 4000e どうしで 3 倍重い → 分割候補
+        let samples = [s_e(1, nid(1), 300, 4000), s_e(2, nid(2), 100, 4000)];
+        assert_eq!(split_candidate(&samples, 1.8), Some(1));
+        // エンティティ数が 2 倍でも負荷が 2 倍なら per-entity は同じ → 分割しない
+        let samples = [s_e(1, nid(1), 200, 8000), s_e(2, nid(2), 100, 4000)];
+        assert_eq!(split_candidate(&samples, 1.8), None);
+        // 1 チャンクだけなら分割の相手がいない
+        let samples = [s(1, nid(1), 100)];
+        assert_eq!(split_candidate(&samples, 1.8), None);
+    }
+
+    #[test]
+    fn merge_candidate_waits_for_pair_to_cool() {
+        // 分割直後: hot 半分 (2000e/150)、cool 半分 (2000e/30)、他 (4000e/100)
+        // pair の per-entity = 180/4000 = 0.045、他 = 0.025 → 1.8 倍 → まだ統合しない
+        let samples = [
+            s_e(1, nid(1), 150, 2000),
+            s_e(3, nid(2), 30, 2000),
+            s_e(2, nid(2), 100, 4000),
+        ];
+        assert!(!merge_candidate(1, 3, &samples, 1.25));
+        // 冷却後: 40 と 30 → pair 70/4000 = 0.0175 vs 他 0.025 → 0.7 倍 → 統合する
+        let samples = [
+            s_e(1, nid(1), 40, 2000),
+            s_e(3, nid(2), 30, 2000),
+            s_e(2, nid(2), 100, 4000),
+        ];
+        assert!(merge_candidate(1, 3, &samples, 1.25));
+        // 対象チャンクや他チャンクが無ければ判定しない
+        let only_pair = [s_e(1, nid(1), 40, 2000), s_e(3, nid(2), 30, 2000)];
+        assert!(!merge_candidate(1, 3, &only_pair, 1.25));
+    }
+
+    #[test]
+    fn resize_cooldown_blocks_repeat_until_elapsed() {
+        let mut cd = ResizeCooldown::new(1_000);
+        assert!(cd.allows(1, 0));
+        cd.mark(&[1, 3], 100);
+        assert!(!cd.allows(1, 500), "クールダウン中");
+        assert!(!cd.allows(3, 500));
+        assert!(cd.allows(1, 1_100), "経過後は許可");
+        assert!(cd.allows(2, 0), "触っていないチャンクは常に許可");
     }
 }
