@@ -8,7 +8,10 @@
 //! failover (stop, never split brain), and voluntary migration
 //! (freeze + snapshot + claim). Connections are plaintext (`Node::start`)
 //! or mutual TLS (`Node::start_tls`, PHASE-TLS); the same framing serves
-//! both. Dynamic repartitioning remains a later phase.
+//! both. Load-driven rebalancing lives in [`rebalance`]: per-chunk work
+//! accounting ([`node::Node::take_chunk_loads`]), ownership migration
+//! decisions, and dynamic resize ([`node::Node::split_chunk`] /
+//! [`node::Node::merge_chunks`]) with hysteresis and cooldown.
 
 pub mod audit;
 #[cfg(test)]
