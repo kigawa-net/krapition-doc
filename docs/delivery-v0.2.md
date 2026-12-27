@@ -1,8 +1,9 @@
 # クライアント配信の間引き方針（v0.2 §10、§15-5）
 
 近隣のみ・動的レートの方針と、その根拠となる帯域試算。
-**間引き tier 自体は未実装**（現行は全帯域毎ラウンド＋静止抑制のみ）。
-本書は具体値（§15-5 の要求）の決定記録であり、実装は将来課題。
+**near/mid/far の tier 間引きは実装済み**（プロトコル v5: `Viewpoint` /
+`ClientSnapshot`、`krapition-cluster::delivery`、`Node::deliver_client_snapshots`）。
+本書は具体値（§15-5 の要求）の決定記録と実装の対応をまとめる。
 
 ## 1. 測定値（再現可能）
 
@@ -38,17 +39,24 @@ postcard 実測（2026-12-10）:
 数百 KB/s。問題になるのは B が万超かつ R が高い場合であり、
 そこを tier 間引きで削る。
 
-## 3. Tier 方針（具体値）
+## 3. Tier 方針（具体値・実装済み）
 
-距離帯は viewer の視程（renderer `far = 100.0`）を基準にする。
-`ghosts_unchanged` による静止抑制（実装済み、PHASE-GHOST）と直交し、
-効果は乗算で効く。
+距離はクライアントの視点（`ViewpointPayload::position`）からチャンク境界
+（AABB）までのユークリッド距離（`delivery::distance_to_bounds`、内側なら 0m）。
+しきい値は viewer の視程（renderer `far = 100.0`）を基準にする。
+ノード間 ghost の静止抑制（`ghosts_unchanged`、PHASE-GHOST）とは別経路で、
+クライアント配信の full-state スナップショットに tier を適用する。
 
 | 帯域 | 距離 | 送信頻度 | 係数 | 根拠 |
 |---|---|---|---|---|
 | near | ≤ 30 m | 毎ラウンド | ×1 | 相互作用半径。cm 精度が必要な範囲 |
 | mid | 30–100 m | 3 ラウンドに 1 回 | ×1/3 | 視程内だが遠方。0.3s 滞留（R=10/s 時） |
 | far | > 100 m | 10 ラウンドに 1 回 | ×1/10 | 視程外。オンデマンド復帰で十分 |
+
+送信要否は `delivery::send_due(tier, round, chunk)`:
+`round % stagger == chunk % stagger`（near は常に true、mid stagger=3、
+far stagger=10）。位相をチャンク ID でずらし、同一帯域のチャンクが同じ
+ラウンドへ集中しないようにする。
 
 混合例（near 20% / mid 30% / far 50%）: 実効係数
 `0.2×1 + 0.3/3 + 0.5/10 = 0.35`。B=1000・R=10/s なら 580 → **約 200 KB/s**。
@@ -58,20 +66,36 @@ cm 精度が要るのは near のみ、という切り分けが tier の本質�
 
 ## 4. 輸送との関係（将来の UDP/DTLS 移行を見据えて）
 
-- 各 GhostBatch はその時点の境界全集合（full-state）であり冪等。
+- 各 `ClientSnapshot` はその時点のチャンク全集合（full-state）であり冪等。
   受信側は置換するだけなので、1 回分の欠落は次回で自己治癒する。
   したがって本 tier 方針は **信頼性のない輸送でもそのまま使える**
- （v0.2 §10 の UDP/DTLS 行に対応、プロトコル変更不要）
-- 現行の ghost 経路は TCP 上の sim 同期と同居している。
-  描画配信用の分離（別 rate・別ソケット）は tier 実装時に行う
+ （v0.2 §10 の UDP/DTLS 行に対応、プロトコル形式変更不要）
+- 現行は TCP 上で 1 接続・`Node::deliver_client_snapshots(round)` を
+  呼び出し側の配信ループ（別 rate）から呼ぶ。描画配信用の専用ソケット
+  分離は将来課題
 
-## 5. 実装への落とし込み（将来）
+## 5. 実装（プロトコル v5）
 
-- viewer → cluster への視点フィードバック経路が必要（現行なし）。
-  距離帯の判定は送信側（chunk 所有ノード）が行い、viewer は位置のみ送る
-- `sync_round` に tier カウンタを持たせ、帯域ごとに送信可否を判定。
-  形式変更は不要（full-set のまま間引く）
+- クライアントは TCP 接続して `Message::Viewpoint { position }` を送るだけ
+  （位置のみ。距離判定はチャンク所有ノードが行う）。接続先ノードは
+  `viewpoints` に保持し、切断時に掃除する
+- `Node::deliver_client_snapshots(round)` が所有 Active チャンクについて
+  `Message::ClientSnapshot { chunk, round, tier, time, entities }` を送る。
+  `entities` は境界 ghost と同じ `GhostEntity` 射影（ID 昇順・full-state）
+- 集計: `Node::delivery_stats() -> DeliveryStats`（帯域別の送信バッチ数・
+  間引き数・バイト数・エンティティ数。バイト数は 4B 長 + 64B ヘッダ + payload）
+- ヘッドレス確認（実 2 ノード TCP・3 チャンク・near/mid/far 1 サンプルずつ）:
+
+  ```bash
+  cargo run --release -p krapition-client-demo
+  ```
+
+  13 ラウンドで near=13（毎回）・mid=4（1/3）・far=1（1/10）、
+  実測ワイヤ長は 100 エンティティで near 7,580B / mid 7,580B / far 7,580B
+  （1 バッチあたり。ヘッダ込み）。帯域別バイトを Prometheus 形式
+  （`client_delivery_{near,mid,far}_{batches,bytes,skipped,entities}_total`）で
+  出力する
 - チェックリスト:
-  - [ ] 視点フィードバック（viewer 位置の定期的通知）
-  - [ ] 帯域別送信カウンタ（near/mid/far の round 剰余）
-  - [ ] Prometheus に帯域別送信バイトを追加（効果測定）
+  - [x] 視点フィードバック（`Viewpoint` メッセージ・切断時掃除）
+  - [x] 帯域別送信カウンタ（`send_due` の round 剰余・`DeliveryStats`）
+  - [x] Prometheus に帯域別送信バイトを追加（`DeliveryStats` → `krapition-client-demo` が出力）

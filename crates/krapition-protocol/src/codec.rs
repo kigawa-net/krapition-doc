@@ -53,6 +53,8 @@ pub fn encode_frame(
         Message::EntityHandoffAck { payload, .. } => postcard::to_allocvec(payload),
         Message::Ping { payload, .. } => postcard::to_allocvec(payload),
         Message::Pong { payload, .. } => postcard::to_allocvec(payload),
+        Message::Viewpoint { payload, .. } => postcard::to_allocvec(payload),
+        Message::ClientSnapshot { payload, .. } => postcard::to_allocvec(payload),
     }
     .map_err(CodecError::Postcard)?;
     let header = Header {
@@ -146,6 +148,14 @@ pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
             source: header.source,
             payload: de(body)?,
         },
+        MsgType::Viewpoint => Message::Viewpoint {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::ClientSnapshot => Message::ClientSnapshot {
+            source: header.source,
+            payload: de(body)?,
+        },
     })
 }
 
@@ -235,6 +245,22 @@ mod tests {
                 payload: FreezePayload {
                     chunk: 2,
                     at_seq: 60,
+                },
+            },
+            Message::Viewpoint {
+                source: src,
+                payload: ViewpointPayload {
+                    position: [1.0, 2.0, 3.0],
+                },
+            },
+            Message::ClientSnapshot {
+                source: src,
+                payload: ClientSnapshotPayload {
+                    chunk: 2,
+                    round: 5,
+                    tier: 1,
+                    time: 0.5,
+                    entities: vec![],
                 },
             },
         ];

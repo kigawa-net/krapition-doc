@@ -23,6 +23,12 @@ URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
   チャンクの記憶・次チャンク ID をまとめて管理し、`Migrate` / `Split` / `Merge` を
   1 つずつ返す。`topology::Topology` がアクションを実際のノードへ適用し、境界の
   引き継ぎと隣接の張り直しまで行う（デモ: `docs/DEMO.md`）
+- **MMO クライアント配信（near/mid/far 間引き）**: クライアントは `Viewpoint`
+  で視点位置だけを送り、所有ノードが視点からチャンク境界までの距離で
+  near（≤30m・毎回）/ mid（30–100m・1/3）/ far（>100m・1/10）に分けて
+  `ClientSnapshot`（full-state）を配信する。帯域別の送信バイト・間引き数は
+  `Node::delivery_stats` で取得し Prometheus 出力できる（詳細:
+  [`docs/delivery-v0.2.md`](./docs/delivery-v0.2.md)、デモ: `krapition-client-demo`）
 - **マスターレス**: 物理計算に中央マスターなし（メンバーシップのみ合意形成）
 - **結果整合**: float許容・位置1cm収束、ログ再生による再現
 - **耐障害性**: Active/Standby複製、障害・分断時は停止（スプリットブレインを作らない）
@@ -50,7 +56,8 @@ crates/
 apps/
 ├── krapition-viewer/      # GPUデモビューア（要GPU・画面）
 ├── krapition-demo/        # ヘッドレス2ノードデモ（GPU不要）
-└── krapition-rebalance-demo/ # ヘッドレス自動再配置デモ（実TCPメッシュ・GPU不要）
+├── krapition-rebalance-demo/ # ヘッドレス自動再配置デモ（実TCPメッシュ・GPU不要）
+└── krapition-client-demo/ # MMOクライアント配信デモ（near/mid/far間引き・GPU不要）
 ```
 
 ## クイックスタート
@@ -60,6 +67,7 @@ cargo test --workspace --exclude krapition-viewer   # 全テスト（GPU不要�
 cargo clippy --all-targets                          # 警告ゼロを維持
 cargo run --release -p krapition-demo               # 2ノード境界通過デモ
 cargo run --release -p krapition-rebalance-demo     # 実TCP上の自動再配置デモ
+cargo run --release -p krapition-client-demo        # クライアント配信の間引きデモ
 cargo run --release -p krapition-viewer             # GPUビューア（要GPU・画面）
 ```
 

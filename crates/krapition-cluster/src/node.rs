@@ -8,9 +8,9 @@ use crate::transport::{BoxStream, TransportError, boxed, read_message};
 use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
-    ChunkId, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, MsgType,
-    OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, PingPayload, PongPayload,
-    SnapshotDataPayload, SnapshotRequestPayload,
+    ChunkId, ClientSnapshotPayload, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
+    MsgType, OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, PingPayload,
+    PongPayload, SnapshotDataPayload, SnapshotRequestPayload,
 };
 use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
@@ -164,6 +164,11 @@ pub struct Node {
     /// 実行時間を積算し、take_chunk_loads() で負荷サンプルとして取り出す。
     /// std::Mutex（await 中は持たない短いロック）。
     pub(crate) work: std::sync::Mutex<HashMap<ChunkId, u64>>,
+    /// MMO クライアントの最新視点（クライアント ID → 位置）。`Viewpoint`
+    /// メッセージで更新し、切断時に掃除する。
+    viewpoints: Mutex<HashMap<NodeId, [f64; 3]>>,
+    /// クライアント配信の帯域別集計。
+    delivery: std::sync::Mutex<crate::delivery::DeliveryStats>,
     /// Optional append-only audit sink (security-v0.2 §3); set at runtime.
     audit: Mutex<Option<crate::audit::AuditLog>>,
     /// In-flight RTT probes: `(peer, nonce) -> sent_at` (wide-area.md §4-1).
@@ -262,6 +267,8 @@ impl Node {
             tls_failures: Mutex::new(TlsFailures::default()),
             role_events: Mutex::new(RoleEvents::default()),
             work: std::sync::Mutex::new(HashMap::new()),
+            viewpoints: Mutex::new(HashMap::new()),
+            delivery: std::sync::Mutex::new(crate::delivery::DeliveryStats::default()),
             audit: Mutex::new(None),
             pending_pings: Mutex::new(HashMap::new()),
             probe_nonce: std::sync::atomic::AtomicU64::new(1),
@@ -1080,6 +1087,7 @@ impl Node {
                 }
             }
             me2.peers_tx.lock().await.remove(&peer);
+            me2.viewpoints.lock().await.remove(&peer);
             me2.invalidate_ghost_baselines_for(peer).await;
         });
         self.tasks.lock().await.push(write_task);
@@ -1407,6 +1415,127 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         *self.role_events.lock().await
     }
 
+    // ---- MMO client delivery (v0.2 §10, docs/delivery-v0.2.md) ----
+
+    /// クライアントの視点を更新する。通常はクライアントからの
+    /// `Message::Viewpoint` で届くが、組み込みクライアント向けに直接設定もできる。
+    pub async fn set_viewpoint(&self, client: NodeId, position: [f64; 3]) {
+        self.viewpoints.lock().await.insert(client, position);
+    }
+
+    pub async fn clear_viewpoint(&self, client: NodeId) {
+        self.viewpoints.lock().await.remove(&client);
+    }
+
+    /// 登録されている視点の一覧（ID 順）。
+    pub async fn viewpoints(&self) -> Vec<(NodeId, [f64; 3])> {
+        let mut out: Vec<(NodeId, [f64; 3])> = self
+            .viewpoints
+            .lock()
+            .await
+            .iter()
+            .map(|(id, pos)| (*id, *pos))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
+    /// クライアント配信の累計（帯域別バッチ数・バイト数・間引き数）。
+    pub fn delivery_stats(&self) -> crate::delivery::DeliveryStats {
+        *self
+            .delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 接続中のクライアントへ、所有 Active チャンクのスナップショットを
+    /// 距離帯（near/mid/far）に応じた間引きで配信する。
+    ///
+    /// `round` は単調増加の配信ラウンド番号（呼び出し側が管理し、通常は
+    /// 配信ループごとに +1）。同じチャンクの送信要否は `send_due(tier, round, chunk)`
+    /// で決まる。戻り値はこの呼び出しで送信したバッチ数。
+    pub async fn deliver_client_snapshots(&self, round: u64) -> usize {
+        // ラウンド内はチャンク内容を固定し、クライアントごとに再利用する
+        let chunks: Vec<(
+            ChunkId,
+            Bounds,
+            f64,
+            Vec<krapition_protocol::GhostEntity>,
+        )> = {
+            let roles = self.roles.lock().await;
+            let bounds = self.bounds.lock().await;
+            let mut out = Vec::new();
+            for (&chunk_id, role) in roles.iter() {
+                if let Role::Active { chunk, .. } = role {
+                    let Some(b) = bounds.get(&chunk_id).copied() else {
+                        continue;
+                    };
+                    let time = chunk.time();
+                    let entities = crate::delivery::snapshot_entities(chunk.world(), time);
+                    out.push((chunk_id, b, time, entities));
+                }
+            }
+            out.sort_by_key(|x| x.0);
+            out
+        };
+        let clients: Vec<(NodeId, [f64; 3])> = {
+            let vp = self.viewpoints.lock().await;
+            let peers = self.peers_tx.lock().await;
+            let mut out: Vec<(NodeId, [f64; 3])> = vp
+                .iter()
+                .filter(|(id, _)| peers.contains_key(id))
+                .map(|(id, pos)| (*id, *pos))
+                .collect();
+            out.sort_by_key(|(id, _)| *id);
+            out
+        };
+        self.delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rounds += 1;
+        let mut sent = 0usize;
+        for (client, pos) in clients {
+            for (chunk_id, bounds, time, entities) in &chunks {
+                let tier = crate::delivery::tier_for_distance(
+                    crate::delivery::distance_to_bounds(pos, bounds),
+                );
+                if !crate::delivery::send_due(tier, round, *chunk_id) {
+                    self.delivery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .skipped[tier.index()] += 1;
+                    continue;
+                }
+                let payload = ClientSnapshotPayload {
+                    chunk: *chunk_id,
+                    round,
+                    tier: tier as u8,
+                    time: *time,
+                    entities: entities.clone(),
+                };
+                let msg = Message::ClientSnapshot {
+                    source: self.id.0,
+                    payload,
+                };
+                let bytes = krapition_protocol::encode_frame(self.id.0, 0, 0, &msg)
+                    .map(|f| f.len() as u64)
+                    .unwrap_or(0);
+                if self.send_to(client, 0, 0, &msg).await.is_ok() {
+                    let mut st = self
+                        .delivery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.sent[tier.index()] += 1;
+                    st.bytes[tier.index()] += bytes;
+                    st.entities[tier.index()] += entities.len() as u64;
+                    drop(st);
+                    sent += 1;
+                }
+            }
+        }
+        sent
+    }
+
     /// Test-only: one-way delay added to every frame this node sends
     /// (`chaos.rs`). RTT seen by the peer is the sum of both nodes' delays.
     #[cfg(test)]
@@ -1561,6 +1690,15 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             Message::EntityHandoffAck { payload, .. } => {
                 self.handle_handoff_ack(payload.to_chunk, payload.id, payload.accepted)
                     .await;
+            }
+            Message::Viewpoint { source, payload } => {
+                self.viewpoints
+                    .lock()
+                    .await
+                    .insert(NodeId(source), payload.position);
+            }
+            Message::ClientSnapshot { .. } => {
+                // Node → client direction only; ignore if a peer sends it here.
             }
         }
     }
@@ -2449,6 +2587,161 @@ mod tests {
 
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_viewpoint_is_delivered_by_distance_tier() {
+        use crate::delivery::DeliveryTier;
+        use krapition_protocol::ViewpointPayload;
+
+        async fn recv_snapshot(
+            stream: &mut tokio::net::TcpStream,
+        ) -> krapition_protocol::ClientSnapshotPayload {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let m = crate::transport::read_message(stream).await.unwrap();
+                    if let Message::ClientSnapshot { payload, .. } = m {
+                        return payload;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for ClientSnapshot")
+        }
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let bounds = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 10.0],
+        };
+        a.add_active_chunk(1, Chunk::new(world_with_xs(&[1.0, 5.0, 9.0]), [0.0; 3]), 1)
+            .await;
+        a.set_bounds(1, bounds).await;
+
+        let client = NodeId([0x77; 32]);
+        let mut stream = tokio::net::TcpStream::connect(a.addr()).await.unwrap();
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::Viewpoint {
+                source: client.0,
+                payload: ViewpointPayload {
+                    position: [5.0, 5.0, 5.0],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_for(
+            || async {
+                a.viewpoints().await.iter().any(|(id, _)| *id == client)
+            },
+            3000,
+            "viewpoint registered",
+        )
+        .await;
+
+        // near: 毎ラウンド送信
+        assert_eq!(a.deliver_client_snapshots(0).await, 1);
+        let snap = recv_snapshot(&mut stream).await;
+        assert_eq!(snap.chunk, 1);
+        assert_eq!(snap.tier, 0);
+        assert_eq!(snap.round, 0);
+        assert_eq!(snap.entities.len(), 3);
+        assert_eq!(a.delivery_stats().sent_for(DeliveryTier::Near), 1);
+        assert!(a.delivery_stats().bytes_for(DeliveryTier::Near) > 0);
+
+        // mid: 距離 50m（x=60）→ 3 ラウンドに 1 回（round % 3 == chunk % 3 = 1）
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::Viewpoint {
+                source: client.0,
+                payload: ViewpointPayload {
+                    position: [60.0, 5.0, 5.0],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_for(
+            || async {
+                a.viewpoints()
+                    .await
+                    .iter()
+                    .any(|(id, p)| *id == client && *p == [60.0, 5.0, 5.0])
+            },
+            3000,
+            "mid viewpoint",
+        )
+        .await;
+        let mut mid_rounds = Vec::new();
+        for r in 1..=4u64 {
+            if a.deliver_client_snapshots(r).await == 1 {
+                let snap = recv_snapshot(&mut stream).await;
+                assert_eq!(snap.chunk, 1);
+                assert_eq!(snap.tier, 1);
+                mid_rounds.push(snap.round);
+            }
+        }
+        assert_eq!(mid_rounds, vec![1, 4]);
+        assert_eq!(a.delivery_stats().sent_for(DeliveryTier::Mid), 2);
+        assert_eq!(a.delivery_stats().skipped_for(DeliveryTier::Mid), 2);
+
+        // far: 距離 190m（x=200）→ 10 ラウンドに 1 回（round % 10 == 1）
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::Viewpoint {
+                source: client.0,
+                payload: ViewpointPayload {
+                    position: [200.0, 5.0, 5.0],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        wait_for(
+            || async {
+                a.viewpoints()
+                    .await
+                    .iter()
+                    .any(|(id, p)| *id == client && *p == [200.0, 5.0, 5.0])
+            },
+            3000,
+            "far viewpoint",
+        )
+        .await;
+        let mut far_rounds = Vec::new();
+        for r in 1..=12u64 {
+            if a.deliver_client_snapshots(r).await == 1 {
+                let snap = recv_snapshot(&mut stream).await;
+                assert_eq!(snap.tier, 2);
+                far_rounds.push(snap.round);
+            }
+        }
+        assert_eq!(far_rounds, vec![1, 11]);
+        assert_eq!(a.delivery_stats().sent_for(DeliveryTier::Far), 2);
+        assert!(a.delivery_stats().skipped_for(DeliveryTier::Far) >= 10);
+        assert_eq!(a.delivery_stats().rounds, 1 + 4 + 12);
+
+        // 切断すると視点が掃除される
+        drop(stream);
+        wait_for(
+            || async {
+                !a.viewpoints().await.iter().any(|(id, _)| *id == client)
+            },
+            3000,
+            "viewpoint removed",
+        )
+        .await;
+        a.shutdown().await;
     }
 
     #[tokio::test]

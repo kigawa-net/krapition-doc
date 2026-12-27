@@ -13,4 +13,5 @@ members = [
     "apps/krapition-viewer",
     "apps/krapition-demo",
     "apps/krapition-rebalance-demo",
+    "apps/krapition-client-demo",
 ]

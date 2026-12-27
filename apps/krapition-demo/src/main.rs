@@ -180,6 +180,8 @@ async fn main() {
         "entity_handoff_ack",
         "ping",
         "pong",
+        "viewpoint",
+        "client_snapshot",
     ];
     // Labels track MsgType discriminants 1:1 (index 0 unused); a new
     // message type must extend this table, not just MsgType::COUNT.

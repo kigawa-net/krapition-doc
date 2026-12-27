@@ -19,6 +19,22 @@ cargo run --release -p krapition-demo
 
 `unrouted: {"no owner": N}` は遠方壁外に漂う粒子（所有者なし・保持）の件数であり、異常ではない。
 
+### MMO クライアント配信デモ（実 TCP・near/mid/far 間引き・GPU不要）
+
+2 ノード TCP メッシュ上の 3 チャンク（A=C1,C2 / B=C3）にクライアント 2 接続が
+視点 `[50,50,50]` を送り、`Viewpoint` → `ClientSnapshot` の距離帯間引きを確認する。
+
+```bash
+cargo run --release -p krapition-client-demo
+```
+
+- C1=0m → near（毎ラウンド 13 回）/ C2=50m → mid（3 ラウンドに 1 回で 4 回:
+  round 2,5,8,11）/ C3=150m → far（10 ラウンドに 1 回で 1 回: round 3）
+- 各スナップショットは 100 エンティティの全集合。ワイヤ長は 1 バッチ 7,580B
+- 最後に帯域別の `client_delivery_{near,mid,far}_{batches,bytes,skipped,entities}_total`
+  を Prometheus 形式で出力し、受信回数・tier・ラウンドを assert する
+- 詳細設計は `docs/delivery-v0.2.md`
+
 ### ヘッドレス自動再配置デモ（実 TCP メッシュ・GPU不要）
 
 viewer の `KRAPITION_RESIZE=1` と同じワークロード（ホットスポットで接触解法の実時間負荷を上げる）を、
@@ -141,7 +157,7 @@ cargo run --release -p krapition-physics --example perf  # ブロードフェー
 
 クラスタのセキュリティ機能は `PHASE-TLS.md` / `PHASE-CRL.md` /
 `PHASE-AUDITLOG.md` に記録（相互 TLS・CRL 失効検証・改ざん検知付き監査ログ）。
-ノード間プロトコルは v4（gossip 所有マップ + World 全フィールド常時Serialize + Ping/Pong の RTT 探測、`PROTOCOL_VERSION = 4`）。
+ノード間プロトコルは v5（gossip 所有マップ + World 全フィールド常時Serialize + Ping/Pong の RTT 探測 + MMO クライアント配信の Viewpoint/ClientSnapshot、`PROTOCOL_VERSION = 5`）。
 
 
 ## 4. 動画撮影の段取り（GPU機）

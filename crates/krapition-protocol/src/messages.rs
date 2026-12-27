@@ -21,6 +21,11 @@ pub enum MsgType {
     EntityHandoffAck = 11,
     Ping = 12,
     Pong = 13,
+    /// Client → node: latest viewpoint (MMO client delivery, v0.2 §10).
+    Viewpoint = 14,
+    /// Node → client: full-state entity snapshot of one owned chunk,
+    /// thinned by the distance tier from the client's viewpoint.
+    ClientSnapshot = 15,
 }
 
 impl MsgType {
@@ -28,7 +33,7 @@ impl MsgType {
     /// (`Node::message_stats`, demo labels) are sized by this; adding a
     /// variant without bumping `COUNT` fails `msgtype_count_matches`
     /// instead of panicking at runtime on an out-of-bounds index.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 16;
 
     /// Discriminant as a counter-array index (0 is unused).
     pub fn index(self) -> usize {
@@ -50,6 +55,8 @@ impl MsgType {
             11 => Some(MsgType::EntityHandoffAck),
             12 => Some(MsgType::Ping),
             13 => Some(MsgType::Pong),
+            14 => Some(MsgType::Viewpoint),
+            15 => Some(MsgType::ClientSnapshot),
             _ => None,
         }
     }
@@ -165,6 +172,30 @@ pub struct GhostBatchPayload {
     pub time: f64,
 }
 
+/// Client → node viewpoint feedback (MMO client delivery, v0.2 §10).
+/// Only the camera/cursor position is sent; the node classifies chunks into
+/// near/mid/far distance tiers from it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ViewpointPayload {
+    pub position: [f64; 3],
+}
+
+/// Node → client full-state snapshot of one owned chunk (MMO client
+/// delivery). `tier`: 0 = near, 1 = mid, 2 = far. The set is a complete
+/// replacement for the chunk as of `time`, so a missed batch self-heals on
+/// the next send (idempotent over unreliable transports).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClientSnapshotPayload {
+    pub chunk: ChunkId,
+    /// Delivery round that produced this batch.
+    pub round: u64,
+    /// 0 = near (≤30m), 1 = mid (30–100m), 2 = far (>100m).
+    pub tier: u8,
+    pub time: f64,
+    /// Sorted by entity id (same projection as boundary ghosts).
+    pub entities: Vec<GhostEntity>,
+}
+
 /// Full entity state crossing a chunk border (v0.2 §5.2 migration).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EntityState {
@@ -249,6 +280,14 @@ pub enum Message {
         source: [u8; 32],
         payload: PongPayload,
     },
+    Viewpoint {
+        source: [u8; 32],
+        payload: ViewpointPayload,
+    },
+    ClientSnapshot {
+        source: [u8; 32],
+        payload: ClientSnapshotPayload,
+    },
 }
 
 impl Message {
@@ -267,6 +306,8 @@ impl Message {
             Message::EntityHandoffAck { .. } => MsgType::EntityHandoffAck,
             Message::Ping { .. } => MsgType::Ping,
             Message::Pong { .. } => MsgType::Pong,
+            Message::Viewpoint { .. } => MsgType::Viewpoint,
+            Message::ClientSnapshot { .. } => MsgType::ClientSnapshot,
         }
     }
 
@@ -284,7 +325,9 @@ impl Message {
             | Message::EntityHandoff { source, .. }
             | Message::EntityHandoffAck { source, .. }
             | Message::Ping { source, .. }
-            | Message::Pong { source, .. } => *source,
+            | Message::Pong { source, .. }
+            | Message::Viewpoint { source, .. }
+            | Message::ClientSnapshot { source, .. } => *source,
         }
     }
 }
@@ -311,6 +354,8 @@ mod tests {
             EntityHandoffAck,
             Ping,
             Pong,
+            Viewpoint,
+            ClientSnapshot,
         ];
         // Discriminants are exactly 1..COUNT (0 unused): any new variant
         // must bump COUNT, or this fails loudly at test time.

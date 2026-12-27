@@ -1,9 +1,10 @@
 //! Multi-node cluster: membership, transport, replication, failover.
 //!
 //! Scope (v0.2 §6/§8/§9/§11/§12): TCP with the v0.2 packet header
-//! (protocol v4: heartbeat gossip carries the ownership map, World always
+//! (protocol v5: heartbeat gossip carries the ownership map, World always
 //! serializes its trailing fields, Ping/Pong probes measure RTT so the
-//! dead timeout scales with the link), per-chunk Active/Standby roles, ordered
+//! dead timeout scales with the link, Viewpoint/ClientSnapshot deliver
+//! tiered snapshots to MMO clients), per-chunk Active/Standby roles, ordered
 //! log replication, timeout-based
 //! failover (stop, never split brain), and voluntary migration
 //! (freeze + snapshot + claim). Connections are plaintext (`Node::start`)
@@ -17,11 +18,17 @@
 //! [`rebalance::RebalanceAction`] per decision; [`topology::Topology`]
 //! tracks owners/bounds/adjacency and applies an action to the nodes
 //! (migration, split, merge, bounds handoff, neighbor rewiring).
+//!
+//! MMO client delivery lives in [`delivery`]: a client sends its viewpoint
+//! (`Message::Viewpoint`) and owned chunks are streamed back as
+//! `Message::ClientSnapshot` thinned by near/mid/far distance tiers
+//! ([`node::Node::deliver_client_snapshots`], [`node::Node::delivery_stats`]).
 
 pub mod audit;
 #[cfg(test)]
 mod chaos;
 pub mod boundary;
+pub mod delivery;
 pub mod membership;
 pub mod node;
 pub mod rebalance;
@@ -34,6 +41,7 @@ pub mod uri;
 pub use boundary::Neighbor;
 pub use membership::Membership;
 pub use audit::{AuditEntry, AuditLog, ChainError, RetentionPolicy};
+pub use delivery::{DeliveryStats, DeliveryTier};
 pub use node::{Node, RoleEvents, TlsFailures};
 pub use topology::Topology;
 pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next, resolve_loop};

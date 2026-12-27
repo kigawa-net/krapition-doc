@@ -9,7 +9,8 @@ pub const MAGIC: u32 = 0x4B50_544E;
 /// v4: `Ping`/`Pong` RTT probes (wide-area.md §4-1). A v3 node would drop
 /// the connection on the unknown message type, so the version gate keeps
 /// mixed clusters from half-working.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// v5: `Viewpoint` / `ClientSnapshot` client delivery (v0.2 §10, MMO).
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const HEADER_LEN: usize = 64;
 /// Bit 0: TLS required (Phase 2 sends cleartext and rejects the bit).
 pub const FLAG_TLS_REQUIRED: u16 = 0x0001;
