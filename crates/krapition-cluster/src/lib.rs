@@ -12,6 +12,9 @@
 //! accounting ([`node::Node::take_chunk_loads`]), ownership migration
 //! decisions, and dynamic resize ([`node::Node::split_chunk`] /
 //! [`node::Node::merge_chunks`]) with hysteresis and cooldown.
+//! [`rebalance::RebalanceController`] runs the full policy loop (EMA
+//! smoothing, cooldown, split pairs, chunk-id allocation) and yields one
+//! [`rebalance::RebalanceAction`] per decision.
 
 pub mod audit;
 #[cfg(test)]

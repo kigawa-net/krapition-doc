@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use krapition_cluster::rebalance::{
-    LoadSample, ResizeCooldown, decide, merge_candidate, split_candidate,
+    LoadSample, RebalanceAction, RebalanceController, RebalancePolicy,
 };
 use krapition_cluster::{Neighbor, Node, node_id::NodeId};
 use krapition_ecs::World;
@@ -282,10 +282,18 @@ pub fn spawn_resize_thread(
             let mut bounds: HashMap<u64, Bounds> =
                 HashMap::from([(C1, bounds_of(C1)), (C2, bounds_of(C2))]);
             let mut all_ids: Vec<u64> = vec![C1, C2];
-            // 分割で生まれた兄弟 (keep, absorb)。統合の候補になる。
-            let mut pairs: Vec<(u64, u64)> = Vec::new();
-            let mut next_id: u64 = 3;
-            let mut cooldown = ResizeCooldown::new(COOLDOWN_NS);
+            // 判断（EMA・クールダウン・兄弟組・次 ID）は cluster のコントローラに任せる
+            let mut ctl = RebalanceController::new(
+                RebalancePolicy {
+                    migrate_threshold: MIGRATE_THRESHOLD,
+                    split_factor: SPLIT_FACTOR,
+                    merge_factor: MERGE_FACTOR,
+                    min_split_entities: MIN_SPLIT_ENTITIES,
+                    min_split_span: MIN_SPLIT_SPAN,
+                    cooldown_ns: COOLDOWN_NS,
+                },
+                3,
+            );
             let mut splits = 0usize;
             let mut merges = 0usize;
             let mut migrations = 0usize;
@@ -321,8 +329,6 @@ pub fn spawn_resize_thread(
             let mut t = 0.0f64;
             let mut step = 0usize;
             let mut last_work: HashMap<u64, u64> = HashMap::new();
-            // 負荷の指数移動平均（ノイズ対策）。判定と HUD はこの値を使う。
-            let mut ema: HashMap<u64, u64> = HashMap::new();
             // step15 の分（判定には使わない。step30 で加算して30ステップ窓にする）
             let mut pending: HashMap<u64, u64> = HashMap::new();
             let mut imbalance = 1.0f32;
@@ -394,18 +400,9 @@ pub fn spawn_resize_thread(
                     }
                     let scale = if step == 15 { 2 } else { 1 };
                     let do_decide = step % DECIDE_EVERY == 0;
-                    // 判定用の負荷は指数移動平均でならす（単一区間のノイズで
-                    // 分割・統合が暴発しないように）。step15 は HUD 用のみ。
+                    // 判定用の負荷はコントローラが EMA でならす（step15 は HUD 用のみ）
                     if do_decide {
-                        ema.retain(|c, _| owners.contains_key(c));
-                        for s in &mut samples {
-                            let v = match ema.get(&s.chunk).copied() {
-                                Some(prev) => (prev + s.work_ns) / 2,
-                                None => s.work_ns,
-                            };
-                            ema.insert(s.chunk, v);
-                            s.work_ns = v;
-                        }
+                        ctl.smooth(&mut samples);
                     }
                     last_work = samples
                         .iter()
@@ -432,124 +429,95 @@ pub fn spawn_resize_thread(
                     let mut acted = false;
 
                     if do_decide {
-                        // 1) 統合: 冷却した兄弟チャンクを 1 つに戻す
-                        let pair = pairs.iter().copied().find(|(keep, absorb)| {
-                            owners.contains_key(keep)
-                                && owners.contains_key(absorb)
-                                && cooldown.allows(*keep, now_ns)
-                                && cooldown.allows(*absorb, now_ns)
-                                && merge_candidate(*keep, *absorb, &samples, MERGE_FACTOR)
-                        });
-                        if let Some((keep, absorb)) = pair {
-                            // 統合先は「チャンク数が少ないノード」。同数なら負荷の低い方。
-                            let ca = owners.values().filter(|o| **o == id_a).count();
-                            let cb = owners.len() - ca;
-                            let total = |id: NodeId| -> u64 {
-                                samples
-                                    .iter()
-                                    .filter(|s| s.owner == id)
-                                    .map(|s| s.work_ns)
-                                    .sum()
-                            };
-                            let target = if ca < cb {
-                                id_a
-                            } else if cb < ca {
-                                id_b
-                            } else if total(id_a) <= total(id_b) {
-                                id_a
-                            } else {
-                                id_b
-                            };
-                            // 別ノードにある兄弟を target へ寄せる
-                            if owners[&keep] != owners[&absorb] {
-                                let moving = if owners[&keep] == target { absorb } else { keep };
-                                let src = if owners[&moving] == id_a { &a } else { &b };
-                                if src.migrate_chunk_to(moving, target).await.unwrap_or(false) {
-                                    owners.insert(moving, target);
+                        let action = ctl.decide(now_ns, &samples, &bounds, &owners);
+                        match action {
+                            // 1) 統合: 冷却した兄弟チャンクを 1 つに戻す
+                            Some(RebalanceAction::Merge {
+                                keep,
+                                absorb,
+                                target,
+                            }) => {
+                                // 別ノードにある兄弟を target へ寄せる
+                                if owners[&keep] != owners[&absorb] {
+                                    let moving = if owners[&keep] == target { absorb } else { keep };
+                                    let src = if owners[&moving] == id_a { &a } else { &b };
+                                    if src.migrate_chunk_to(moving, target).await.unwrap_or(false) {
+                                        owners.insert(moving, target);
+                                    }
+                                }
+                                if owners[&keep] == owners[&absorb] {
+                                    let node = if owners[&keep] == id_a { &a } else { &b };
+                                    if let Ok(rep) = node.merge_chunks(keep, absorb).await {
+                                        let min_x = bounds[&keep].min[0].min(bounds[&absorb].min[0]);
+                                        let max_x = bounds[&keep].max[0].max(bounds[&absorb].max[0]);
+                                        bounds.insert(keep, union(bounds[&keep], bounds[&absorb]));
+                                        bounds.remove(&absorb);
+                                        owners.remove(&absorb);
+                                        ctl.applied(&RebalanceAction::Merge { keep, absorb, target }, now_ns);
+                                        wire(&a, &b, &owners, &bounds, &all_ids).await;
+                                        merges += 1;
+                                        last_action = format!(
+                                            "統合: C{absorb} を C{keep} に統合（幅 {:.0}・{} e）",
+                                            max_x - min_x,
+                                            rep.entities
+                                        );
+                                        eprintln!(
+                                            "[act] step={step} merge C{absorb}->C{keep} entities={}",
+                                            rep.entities
+                                        );
+                                        acted = true;
+                                    }
                                 }
                             }
-                            if owners[&keep] == owners[&absorb] {
-                                let node = if owners[&keep] == id_a { &a } else { &b };
-                                if let Ok(rep) = node.merge_chunks(keep, absorb).await {
-                                    let min_x = bounds[&keep].min[0].min(bounds[&absorb].min[0]);
-                                    let max_x = bounds[&keep].max[0].max(bounds[&absorb].max[0]);
-                                    bounds.insert(keep, union(bounds[&keep], bounds[&absorb]));
-                                    bounds.remove(&absorb);
-                                    owners.remove(&absorb);
-                                    pairs.retain(|p| p.0 != keep && p.1 != absorb);
-                                    cooldown.mark(&[keep], now_ns);
+                            // 2) 分割: 最熱チャンクを最も長い軸の中央で 2 つに割る
+                            Some(RebalanceAction::Split {
+                                chunk: hot,
+                                new_chunk,
+                                owner,
+                                axis,
+                                coord,
+                            }) => {
+                                let bnd = bounds[&hot];
+                                let span_x = bnd.max[0] - bnd.min[0];
+                                let ents = samples
+                                    .iter()
+                                    .find(|s| s.chunk == hot)
+                                    .map(|s| s.entities)
+                                    .unwrap_or(0);
+                                let node = if owner == id_a { &a } else { &b };
+                                if node
+                                    .split_chunk(hot, new_chunk, axis, coord)
+                                    .await
+                                    .is_ok()
+                                {
+                                    all_ids.push(new_chunk);
+                                    let mut lo = bnd;
+                                    lo.max[axis] = coord;
+                                    let mut hi = bnd;
+                                    hi.min[axis] = coord;
+                                    bounds.insert(hot, lo);
+                                    bounds.insert(new_chunk, hi);
+                                    owners.insert(new_chunk, owner);
+                                    ctl.applied(&RebalanceAction::Split { chunk: hot, new_chunk, owner, axis, coord }, now_ns);
                                     wire(&a, &b, &owners, &bounds, &all_ids).await;
-                                    merges += 1;
+                                    splits += 1;
                                     last_action = format!(
-                                        "統合: C{absorb} を C{keep} に統合（幅 {:.0}・{} e）",
-                                        max_x - min_x,
-                                        rep.entities
+                                        "分割: C{hot} → C{hot} + C{new_chunk}（各幅 {:.0}・{} e）",
+                                        span_x / 2.0,
+                                        ents / 2
                                     );
                                     eprintln!(
-                                        "[act] step={step} merge C{absorb}->C{keep} entities={}",
-                                        rep.entities
+                                        "[act] step={step} split C{hot} -> C{hot}+C{new_chunk} ents={ents} span={span_x}"
                                     );
                                     acted = true;
                                 }
                             }
-                        }
-
-                        // 2) 分割: 最熱チャンクが他より極端に重い → 中央で 2 つに割る
-                        if !acted {
-                            if let Some(hot) = split_candidate(&samples, SPLIT_FACTOR) {
-                                if owners.contains_key(&hot) && cooldown.allows(hot, now_ns) {
-                                    let bnd = bounds[&hot];
-                                    let span_x = bnd.max[0] - bnd.min[0];
-                                    let ents = samples
-                                        .iter()
-                                        .find(|s| s.chunk == hot)
-                                        .map(|s| s.entities)
-                                        .unwrap_or(0);
-                                    if span_x >= MIN_SPLIT_SPAN && ents >= MIN_SPLIT_ENTITIES {
-                                        let axis = 0usize;
-                                        let coord = (bnd.min[axis] + bnd.max[axis]) / 2.0;
-                                        let new_id = next_id;
-                                        let owner = owners[&hot];
-                                        let node = if owner == id_a { &a } else { &b };
-                                        if node
-                                            .split_chunk(hot, new_id, axis, coord)
-                                            .await
-                                            .is_ok()
-                                        {
-                                            next_id += 1;
-                                            all_ids.push(new_id);
-                                            let mut lo = bnd;
-                                            lo.max[axis] = coord;
-                                            let mut hi = bnd;
-                                            hi.min[axis] = coord;
-                                            bounds.insert(hot, lo);
-                                            bounds.insert(new_id, hi);
-                                            owners.insert(new_id, owner);
-                                            pairs.push((hot, new_id));
-                                            cooldown.mark(&[hot, new_id], now_ns);
-                                            wire(&a, &b, &owners, &bounds, &all_ids).await;
-                                            splits += 1;
-                                            last_action = format!(
-                                                "分割: C{hot} → C{hot} + C{new_id}（各幅 {:.0}・{} e）",
-                                                span_x / 2.0,
-                                                ents / 2
-                                            );
-                                            eprintln!(
-                                                "[act] step={step} split C{hot} -> C{hot}+C{new_id} ents={ents} span={span_x}"
-                                            );
-                                            acted = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3) 移譲: 既存の負荷均衡（軽い方を冷側ノードへ）
-                        if !acted {
-                            if let Some((chunk, from, to)) = decide(&samples, MIGRATE_THRESHOLD) {
+                            // 3) 移譲: 既存の負荷均衡（軽い方を冷側ノードへ）
+                            Some(RebalanceAction::Migrate { chunk, from, to }) => {
                                 let src = if from == id_a { &a } else { &b };
                                 if src.migrate_chunk_to(chunk, to).await.unwrap_or(false) {
                                     owners.insert(chunk, to);
+                                    ctl.applied(&RebalanceAction::Migrate { chunk, from, to }, now_ns);
                                     wire(&a, &b, &owners, &bounds, &all_ids).await;
                                     migrations += 1;
                                     last_action = format!(
@@ -565,6 +533,7 @@ pub fn spawn_resize_thread(
                                     acted = true;
                                 }
                             }
+                            None => {}
                         }
                         if acted {
                             imbalance = imbalance_with(&samples, &owners, id_a, id_b);

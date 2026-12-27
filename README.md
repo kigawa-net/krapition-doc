@@ -19,7 +19,9 @@ URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
   `Node::take_chunk_loads` で集計し、`krapition_cluster::rebalance` が担当移譲
   （`migrate_chunk_to`）と動的リサイズ（`Node::split_chunk` / `merge_chunks`）を決める。
   分割・統合は 1 エンティティあたり負荷のヒステリシス（分割 1.6 倍 / 統合 1.25 倍）と
-  クールダウン付き（デモ: `docs/DEMO.md`）
+  クールダウン付き。`rebalance::RebalanceController` が平滑化・クールダウン・兄弟
+  チャンクの記憶・次チャンク ID をまとめて管理し、`Migrate` / `Split` / `Merge` を
+  1 つずつ返す（デモ: `docs/DEMO.md`）
 - **マスターレス**: 物理計算に中央マスターなし（メンバーシップのみ合意形成）
 - **結果整合**: float許容・位置1cm収束、ログ再生による再現
 - **耐障害性**: Active/Standby複製、障害・分断時は停止（スプリットブレインを作らない）

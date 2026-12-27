@@ -2189,6 +2189,246 @@ mod tests {
         a.shutdown().await;
     }
 
+    fn bx(x0: f64, x1: f64) -> Bounds {
+        Bounds {
+            min: [x0, 0.0, 0.0],
+            max: [x1, 10.0, 10.0],
+        }
+    }
+
+    fn set_work(n: &Node, chunk: ChunkId, ns: u64) {
+        n.work.lock().unwrap().insert(chunk, ns);
+    }
+
+    async fn samples_of(nodes: &[(&Node, NodeId)]) -> Vec<crate::rebalance::LoadSample> {
+        let mut out = Vec::new();
+        for (n, id) in nodes {
+            for (c, work_ns, entities) in n.take_chunk_loads().await {
+                out.push(crate::rebalance::LoadSample {
+                    chunk: c,
+                    owner: *id,
+                    work_ns,
+                    entities,
+                });
+            }
+        }
+        out
+    }
+
+    async fn wait_mesh(a: &Node, b: &Node) {
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "b sees a",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebalance_controller_migrates_chunk_over_real_mesh() {
+        use crate::rebalance::{RebalanceAction, RebalanceController, RebalancePolicy};
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_mesh(&a, &b).await;
+        let id_a = a.my_id();
+        let id_b = b.my_id();
+
+        a.add_active_chunk(1, Chunk::new(world_with_xs(&[10.0, 30.0]), [0.0; 3]), 1)
+            .await;
+        a.set_bounds(1, bx(0.0, 50.0)).await;
+        a.add_active_chunk(2, Chunk::new(world_with_xs(&[60.0, 70.0]), [0.0; 3]), 1)
+            .await;
+        a.set_bounds(2, bx(50.0, 100.0)).await;
+        b.add_active_chunk(3, Chunk::new(world_with_xs(&[110.0, 120.0]), [0.0; 3]), 1)
+            .await;
+        b.set_bounds(3, bx(100.0, 150.0)).await;
+
+        let bounds: HashMap<ChunkId, Bounds> = [
+            (1, bx(0.0, 50.0)),
+            (2, bx(50.0, 100.0)),
+            (3, bx(100.0, 150.0)),
+        ]
+        .into_iter()
+        .collect();
+        let mut owners: HashMap<ChunkId, NodeId> =
+            [(1, id_a), (2, id_a), (3, id_b)].into_iter().collect();
+        let mut ctl = RebalanceController::new(RebalancePolicy::default(), 4);
+
+        // A: 70+30, B: 20 → C2 を A→B へ移すと最適（65% 改善）
+        set_work(&a, 1, 70);
+        set_work(&a, 2, 30);
+        set_work(&b, 3, 20);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        let act = ctl
+            .decide(0, &samples, &bounds, &owners)
+            .expect("migrate decision");
+        assert_eq!(
+            act,
+            RebalanceAction::Migrate {
+                chunk: 2,
+                from: id_a,
+                to: id_b,
+            }
+        );
+        assert!(a.migrate_chunk_to(2, id_b).await.unwrap());
+        wait_for(|| async { b.is_active(2).await }, 3000, "b active 2").await;
+        assert!(!a.is_active(2).await);
+        assert_eq!(b.clone_world(2).await.unwrap().alive_count(), 2);
+        owners.insert(2, id_b);
+        ctl.applied(&act, 0);
+        assert_eq!(a.role_event_stats().await.migrations_completed, 1);
+
+        // 移譲後は均衡 → 何も動かさない（ピングポングしない）
+        set_work(&a, 1, 60);
+        set_work(&b, 2, 30);
+        set_work(&b, 3, 30);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        assert_eq!(ctl.decide(1_000, &samples, &bounds, &owners), None);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rebalance_controller_split_migrate_merge_over_real_mesh() {
+        use crate::rebalance::{RebalanceAction, RebalanceController, RebalancePolicy};
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_mesh(&a, &b).await;
+        let id_a = a.my_id();
+        let id_b = b.my_id();
+
+        let xs1: Vec<f64> = (0..200).map(|i| 10.0 + i as f64 * 0.4).collect();
+        let xs2: Vec<f64> = (0..100).map(|i| 110.0 + i as f64 * 0.4).collect();
+        let b1 = bx(0.0, 100.0);
+        let b2 = bx(100.0, 200.0);
+        a.add_active_chunk(1, Chunk::new(world_with_xs(&xs1), [0.0; 3]), 1)
+            .await;
+        a.set_bounds(1, b1).await;
+        b.add_active_chunk(2, Chunk::new(world_with_xs(&xs2), [0.0; 3]), 1)
+            .await;
+        b.set_bounds(2, b2).await;
+
+        let policy = RebalancePolicy {
+            migrate_threshold: 1.6,
+            split_factor: 1.6,
+            merge_factor: 1.25,
+            min_split_entities: 100,
+            min_split_span: 40.0,
+            cooldown_ns: 1_000,
+        };
+        let mut ctl = RebalanceController::new(policy, 3);
+        let mut bounds: HashMap<ChunkId, Bounds> =
+            [(1, b1), (2, b2)].into_iter().collect();
+        let mut owners: HashMap<ChunkId, NodeId> =
+            [(1, id_a), (2, id_b)].into_iter().collect();
+
+        // 1) 分割: C1 が per-entity で 2 倍重い → 中央 x=50 で C1+C3 に分割
+        set_work(&a, 1, 400);
+        set_work(&b, 2, 100);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        let act = ctl
+            .decide(0, &samples, &bounds, &owners)
+            .expect("split decision");
+        assert_eq!(
+            act,
+            RebalanceAction::Split {
+                chunk: 1,
+                new_chunk: 3,
+                owner: id_a,
+                axis: 0,
+                coord: 50.0,
+            }
+        );
+        let RebalanceAction::Split {
+            chunk,
+            new_chunk,
+            axis,
+            coord,
+            ..
+        } = act
+        else {
+            unreachable!()
+        };
+        let rep = a.split_chunk(chunk, new_chunk, axis, coord).await.unwrap();
+        assert_eq!(rep.moved + rep.remaining, 200);
+        bounds.insert(chunk, a.bounds_of(chunk).await.unwrap());
+        bounds.insert(new_chunk, a.bounds_of(new_chunk).await.unwrap());
+        owners.insert(new_chunk, id_a);
+        ctl.applied(&act, 0);
+        assert_eq!(ctl.pairs(), &[(1, 3)]);
+
+        // 2) 移譲: クールダウン中は再分割されず、軽い C3 を A→B へ
+        set_work(&a, 1, 200);
+        set_work(&a, 3, 50);
+        set_work(&b, 2, 100);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        let act = ctl
+            .decide(500, &samples, &bounds, &owners)
+            .expect("migrate decision");
+        assert_eq!(
+            act,
+            RebalanceAction::Migrate {
+                chunk: 3,
+                from: id_a,
+                to: id_b,
+            }
+        );
+        assert!(a.migrate_chunk_to(3, id_b).await.unwrap());
+        wait_for(|| async { b.is_active(3).await }, 3000, "b active 3").await;
+        b.set_bounds(3, bounds[&3]).await;
+        owners.insert(3, id_b);
+        ctl.applied(&act, 500);
+        assert_eq!(a.role_event_stats().await.migrations_completed, 1);
+
+        // 3) 統合: クールダウン経過 + 冷却 → 兄弟を A に寄せて統合
+        set_work(&a, 1, 40);
+        set_work(&b, 2, 100);
+        set_work(&b, 3, 30);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        let act = ctl
+            .decide(1_000, &samples, &bounds, &owners)
+            .expect("merge decision");
+        assert_eq!(
+            act,
+            RebalanceAction::Merge {
+                keep: 1,
+                absorb: 3,
+                target: id_a,
+            }
+        );
+        assert!(b.migrate_chunk_to(3, id_a).await.unwrap());
+        wait_for(|| async { a.is_active(3).await }, 3000, "a active 3").await;
+        let rep = a.merge_chunks(1, 3).await.unwrap();
+        assert_eq!(rep.entities, 200);
+        assert_eq!(a.bounds_of(1).await, Some(b1));
+        assert_eq!(a.bounds_of(3).await, None);
+        assert_eq!(b.clone_world(2).await.unwrap().alive_count(), 100);
+        bounds.remove(&3);
+        bounds.insert(1, b1);
+        owners.remove(&3);
+        ctl.applied(&act, 1_000);
+        assert!(ctl.pairs().is_empty());
+        assert_eq!(b.role_event_stats().await.migrations_completed, 1);
+
+        // 4) 均衡に戻れば静止（per-entity 同じ、単一チャンクの最熱ノードは移せない）
+        set_work(&a, 1, 200);
+        set_work(&b, 2, 100);
+        let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
+        assert_eq!(ctl.decide(2_000, &samples, &bounds, &owners), None);
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
     #[tokio::test]
     async fn voluntary_migration_moves_chunk() {
         let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
