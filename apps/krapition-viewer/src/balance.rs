@@ -17,8 +17,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
-use krapition_cluster::rebalance::{LoadSample, decide};
-use krapition_cluster::{Neighbor, Node, node_id::NodeId};
+use krapition_cluster::rebalance::{LoadSample, RebalanceAction, decide};
+use krapition_cluster::topology::Topology;
+use krapition_cluster::{Node, node_id::NodeId};
 use krapition_ecs::World;
 use krapition_generator::{ParticleSpec, generate_particles, populate};
 use krapition_physics::{Chunk, detect_collisions, resolve_contacts};
@@ -66,9 +67,6 @@ fn slab_of(chunk: u64) -> Bounds {
         max: [x0 + 58.0, 54.0, 36.0],
     }
 }
-
-/// チャンクの隣接（帯状: C1-C2-C3）
-const ADJ: [(u64, u64); 2] = [(C1, C2), (C2, C3)];
 
 // ===== スナップショット（スレッド → 描画） =====
 
@@ -180,31 +178,6 @@ fn node_label(id: &NodeId, a_id: &NodeId) -> &'static str {
     if id == a_id { "A" } else { "B" }
 }
 
-// ===== 隣接関係の張り直し =====
-
-/// 所有関係が変わった後、全ノードの隣接テーブルを topology から作り直す。
-/// （ghost / handoff の送り先 owner が移譲後の所有者を指すようにする）
-async fn wire(a: &Node, b: &Node, owners: &HashMap<u64, NodeId>) {
-    let mut dirs: Vec<(u64, u64)> = Vec::new();
-    for (x, y) in ADJ {
-        dirs.push((x, y));
-        dirs.push((y, x));
-    }
-    for (x, y) in dirs {
-        let ox = owners[&x];
-        let nb = Neighbor {
-            chunk: y,
-            owner: owners[&y],
-            bounds: bounds_of(y),
-        };
-        if ox == a.my_id() {
-            a.add_neighbor(x, nb).await;
-        } else if ox == b.my_id() {
-            b.add_neighbor(x, nb).await;
-        }
-    }
-}
-
 // ===== メインスレッド =====
 
 /// 3チャンク / 2ノードの負荷均衡を動かし、スナップショットへ書き続ける。
@@ -236,11 +209,14 @@ pub fn spawn_balance_thread(
             let id_a = a.my_id();
             let id_b = b.my_id();
 
+            let nodes = vec![a.clone(), b.clone()];
             // 初期所有: A = C1 + C2（1ノード2チャンク）, B = C3
-            let mut owners: HashMap<u64, NodeId> =
-                HashMap::from([(C1, id_a), (C2, id_a), (C3, id_b)]);
+            let mut topo = Topology::new();
             for c in ALL {
-                let bnd = bounds_of(c);
+                topo.insert(c, if c == C3 { id_b } else { id_a }, bounds_of(c));
+            }
+            for c in ALL {
+                let bnd = topo.bounds_of(c).unwrap();
                 let s = slab_of(c);
                 let mut w = World::new();
                 let min = [s.min[0] + 3.0, s.min[1] + 3.0, s.min[2] + 2.0];
@@ -259,12 +235,12 @@ pub fn spawn_balance_thread(
                         },
                     ),
                 );
-                let node = if owners[&c] == id_a { &a } else { &b };
+                let node = if topo.owner_of(c) == Some(id_a) { &a } else { &b };
                 node.add_active_chunk(c, Chunk::new(w, [0.0, 0.0, 0.0]), 1)
                     .await;
                 node.set_bounds(c, bnd).await;
             }
-            wire(&a, &b, &owners).await;
+            topo.wire(&nodes).await;
 
             let mut tick_rx = tick_rx;
             let mut t = 0.0f64;
@@ -286,7 +262,7 @@ pub fn spawn_balance_thread(
 
                 // 所チャンクを step → 物理（ホットスポット + 接触）→ 同期
                 for c in ALL {
-                    let owner = owners[&c];
+                    let owner = topo.owner_of(c).unwrap();
                     let node = if owner == id_a { &a } else { &b };
                     let _ = node.step_chunk_until(c, t).await;
                     let h = hotspot;
@@ -353,10 +329,8 @@ pub fn spawn_balance_thread(
                     if let (true, Some((chunk, from, to))) =
                         (do_decide, decide(&samples, THRESHOLD))
                     {
-                        let src = if from == id_a { &a } else { &b };
-                        if src.migrate_chunk_to(chunk, to).await.unwrap_or(false) {
-                            owners.insert(chunk, to);
-                            wire(&a, &b, &owners).await;
+                        let action = RebalanceAction::Migrate { chunk, from, to };
+                        if topo.apply(&action, &nodes).await.unwrap_or(false) {
                             migrations += 1;
                             // HUD の不均衡度を移譲後の所有関係で即座に再計算する
                             // （古い値が1秒間残って「均衡なのに閾値超過」に見えないよう）
@@ -392,9 +366,9 @@ pub fn spawn_balance_thread(
 
                 // スナップショット（所有者ごとに色分け）
                 let hot_owner = if (HOT2.0..HOT2.1).contains(&step) {
-                    Some(node_label(&owners[&C2], &id_a))
+                    Some(node_label(&topo.owner_of(C2).unwrap(), &id_a))
                 } else if (HOT3.0..HOT3.1).contains(&step) {
-                    Some(node_label(&owners[&C3], &id_a))
+                    Some(node_label(&topo.owner_of(C3).unwrap(), &id_a))
                 } else {
                     None
                 };
@@ -407,7 +381,7 @@ pub fn spawn_balance_thread(
                     ..Default::default()
                 };
                 for c in ALL {
-                    let owner = owners[&c];
+                    let owner = topo.owner_of(c).unwrap();
                     let node = if owner == id_a { &a } else { &b };
                     let entities = match node.clone_world(c).await {
                         Some(w) => {

@@ -101,8 +101,11 @@ KRAPITION_RESIZE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
   下限（細分化の歯止め）で抑制する
 - 判断は `krapition_cluster::rebalance::RebalanceController` が行う（EMA 平滑化・
   クールダウン・兄弟チャンクの記憶・次チャンク ID を管理し、`Merge` → `Split` →
-  `Migrate` の優先順で 1 アクションを返す。実行後の記録は `applied`）。実ノード 2 台
-  （TCP メッシュ）上での分割→移譲→統合は `krapition-cluster` の統合テストで検証する
+  `Migrate` の優先順で 1 アクションを返す。実行後の記録は `applied`）。実行は
+  `krapition_cluster::topology::Topology::apply` が行い、移譲時の境界引き継ぎ・
+  分割/統合/移譲後の隣接リスト張り直し（面接触の自動判定）までまとめて面倒を見る。
+  実ノード 2 台（TCP メッシュ）上での分割→移譲→統合は `krapition-cluster` の
+  統合テストで検証する
 - 負荷は指数移動平均でならしてから判定する（単一区間のノイズ対策）。処理順は tick ごとに
   回して、先頭チャンクだけが余計に時間を払う偏りを消す
 - HUD: チャンクごとの幅・実測負荷バー・不均衡度・状態・直近の操作・累計（分割/統合/移譲）

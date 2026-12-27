@@ -24,7 +24,8 @@ use glam::Vec3;
 use krapition_cluster::rebalance::{
     LoadSample, RebalanceAction, RebalanceController, RebalancePolicy,
 };
-use krapition_cluster::{Neighbor, Node, node_id::NodeId};
+use krapition_cluster::topology::Topology;
+use krapition_cluster::{Node, node_id::NodeId};
 use krapition_ecs::World;
 use krapition_generator::{ParticleSpec, generate_particles, populate};
 use krapition_physics::{Chunk, detect_collisions, resolve_contacts};
@@ -81,27 +82,6 @@ fn slab_of(b: &Bounds) -> Bounds {
         min: [b.min[0] + 2.0, SLAB_Y.0, SLAB_Z.0],
         max: [b.max[0] - 2.0, SLAB_Y.1, SLAB_Z.1],
     }
-}
-
-fn union(a: Bounds, b: Bounds) -> Bounds {
-    Bounds {
-        min: [
-            a.min[0].min(b.min[0]),
-            a.min[1].min(b.min[1]),
-            a.min[2].min(b.min[2]),
-        ],
-        max: [
-            a.max[0].max(b.max[0]),
-            a.max[1].max(b.max[1]),
-            a.max[2].max(b.max[2]),
-        ],
-    }
-}
-
-/// 2 つの境界が面で接しているか（隣接判定）。x 方向の帯なので x の突き合わせで足りる。
-fn adjacent(a: &Bounds, b: &Bounds) -> bool {
-    const EPS: f64 = 1e-6;
-    (a.max[0] - b.min[0]).abs() < EPS || (b.max[0] - a.min[0]).abs() < EPS
 }
 
 fn hotspot_at(step: usize) -> Option<[f64; 3]> {
@@ -211,41 +191,6 @@ fn imbalance_with(
     }
 }
 
-// ===== 隣接の張り直し =====
-
-/// topology（bounds）から全チャンクの隣接リストを作り直す。
-/// 消えたチャンクの項目は両ノードから除去する。
-async fn wire(
-    a: &Node,
-    b: &Node,
-    owners: &HashMap<u64, NodeId>,
-    bounds: &HashMap<u64, Bounds>,
-    all_ids: &[u64],
-) {
-    for &c in all_ids {
-        let Some(&owner) = owners.get(&c) else {
-            a.set_neighbors(c, Vec::new()).await;
-            b.set_neighbors(c, Vec::new()).await;
-            continue;
-        };
-        let list: Vec<Neighbor> = all_ids
-            .iter()
-            .filter(|&&o| o != c && owners.contains_key(&o))
-            .filter(|&&o| adjacent(&bounds[&c], &bounds[&o]))
-            .map(|&o| Neighbor {
-                chunk: o,
-                owner: owners[&o],
-                bounds: bounds[&o],
-            })
-            .collect();
-        if owner == a.my_id() {
-            a.set_neighbors(c, list).await;
-        } else {
-            b.set_neighbors(c, list).await;
-        }
-    }
-}
-
 // ===== メインスレッド =====
 
 /// 2 チャンク / 2 ノードの動的リサイズを動かし、スナップショットへ書き続ける。
@@ -277,11 +222,11 @@ pub fn spawn_resize_thread(
             let id_a = a.my_id();
             let id_b = b.my_id();
 
+            let nodes = vec![a.clone(), b.clone()];
             // 初期状態: A = C1[0,90]、B = C2[90,180]
-            let mut owners: HashMap<u64, NodeId> = HashMap::from([(C1, id_a), (C2, id_b)]);
-            let mut bounds: HashMap<u64, Bounds> =
-                HashMap::from([(C1, bounds_of(C1)), (C2, bounds_of(C2))]);
-            let mut all_ids: Vec<u64> = vec![C1, C2];
+            let mut topo = Topology::new();
+            topo.insert(C1, id_a, bounds_of(C1));
+            topo.insert(C2, id_b, bounds_of(C2));
             // 判断（EMA・クールダウン・兄弟組・次 ID）は cluster のコントローラに任せる
             let mut ctl = RebalanceController::new(
                 RebalancePolicy {
@@ -299,7 +244,7 @@ pub fn spawn_resize_thread(
             let mut migrations = 0usize;
 
             for c in [C1, C2] {
-                let bnd = bounds[&c];
+                let bnd = topo.bounds_of(c).unwrap();
                 let s = slab_of(&bnd);
                 let mut w = World::new();
                 let min = [s.min[0] + 1.0, s.min[1] + 1.0, s.min[2] + 1.0];
@@ -318,12 +263,12 @@ pub fn spawn_resize_thread(
                         },
                     ),
                 );
-                let node = if owners[&c] == id_a { &a } else { &b };
+                let node = if topo.owner_of(c) == Some(id_a) { &a } else { &b };
                 node.add_active_chunk(c, Chunk::new(w, [0.0, 0.0, 0.0]), 1)
                     .await;
                 node.set_bounds(c, bnd).await;
             }
-            wire(&a, &b, &owners, &bounds, &all_ids).await;
+            topo.wire(&nodes).await;
 
             let mut tick_rx = tick_rx;
             let mut t = 0.0f64;
@@ -343,21 +288,17 @@ pub fn spawn_resize_thread(
                 let hotspot = hotspot_at(step);
 
                 // 存在するチャンクを step → 物理（ホットスポット + 接触）→ 同期
-                let live_ids: Vec<u64> = all_ids
-                    .iter()
-                    .copied()
-                    .filter(|c| owners.contains_key(c))
-                    .collect();
+                let live_ids: Vec<u64> = topo.chunks().collect();
                 // 先頭のチャンクだけが起動/キャッシュの冷たさを払う偏りを消すため、
                 // 処理順を tick ごとに回す（負荷計測の公平性）。
                 let n_live = live_ids.len();
                 let off = if n_live > 0 { step % n_live } else { 0 };
                 for k in 0..n_live {
                     let c = live_ids[(off + k) % n_live];
-                    let owner = owners[&c];
+                    let owner = topo.owner_of(c).unwrap();
                     let node = if owner == id_a { &a } else { &b };
                     let _ = node.step_chunk_until(c, t).await;
-                    let bnd = bounds[&c];
+                    let bnd = topo.bounds_of(c).unwrap();
                     let slab = slab_of(&bnd);
                     let h = hotspot.filter(|hc| bnd.contains(*hc));
                     let _ = node
@@ -408,7 +349,7 @@ pub fn spawn_resize_thread(
                         .iter()
                         .map(|s| (s.chunk, s.work_ns * scale))
                         .collect();
-                    imbalance = imbalance_with(&samples, &owners, id_a, id_b);
+                    imbalance = imbalance_with(&samples, topo.owners(), id_a, id_b);
                     let now_ns = step as u64 * NANOS_PER_TICK;
                     if do_decide && std::env::var("KRAPITION_DIAG").is_ok() {
                         let mut parts: Vec<String> = samples
@@ -426,117 +367,96 @@ pub fn spawn_resize_thread(
                         parts.sort();
                         eprintln!("[dec] step={step} imb={imbalance:.2} {}", parts.join(" "));
                     }
-                    let mut acted = false;
-
                     if do_decide {
-                        let action = ctl.decide(now_ns, &samples, &bounds, &owners);
-                        match action {
-                            // 1) 統合: 冷却した兄弟チャンクを 1 つに戻す
-                            Some(RebalanceAction::Merge {
-                                keep,
-                                absorb,
-                                target,
-                            }) => {
-                                // 別ノードにある兄弟を target へ寄せる
-                                if owners[&keep] != owners[&absorb] {
-                                    let moving = if owners[&keep] == target { absorb } else { keep };
-                                    let src = if owners[&moving] == id_a { &a } else { &b };
-                                    if src.migrate_chunk_to(moving, target).await.unwrap_or(false) {
-                                        owners.insert(moving, target);
+                        let action = ctl.decide(now_ns, &samples, topo.bounds(), topo.owners());
+                        if let Some(action) = action {
+                            // メッセージ用に適用前の情報を控える
+                            let (merge_span, split_info) = match action {
+                                RebalanceAction::Merge { keep, absorb, .. } => {
+                                    match (topo.bounds_of(keep), topo.bounds_of(absorb)) {
+                                        (Some(k), Some(a)) => (
+                                            Some((
+                                                k.min[0].min(a.min[0]),
+                                                k.max[0].max(a.max[0]),
+                                            )),
+                                            None,
+                                        ),
+                                        _ => (None, None),
                                     }
                                 }
-                                if owners[&keep] == owners[&absorb] {
-                                    let node = if owners[&keep] == id_a { &a } else { &b };
-                                    if let Ok(rep) = node.merge_chunks(keep, absorb).await {
-                                        let min_x = bounds[&keep].min[0].min(bounds[&absorb].min[0]);
-                                        let max_x = bounds[&keep].max[0].max(bounds[&absorb].max[0]);
-                                        bounds.insert(keep, union(bounds[&keep], bounds[&absorb]));
-                                        bounds.remove(&absorb);
-                                        owners.remove(&absorb);
-                                        ctl.applied(&RebalanceAction::Merge { keep, absorb, target }, now_ns);
-                                        wire(&a, &b, &owners, &bounds, &all_ids).await;
-                                        merges += 1;
-                                        last_action = format!(
-                                            "統合: C{absorb} を C{keep} に統合（幅 {:.0}・{} e）",
-                                            max_x - min_x,
-                                            rep.entities
-                                        );
-                                        eprintln!(
-                                            "[act] step={step} merge C{absorb}->C{keep} entities={}",
-                                            rep.entities
-                                        );
-                                        acted = true;
+                                RebalanceAction::Split { chunk, .. } => {
+                                    let span_x = topo
+                                        .bounds_of(chunk)
+                                        .map(|b| b.max[0] - b.min[0])
+                                        .unwrap_or(0.0);
+                                    let ents = samples
+                                        .iter()
+                                        .find(|s| s.chunk == chunk)
+                                        .map(|s| s.entities)
+                                        .unwrap_or(0);
+                                    (None, Some((span_x, ents)))
+                                }
+                                RebalanceAction::Migrate { .. } => (None, None),
+                            };
+                            match topo.apply(&action, &nodes).await {
+                                Ok(true) => {
+                                    ctl.applied(&action, now_ns);
+                                    match action {
+                                        RebalanceAction::Merge { keep, absorb, .. } => {
+                                            let (min_x, max_x) = merge_span.unwrap_or((0.0, 0.0));
+                                            let owner = topo.owner_of(keep).unwrap();
+                                            let node = if owner == id_a { &a } else { &b };
+                                            let entities = node
+                                                .clone_world(keep)
+                                                .await
+                                                .map(|w| w.alive_count())
+                                                .unwrap_or(0);
+                                            merges += 1;
+                                            last_action = format!(
+                                                "統合: C{absorb} を C{keep} に統合（幅 {:.0}・{} e）",
+                                                max_x - min_x,
+                                                entities
+                                            );
+                                            eprintln!(
+                                                "[act] step={step} merge C{absorb}->C{keep} entities={entities}"
+                                            );
+                                        }
+                                        RebalanceAction::Split {
+                                            chunk: hot,
+                                            new_chunk,
+                                            ..
+                                        } => {
+                                            let (span_x, ents) = split_info.unwrap_or((0.0, 0));
+                                            splits += 1;
+                                            last_action = format!(
+                                                "分割: C{hot} → C{hot} + C{new_chunk}（各幅 {:.0}・{} e）",
+                                                span_x / 2.0,
+                                                ents / 2
+                                            );
+                                            eprintln!(
+                                                "[act] step={step} split C{hot} -> C{hot}+C{new_chunk} ents={ents} span={span_x}"
+                                            );
+                                        }
+                                        RebalanceAction::Migrate { chunk, from, to } => {
+                                            migrations += 1;
+                                            last_action = format!(
+                                                "移譲: C{chunk} を ノード{} → ノード{} へ",
+                                                node_label(&from, &id_a),
+                                                node_label(&to, &id_a),
+                                            );
+                                            eprintln!(
+                                                "[act] step={step} migrate C{chunk} {}->{}",
+                                                node_label(&from, &id_a),
+                                                node_label(&to, &id_a)
+                                            );
+                                        }
                                     }
+                                    imbalance =
+                                        imbalance_with(&samples, topo.owners(), id_a, id_b);
                                 }
+                                Ok(false) => {}
+                                Err(e) => eprintln!("[act] step={step} apply failed: {e}"),
                             }
-                            // 2) 分割: 最熱チャンクを最も長い軸の中央で 2 つに割る
-                            Some(RebalanceAction::Split {
-                                chunk: hot,
-                                new_chunk,
-                                owner,
-                                axis,
-                                coord,
-                            }) => {
-                                let bnd = bounds[&hot];
-                                let span_x = bnd.max[0] - bnd.min[0];
-                                let ents = samples
-                                    .iter()
-                                    .find(|s| s.chunk == hot)
-                                    .map(|s| s.entities)
-                                    .unwrap_or(0);
-                                let node = if owner == id_a { &a } else { &b };
-                                if node
-                                    .split_chunk(hot, new_chunk, axis, coord)
-                                    .await
-                                    .is_ok()
-                                {
-                                    all_ids.push(new_chunk);
-                                    let mut lo = bnd;
-                                    lo.max[axis] = coord;
-                                    let mut hi = bnd;
-                                    hi.min[axis] = coord;
-                                    bounds.insert(hot, lo);
-                                    bounds.insert(new_chunk, hi);
-                                    owners.insert(new_chunk, owner);
-                                    ctl.applied(&RebalanceAction::Split { chunk: hot, new_chunk, owner, axis, coord }, now_ns);
-                                    wire(&a, &b, &owners, &bounds, &all_ids).await;
-                                    splits += 1;
-                                    last_action = format!(
-                                        "分割: C{hot} → C{hot} + C{new_chunk}（各幅 {:.0}・{} e）",
-                                        span_x / 2.0,
-                                        ents / 2
-                                    );
-                                    eprintln!(
-                                        "[act] step={step} split C{hot} -> C{hot}+C{new_chunk} ents={ents} span={span_x}"
-                                    );
-                                    acted = true;
-                                }
-                            }
-                            // 3) 移譲: 既存の負荷均衡（軽い方を冷側ノードへ）
-                            Some(RebalanceAction::Migrate { chunk, from, to }) => {
-                                let src = if from == id_a { &a } else { &b };
-                                if src.migrate_chunk_to(chunk, to).await.unwrap_or(false) {
-                                    owners.insert(chunk, to);
-                                    ctl.applied(&RebalanceAction::Migrate { chunk, from, to }, now_ns);
-                                    wire(&a, &b, &owners, &bounds, &all_ids).await;
-                                    migrations += 1;
-                                    last_action = format!(
-                                        "移譲: C{chunk} を ノード{} → ノード{} へ",
-                                        node_label(&from, &id_a),
-                                        node_label(&to, &id_a),
-                                    );
-                                    eprintln!(
-                                        "[act] step={step} migrate C{chunk} {}->{}",
-                                        node_label(&from, &id_a),
-                                        node_label(&to, &id_a)
-                                    );
-                                    acted = true;
-                                }
-                            }
-                            None => {}
-                        }
-                        if acted {
-                            imbalance = imbalance_with(&samples, &owners, id_a, id_b);
                         }
                     }
 
@@ -550,7 +470,7 @@ pub fn spawn_resize_thread(
                         "均衡".to_string()
                     }
                 } else if (HOT1.0..HOT1.1).contains(&step) {
-                    let owner = node_label(&owners[&C1], &id_a);
+                    let owner = node_label(&topo.owner_of(C1).unwrap(), &id_a);
                     format!("ホットスポット C1 — ノード{owner}の負荷が上昇")
                 } else if step < HOT2.0 {
                     if splits > 0 && merges == 0 {
@@ -559,7 +479,7 @@ pub fn spawn_resize_thread(
                         "均衡".to_string()
                     }
                 } else if (HOT2.0..HOT2.1).contains(&step) {
-                    let owner = node_label(&owners[&C2], &id_a);
+                    let owner = node_label(&topo.owner_of(C2).unwrap(), &id_a);
                     format!("ホットスポット C2 — ノード{owner}の負荷が上昇")
                 } else if merges >= 2 {
                     "均衡状態（分割と統合が一巡）".to_string()
@@ -577,8 +497,8 @@ pub fn spawn_resize_thread(
                     migrations,
                     ..Default::default()
                 };
-                for &c in &all_ids {
-                    let Some(&owner) = owners.get(&c) else {
+                for c in topo.chunks() {
+                    let Some(owner) = topo.owner_of(c) else {
                         continue;
                     };
                     let node = if owner == id_a { &a } else { &b };
@@ -606,7 +526,7 @@ pub fn spawn_resize_thread(
                         }
                         None => 0,
                     };
-                    let bnd = bounds[&c];
+                    let bnd = topo.bounds_of(c).unwrap();
                     s.chunks.push(ChunkHud {
                         id: c,
                         owner: if owner == id_a { 0 } else { 1 },

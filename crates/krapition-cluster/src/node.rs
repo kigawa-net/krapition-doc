@@ -2233,32 +2233,31 @@ mod tests {
     #[tokio::test]
     async fn rebalance_controller_migrates_chunk_over_real_mesh() {
         use crate::rebalance::{RebalanceAction, RebalanceController, RebalancePolicy};
+        use crate::topology::Topology;
 
         let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
         let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
         wait_mesh(&a, &b).await;
         let id_a = a.my_id();
         let id_b = b.my_id();
+        let nodes = vec![a.clone(), b.clone()];
 
+        let mut topo = Topology::new();
+        topo.insert(1, id_a, bx(0.0, 50.0));
+        topo.insert(2, id_a, bx(50.0, 100.0));
+        topo.insert(3, id_b, bx(100.0, 150.0));
         a.add_active_chunk(1, Chunk::new(world_with_xs(&[10.0, 30.0]), [0.0; 3]), 1)
             .await;
-        a.set_bounds(1, bx(0.0, 50.0)).await;
         a.add_active_chunk(2, Chunk::new(world_with_xs(&[60.0, 70.0]), [0.0; 3]), 1)
             .await;
-        a.set_bounds(2, bx(50.0, 100.0)).await;
         b.add_active_chunk(3, Chunk::new(world_with_xs(&[110.0, 120.0]), [0.0; 3]), 1)
             .await;
-        b.set_bounds(3, bx(100.0, 150.0)).await;
-
-        let bounds: HashMap<ChunkId, Bounds> = [
-            (1, bx(0.0, 50.0)),
-            (2, bx(50.0, 100.0)),
-            (3, bx(100.0, 150.0)),
-        ]
-        .into_iter()
-        .collect();
-        let mut owners: HashMap<ChunkId, NodeId> =
-            [(1, id_a), (2, id_a), (3, id_b)].into_iter().collect();
+        for chunk in [1, 2, 3] {
+            let owner = topo.owner_of(chunk).unwrap();
+            let node = if owner == id_a { &a } else { &b };
+            node.set_bounds(chunk, topo.bounds_of(chunk).unwrap()).await;
+        }
+        topo.wire(&nodes).await;
         let mut ctl = RebalanceController::new(RebalancePolicy::default(), 4);
 
         // A: 70+30, B: 20 → C2 を A→B へ移すと最適（65% 改善）
@@ -2267,7 +2266,7 @@ mod tests {
         set_work(&b, 3, 20);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
         let act = ctl
-            .decide(0, &samples, &bounds, &owners)
+            .decide(0, &samples, topo.bounds(), topo.owners())
             .expect("migrate decision");
         assert_eq!(
             act,
@@ -2277,12 +2276,18 @@ mod tests {
                 to: id_b,
             }
         );
-        assert!(a.migrate_chunk_to(2, id_b).await.unwrap());
+        assert!(topo.apply(&act, &nodes).await.unwrap());
+        ctl.applied(&act, 0);
         wait_for(|| async { b.is_active(2).await }, 3000, "b active 2").await;
         assert!(!a.is_active(2).await);
         assert_eq!(b.clone_world(2).await.unwrap().alive_count(), 2);
-        owners.insert(2, id_b);
-        ctl.applied(&act, 0);
+        // Topology::apply が所有者・境界・隣接を引き継ぐ
+        assert_eq!(topo.owner_of(2), Some(id_b));
+        assert_eq!(b.bounds_of(2).await, Some(topo.bounds_of(2).unwrap()));
+        let b_nb = b.neighbors.lock().await;
+        assert!(b_nb.get(&2).into_iter().flatten().any(|n| n.chunk == 3));
+        assert!(b_nb.get(&3).into_iter().flatten().any(|n| n.chunk == 2));
+        drop(b_nb);
         assert_eq!(a.role_event_stats().await.migrations_completed, 1);
 
         // 移譲後は均衡 → 何も動かさない（ピングポングしない）
@@ -2290,7 +2295,10 @@ mod tests {
         set_work(&b, 2, 30);
         set_work(&b, 3, 30);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
-        assert_eq!(ctl.decide(1_000, &samples, &bounds, &owners), None);
+        assert_eq!(
+            ctl.decide(1_000, &samples, topo.bounds(), topo.owners()),
+            None
+        );
 
         a.shutdown().await;
         b.shutdown().await;
@@ -2299,23 +2307,29 @@ mod tests {
     #[tokio::test]
     async fn rebalance_controller_split_migrate_merge_over_real_mesh() {
         use crate::rebalance::{RebalanceAction, RebalanceController, RebalancePolicy};
+        use crate::topology::Topology;
 
         let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
         let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
         wait_mesh(&a, &b).await;
         let id_a = a.my_id();
         let id_b = b.my_id();
+        let nodes = vec![a.clone(), b.clone()];
 
         let xs1: Vec<f64> = (0..200).map(|i| 10.0 + i as f64 * 0.4).collect();
         let xs2: Vec<f64> = (0..100).map(|i| 110.0 + i as f64 * 0.4).collect();
         let b1 = bx(0.0, 100.0);
         let b2 = bx(100.0, 200.0);
+        let mut topo = Topology::new();
+        topo.insert(1, id_a, b1);
+        topo.insert(2, id_b, b2);
         a.add_active_chunk(1, Chunk::new(world_with_xs(&xs1), [0.0; 3]), 1)
             .await;
         a.set_bounds(1, b1).await;
         b.add_active_chunk(2, Chunk::new(world_with_xs(&xs2), [0.0; 3]), 1)
             .await;
         b.set_bounds(2, b2).await;
+        topo.wire(&nodes).await;
 
         let policy = RebalancePolicy {
             migrate_threshold: 1.6,
@@ -2326,17 +2340,13 @@ mod tests {
             cooldown_ns: 1_000,
         };
         let mut ctl = RebalanceController::new(policy, 3);
-        let mut bounds: HashMap<ChunkId, Bounds> =
-            [(1, b1), (2, b2)].into_iter().collect();
-        let mut owners: HashMap<ChunkId, NodeId> =
-            [(1, id_a), (2, id_b)].into_iter().collect();
 
         // 1) 分割: C1 が per-entity で 2 倍重い → 中央 x=50 で C1+C3 に分割
         set_work(&a, 1, 400);
         set_work(&b, 2, 100);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
         let act = ctl
-            .decide(0, &samples, &bounds, &owners)
+            .decide(0, &samples, topo.bounds(), topo.owners())
             .expect("split decision");
         assert_eq!(
             act,
@@ -2348,23 +2358,18 @@ mod tests {
                 coord: 50.0,
             }
         );
-        let RebalanceAction::Split {
-            chunk,
-            new_chunk,
-            axis,
-            coord,
-            ..
-        } = act
-        else {
-            unreachable!()
-        };
-        let rep = a.split_chunk(chunk, new_chunk, axis, coord).await.unwrap();
-        assert_eq!(rep.moved + rep.remaining, 200);
-        bounds.insert(chunk, a.bounds_of(chunk).await.unwrap());
-        bounds.insert(new_chunk, a.bounds_of(new_chunk).await.unwrap());
-        owners.insert(new_chunk, id_a);
+        assert!(topo.apply(&act, &nodes).await.unwrap());
         ctl.applied(&act, 0);
         assert_eq!(ctl.pairs(), &[(1, 3)]);
+        let e1 = a.clone_world(1).await.unwrap().alive_count();
+        let e3 = a.clone_world(3).await.unwrap().alive_count();
+        assert_eq!(e1 + e3, 200);
+        assert_eq!(topo.bounds_of(1), Some(bx(0.0, 50.0)));
+        assert_eq!(topo.bounds_of(3), Some(bx(50.0, 100.0)));
+        // A の C1 と C3 は隣接として張られる
+        let a_nb = a.neighbors.lock().await;
+        assert!(a_nb.get(&1).into_iter().flatten().any(|n| n.chunk == 3));
+        drop(a_nb);
 
         // 2) 移譲: クールダウン中は再分割されず、軽い C3 を A→B へ
         set_work(&a, 1, 200);
@@ -2372,7 +2377,7 @@ mod tests {
         set_work(&b, 2, 100);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
         let act = ctl
-            .decide(500, &samples, &bounds, &owners)
+            .decide(500, &samples, topo.bounds(), topo.owners())
             .expect("migrate decision");
         assert_eq!(
             act,
@@ -2382,11 +2387,18 @@ mod tests {
                 to: id_b,
             }
         );
-        assert!(a.migrate_chunk_to(3, id_b).await.unwrap());
-        wait_for(|| async { b.is_active(3).await }, 3000, "b active 3").await;
-        b.set_bounds(3, bounds[&3]).await;
-        owners.insert(3, id_b);
+        assert!(topo.apply(&act, &nodes).await.unwrap());
         ctl.applied(&act, 500);
+        wait_for(|| async { b.is_active(3).await }, 3000, "b active 3").await;
+        assert_eq!(b.bounds_of(3).await, Some(bx(50.0, 100.0)));
+        // 移譲後に隣接が張り直される: A の C1 は C3(B) を指す
+        {
+            let a_nb = a.neighbors.lock().await;
+            let nb = &a_nb[&1];
+            assert_eq!(nb.len(), 1);
+            assert_eq!(nb[0].chunk, 3);
+            assert_eq!(nb[0].owner, id_b);
+        }
         assert_eq!(a.role_event_stats().await.migrations_completed, 1);
 
         // 3) 統合: クールダウン経過 + 冷却 → 兄弟を A に寄せて統合
@@ -2395,7 +2407,7 @@ mod tests {
         set_work(&b, 3, 30);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
         let act = ctl
-            .decide(1_000, &samples, &bounds, &owners)
+            .decide(1_000, &samples, topo.bounds(), topo.owners())
             .expect("merge decision");
         assert_eq!(
             act,
@@ -2405,25 +2417,29 @@ mod tests {
                 target: id_a,
             }
         );
-        assert!(b.migrate_chunk_to(3, id_a).await.unwrap());
-        wait_for(|| async { a.is_active(3).await }, 3000, "a active 3").await;
-        let rep = a.merge_chunks(1, 3).await.unwrap();
-        assert_eq!(rep.entities, 200);
-        assert_eq!(a.bounds_of(1).await, Some(b1));
-        assert_eq!(a.bounds_of(3).await, None);
-        assert_eq!(b.clone_world(2).await.unwrap().alive_count(), 100);
-        bounds.remove(&3);
-        bounds.insert(1, b1);
-        owners.remove(&3);
+        // apply が「B の C3 を A へ移譲してから統合」まで行う
+        assert!(topo.apply(&act, &nodes).await.unwrap());
         ctl.applied(&act, 1_000);
+        assert!(a.is_active(1).await);
+        assert_eq!(a.chunk_seq(3).await, None);
+        assert_eq!(a.bounds_of(1).await, Some(b1));
+        assert_eq!(a.clone_world(1).await.unwrap().alive_count(), 200);
+        assert_eq!(b.clone_world(2).await.unwrap().alive_count(), 100);
+        assert!(!topo.contains(3));
         assert!(ctl.pairs().is_empty());
+        // 消えたチャンクの古い隣接は両ノードから掃除される
+        assert!(b.neighbors.lock().await.get(&3).is_none());
+        assert!(a.neighbors.lock().await.get(&3).is_none());
         assert_eq!(b.role_event_stats().await.migrations_completed, 1);
 
         // 4) 均衡に戻れば静止（per-entity 同じ、単一チャンクの最熱ノードは移せない）
         set_work(&a, 1, 200);
         set_work(&b, 2, 100);
         let samples = samples_of(&[(&a, id_a), (&b, id_b)]).await;
-        assert_eq!(ctl.decide(2_000, &samples, &bounds, &owners), None);
+        assert_eq!(
+            ctl.decide(2_000, &samples, topo.bounds(), topo.owners()),
+            None
+        );
 
         a.shutdown().await;
         b.shutdown().await;

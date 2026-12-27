@@ -14,7 +14,9 @@
 //! [`node::Node::merge_chunks`]) with hysteresis and cooldown.
 //! [`rebalance::RebalanceController`] runs the full policy loop (EMA
 //! smoothing, cooldown, split pairs, chunk-id allocation) and yields one
-//! [`rebalance::RebalanceAction`] per decision.
+//! [`rebalance::RebalanceAction`] per decision; [`topology::Topology`]
+//! tracks owners/bounds/adjacency and applies an action to the nodes
+//! (migration, split, merge, bounds handoff, neighbor rewiring).
 
 pub mod audit;
 #[cfg(test)]
@@ -25,6 +27,7 @@ pub mod node;
 pub mod rebalance;
 pub mod node_id;
 pub mod tls;
+pub mod topology;
 pub mod transport;
 pub mod uri;
 
@@ -32,5 +35,6 @@ pub use boundary::Neighbor;
 pub use membership::Membership;
 pub use audit::{AuditEntry, AuditLog, ChainError, RetentionPolicy};
 pub use node::{Node, RoleEvents, TlsFailures};
+pub use topology::Topology;
 pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next, resolve_loop};
 pub use node_id::NodeId;
