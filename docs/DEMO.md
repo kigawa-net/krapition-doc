@@ -93,7 +93,7 @@ KRAPITION_BALANCE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=540 \
 - チャンクは x 方向の帯（C1[0,60] / C2[60,120] / C3[120,180]）。初期所有は A=C1+C2、B=C3
 - ホットスポットは 1.5〜5.5s が C2、8.5〜14.5s が C3。粒子を寄せることでそのチャンクの
   接触解法が増え、`step_chunk_until` / `with_world_mut` / `sync_round` の実時間（=`Node::take_chunk_loads`）が上がる
-- `krapition_cluster::rebalance::decide` が最熱ノードの全候補を評価し、移譲後の不均衡度
+- `krapition_cluster::rebalance::decide` が全ノードの全候補（任意のチャンクを任意の別ノードへ）を評価し、移譲後の不均衡度
   （最熱÷最冷）が **5% 以上改善する場合だけ**移譲する。均一な負荷では改善しないため
   ピングポングしない
 - 移譲後はアプリ側が topology から隣接（owner）を張り直す

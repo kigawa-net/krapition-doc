@@ -5,13 +5,15 @@
 //! 負荷の運搬方法（アプリからの集約、将来のゴシップ等）は呼び出し側が選べる。
 //!
 //! 方針:
-//! * 不均衡度（最熱ノード合計 / 最冷ノード合計）が `threshold` 未満なら動かない
-//! * 最熱ノードの各チャンクを最冷ノードへ移した時の不均衡度を全通り計算し、
+//! * 不均衡度（全ノード合計の最大 / 最小）が `threshold` 未満なら動かない
+//! * 全ノードの各チャンクを他の全ノードへ移した時の不均衡度を全通り計算し、
 //!   最小になるものを選ぶ（重い_CHUNK を必ず動かすとは限らない:
-//!   ホットな1チャンクだけが重い時は動かしても悪化するため、軽い側を移す）
+//!   ホットな1チャンクだけが重い時は動かしても悪化するため、軽い側を移す。
+//!   3 ノード以上では最熱ノード以外を移した方が良くなる場合もある）
 //! * 移後の不均衡度が現在より5%以上改善しないなら何もしない
 //!   （均一な負荷でのピングポングを防ぐ）
-//! * 単一チャンクしか持たないノードからは動かせない（分割はサイズ変更の仕事）
+//! * 単一チャンクしか持たないノードからは動かせない（移すと合計 0 になり
+//!   不均衡度が無限大になるため評価で除外される。分割はサイズ変更の仕事）
 //!
 //! サイズ変更（動的リサイズ）の判断も同じサンプルから導く:
 //! * [`split_candidate`]: 最熱チャンクが他の平均より `factor` 倍以上重い時に分割
@@ -41,10 +43,17 @@ pub struct LoadSample {
     pub entities: usize,
 }
 
-/// 負荷サンプルから移譲先を決める。
+/// 負荷サンプルから移譲を 1 つ決める。
 ///
-/// 戻り値: `(移すチャンク, 現在の所有者, 移す先)`。
-/// 動くべきでなければ `None`。
+/// 現在の不均衡度（全ノードの最大合計 / 最小合計）が `threshold` 未満なら動かない。
+/// そうでなければ **全ノードの全チャンクを他の全ノードへ移した場合**を評価し、
+/// 移譲後の不均衡度が最小になる組み合わせを選ぶ。最熱ノードから冷側へ移すだけでは
+/// 3 ノード以上のときに最適解を取りこぼすことがある（例: 最熱ノードのチャンクが
+/// 細かく、中位ノードが大きいチャンクを持つ場合は、中位ノードから冷側へ移す方が
+/// 最小合計を押し上げられる）。
+///
+/// 移譲後の不均衡度が現在より 5% 以上改善しないなら何もしない（ピングポング防止）。
+/// 戻り値: `(移すチャンク, 現在の所有者, 移す先)`。動くべきでなければ `None`。
 pub fn decide(samples: &[LoadSample], threshold: f32) -> Option<(ChunkId, NodeId, NodeId)> {
     let mut totals: std::collections::HashMap<NodeId, u64> = std::collections::HashMap::new();
     for s in samples {
@@ -53,40 +62,51 @@ pub fn decide(samples: &[LoadSample], threshold: f32) -> Option<(ChunkId, NodeId
     if totals.len() < 2 {
         return None;
     }
-    let mut nodes: Vec<(NodeId, u64)> = totals.into_iter().collect();
-    // 負荷降順。同値は決定が揺れないようノードIDで安定化
-    nodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
-    let (hot_id, hot) = nodes[0];
-    let (cold_id, cold) = nodes[nodes.len() - 1];
-    if hot == 0 || hot_id == cold_id {
-        return None;
-    }
-    let pre = if cold == 0 {
-        f32::INFINITY
-    } else {
-        hot as f32 / cold as f32
+    let ratio = |t: &std::collections::HashMap<NodeId, u64>| -> f32 {
+        let max = t.values().copied().max().unwrap_or(0);
+        let min = t.values().copied().min().unwrap_or(0);
+        if max == 0 {
+            1.0
+        } else if min == 0 {
+            f32::INFINITY
+        } else {
+            max as f32 / min as f32
+        }
     };
+    let pre = ratio(&totals);
     if pre < threshold {
         return None;
     }
-    // 最熱ノードの各チャンクを移した場合の不均衡度を評価
-    let mut best: Option<(ChunkId, f32)> = None;
-    for s in samples.iter().filter(|s| s.owner == hot_id && s.work_ns > 0) {
-        let a2 = hot - s.work_ns;
-        let b2 = cold + s.work_ns;
-        let post = if a2.min(b2) == 0 {
-            f32::INFINITY
-        } else {
-            a2.max(b2) as f32 / a2.min(b2) as f32
-        };
-        if best.map(|(_, p)| post < p).unwrap_or(true) {
-            best = Some((s.chunk, post));
+    let mut node_ids: Vec<NodeId> = totals.keys().copied().collect();
+    node_ids.sort();
+    // (post, chunk, from, to) の最小。post が同じなら ID 順で決定的に選ぶ。
+    let mut best: Option<(f32, ChunkId, NodeId, NodeId)> = None;
+    for s in samples.iter().filter(|s| s.work_ns > 0) {
+        for &to in &node_ids {
+            if to == s.owner {
+                continue;
+            }
+            let mut next = totals.clone();
+            *next.get_mut(&s.owner).unwrap() -= s.work_ns;
+            *next.get_mut(&to).unwrap() += s.work_ns;
+            let post = ratio(&next);
+            let cand = (post, s.chunk, s.owner, to);
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    post < b.0
+                        || (post == b.0 && (s.chunk, s.owner, to) < (b.1, b.2, b.3))
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
         }
     }
-    let (chunk, post) = best?;
-    // 5% 以上の改善が必要（ピングポング防止）
+    let (post, chunk, from, to) = best?;
+    // 5% 以上の改善が必要（ピングポング防止）。pre が無限大なら有限なら改善。
     if post < pre * 0.95 {
-        Some((chunk, hot_id, cold_id))
+        Some((chunk, from, to))
     } else {
         None
     }
@@ -474,6 +494,31 @@ mod tests {
         // A: c1=70,c2=30 / B: c3=20 → 比5.0。c2 を移すと1.4 に最適
         let samples = [s(1, nid(1), 70), s(2, nid(1), 30), s(3, nid(2), 20)];
         assert_eq!(decide(&samples, 1.6), Some((2, nid(1), nid(2))));
+    }
+
+    #[test]
+    fn picks_best_move_across_all_node_pairs_for_three_nodes() {
+        // A: 10×10=100, B: 2×45=90, C: 10 → 不均衡度 10.0。
+        // 最熱 A→最冷 C（10 を移す）は 90/20=4.5 だが、
+        // 中位 B→最冷 C（45 を移す）は 100/45≒2.22 でより良い。
+        let mut samples: Vec<LoadSample> = (1..=10).map(|c| s(c, nid(1), 10)).collect();
+        samples.push(s(11, nid(2), 45));
+        samples.push(s(12, nid(2), 45));
+        samples.push(s(13, nid(3), 10));
+        assert_eq!(decide(&samples, 1.6), Some((11, nid(2), nid(3))));
+    }
+
+    #[test]
+    fn three_nodes_single_chunk_hot_dispatches_from_others() {
+        // A: c1=100（唯一）/ B: c2=45,c3=45 / C: c4=10
+        // A からは移せない（0 になる）ので、B の 45 を C へ移すのが最適。
+        let samples = [
+            s(1, nid(1), 100),
+            s(2, nid(2), 45),
+            s(3, nid(2), 45),
+            s(4, nid(3), 10),
+        ];
+        assert_eq!(decide(&samples, 1.6), Some((2, nid(2), nid(3))));
     }
 
     #[test]

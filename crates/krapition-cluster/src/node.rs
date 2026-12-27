@@ -719,6 +719,12 @@ impl Node {
             .map_err(|_| NodeError::Timeout)?;
         if accepted {
             self.roles.lock().await.remove(&chunk_id);
+            // 移譲先へ所有が移ったチャンクの負荷会計は持ち越さない
+            // （再び所有した時に古い作業時間が次サンプルへ混ざるのを防ぐ）
+            self.work
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&chunk_id);
             self.role_events.lock().await.migrations_completed += 1;
             self.audit_event(
                 "migration_completed",
@@ -2440,6 +2446,33 @@ mod tests {
             ctl.decide(2_000, &samples, topo.bounds(), topo.owners()),
             None
         );
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migration_clears_sender_work_accounting() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_mesh(&a, &b).await;
+
+        a.add_active_chunk(1, Chunk::new(genesis(), [0.0; 3]), 1).await;
+        a.step_chunk_until(1, 0.5).await.unwrap();
+        set_work(&a, 1, 12_345);
+        assert!(a.migrate_chunk_to(1, b.my_id()).await.unwrap());
+        assert!(
+            a.work.lock().unwrap().get(&1).is_none(),
+            "移譲元に古い負荷会計が残らない"
+        );
+        wait_for(|| async { b.is_active(1).await }, 3000, "b active 1").await;
+
+        // 再び A へ戻しても、以前の 12_345ns は次のサンプルに混ざらない
+        assert!(b.migrate_chunk_to(1, a.my_id()).await.unwrap());
+        wait_for(|| async { a.is_active(1).await }, 3000, "a active 1").await;
+        let loads = a.take_chunk_loads().await;
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].1, 0, "再所有時に以前の作業時間が混ざらない");
 
         a.shutdown().await;
         b.shutdown().await;
