@@ -49,7 +49,8 @@ crates/
 └── krapition-metrics/     # インメモリ計測・Prometheus出力
 apps/
 ├── krapition-viewer/      # GPUデモビューア（要GPU・画面）
-└── krapition-demo/        # ヘッドレス2ノードデモ（GPU不要）
+├── krapition-demo/        # ヘッドレス2ノードデモ（GPU不要）
+└── krapition-rebalance-demo/ # ヘッドレス自動再配置デモ（実TCPメッシュ・GPU不要）
 ```
 
 ## クイックスタート
@@ -58,6 +59,7 @@ apps/
 cargo test --workspace --exclude krapition-viewer   # 全テスト（GPU不要）
 cargo clippy --all-targets                          # 警告ゼロを維持
 cargo run --release -p krapition-demo               # 2ノード境界通過デモ
+cargo run --release -p krapition-rebalance-demo     # 実TCP上の自動再配置デモ
 cargo run --release -p krapition-viewer             # GPUビューア（要GPU・画面）
 ```
 

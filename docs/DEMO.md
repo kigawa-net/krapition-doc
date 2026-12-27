@@ -19,6 +19,26 @@ cargo run --release -p krapition-demo
 
 `unrouted: {"no owner": N}` は遠方壁外に漂う粒子（所有者なし・保持）の件数であり、異常ではない。
 
+### ヘッドレス自動再配置デモ（実 TCP メッシュ・GPU不要）
+
+viewer の `KRAPITION_RESIZE=1` と同じワークロード（ホットスポットで接触解法の実時間負荷を上げる）を、
+実際の 2 ノード TCP メッシュ上で GPU なしで回し、実測負荷 → `RebalanceController` の決定 →
+`Topology::apply` での分割・移譲・統合までを一貫して検証する。
+
+```bash
+cargo run --release -p krapition-rebalance-demo
+```
+
+- 期待結果（目安）: 720 step（約 2 秒）、`splits=2 migrations=4 merges=2`、
+  `chunks: C1=4000 C2=4000`、`entities: 8000 (started 8000)`
+- イベント例: step150 分割 C1→C1+C3 → step180 移譲 C3 A→B → step330 移譲戻し →
+  step360 統合 C3→C1 → step390 分割 C2→C2+C4 → step420 移譲 C2 B→A →
+  step570〜600 移譲 C2 A→B → step630 統合 C4→C2
+- `KRAPITION_DIAG=1` で毎判定の平滑化負荷と不均衡度を表示、`KRAPITION_STEPS=n` で step 数変更
+- 最後に Prometheus 指標（`rebalance_splits_total` / `rebalance_migrations_total` /
+  `rebalance_merges_total` / `chunks` / `entities_total`）を出力し、
+  粒子数保全と 3 種のアクション発生を assert する
+
 ## 2. ビューア（GPU・画面が必要）
 
 ```bash

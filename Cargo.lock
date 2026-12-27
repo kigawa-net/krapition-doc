@@ -1373,6 +1373,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "krapition-rebalance-demo"
+version = "0.1.0"
+dependencies = [
+ "krapition-cluster",
+ "krapition-ecs",
+ "krapition-generator",
+ "krapition-metrics",
+ "krapition-physics",
+ "krapition-region",
+ "tokio",
+]
+
+[[package]]
 name = "krapition-region"
 version = "0.1.0"
 dependencies = [
