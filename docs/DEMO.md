@@ -96,6 +96,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_BALANCE=1` | 負荷均衡デモ（3チャンク/2ノード・撮影専用） |
 | `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
 | `KRAPITION_MMO=1` | MMO クライアント配信デモ（near/mid/far 間引き・実クライアント接続・撮影専用） |
+| `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -165,6 +166,25 @@ KRAPITION_MMO=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=480 \
 - 描画はサーバ側ワールドではなくクライアントが受信した最新スナップショットを使う
   （更新されない間のフレームは前回の位置のまま＝間引きの見た目）
 - エンコードは resize デモと同じ（1440p 撮影 → lanczos で 720p、bt709・tv）
+
+### MMO ワールドモデル表示デモ（`KRAPITION_MMO_WORLD=1`）
+
+MMO 配信の世界を点ではなく低ポリモデルで描くシーン。3 チャンク構成
+（C1=村・C2=森/池・C3=遺跡/山、2 ノード）で、視点 `[15,12,30]` から
+C1=0m near / C2=45m mid / C3=105m far。人物はサーバで歩行し、クライアントが
+受信した `ClientSnapshot` の ID・位置からモデルを組み立てるため、far の
+人物は 10 フレームごとにワープして見える。モデル種別はエンティティ ID の
+下位 8bit（家/塔/尖塔/木/松/水晶/岩/人物/街灯/茂み）、地形（地面・道・池・
+雪山）はクライアント側で描画する。カメラは ±0.07rad でゆっくり揺れる。
+
+```bash
+KRAPITION_MMO_WORLD=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=480 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+```
+
+- 16 秒（30fps）で near 約 247 / mid 約 82 / far 約 25 バッチ
+- HUD にチャンク別の距離・tier・最終更新・受信回数と帯域別の送信数・
+  間引き数・KB を表示、地面手前に C1/C2/C3 の tier ラベル
 
 ## 3. テスト・計測
 

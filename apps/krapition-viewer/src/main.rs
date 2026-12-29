@@ -27,6 +27,7 @@ use winit::window::{Window, WindowId};
 
 mod balance;
 mod mmo;
+mod mmo_world;
 mod resize;
 mod weapon;
 
@@ -1317,6 +1318,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var("KRAPITION_MMO").map(|v| v == "1").unwrap_or(false) {
         return mmo::run_capture_mmo(&dir, frames);
+    }
+    if std::env::var("KRAPITION_MMO_WORLD").map(|v| v == "1").unwrap_or(false) {
+        return mmo_world::run_capture_mmo_world(&dir, frames);
     }
     let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);
