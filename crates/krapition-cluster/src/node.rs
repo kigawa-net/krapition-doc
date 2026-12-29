@@ -160,6 +160,9 @@ pub struct Node {
     pub(crate) roles: Mutex<HashMap<ChunkId, Role>>,
     pub(crate) pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
     peers_tx: Mutex<HashMap<NodeId, mpsc::UnboundedSender<Vec<u8>>>>,
+    /// Last heartbeat sent per connected peer; drives the per-peer adaptive
+    /// cadence (wide-area.md §4-1). Cleared when the peer disconnects.
+    hb_last_sent: Mutex<HashMap<NodeId, std::time::Instant>>,
     sent: Mutex<HashMap<(ChunkId, NodeId), u64>>,
     acked: Mutex<HashMap<(ChunkId, NodeId), u64>>,
     pending_claims: Mutex<HashMap<(ChunkId, u64), oneshot::Sender<bool>>>,
@@ -304,6 +307,7 @@ impl Node {
             roles: Mutex::new(HashMap::new()),
             pending_snaps: Mutex::new(HashMap::new()),
             peers_tx: Mutex::new(HashMap::new()),
+            hb_last_sent: Mutex::new(HashMap::new()),
             sent: Mutex::new(HashMap::new()),
             acked: Mutex::new(HashMap::new()),
             pending_claims: Mutex::new(HashMap::new()),
@@ -363,8 +367,10 @@ impl Node {
             });
             node.tasks.lock().await.push(h);
         }
-        // Heartbeat loop. Ticks at the local cadence; cross-site peers
-        // are only included every `remote_every` tick (wide-area.md §4-2).
+        // Heartbeat loop. Ticks at the local cadence; each round sends to
+        // the connected peers that are due under their own effective
+        // interval: configured local/remote cadence, raised by measured
+        // RTT (wide-area.md §4-1, §4-2).
         {
             let me = node.clone();
             let h = tokio::spawn(async move {
@@ -372,17 +378,12 @@ impl Node {
                     tokio::time::Instant::now() + me.hb_interval,
                     me.hb_interval,
                 );
-                let remote_every = (me.remote_hb.as_nanos() / me.hb_interval.as_nanos().max(1))
-                    .max(1) as u64;
-                let mut n: u64 = 0;
                 loop {
                     if me.is_shut_down() {
                         break;
                     }
                     tick.tick().await;
-                    n = n.wrapping_add(1);
-                    let include_remote = me.site.is_none() || n.is_multiple_of(remote_every);
-                    me.clone().heartbeat_round(include_remote).await;
+                    me.clone().heartbeat_round().await;
                 }
             });
             node.tasks.lock().await.push(h);
@@ -1268,6 +1269,16 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         self.membership.lock().await.timeout_for(&peer)
     }
 
+    /// Effective heartbeat interval for `peer`: the site-scoped cadence
+    /// (local vs remote), raised to `RTT / HB_RTT_DIV` on a slow link.
+    pub async fn hb_interval_for(&self, peer: NodeId) -> Duration {
+        self.membership.lock().await.hb_interval_for(
+            &peer,
+            self.hb_interval,
+            self.remote_hb,
+        )
+    }
+
     /// Site label advertised by `peer` (gossip or direct heartbeat).
     pub async fn site_of(&self, peer: NodeId) -> Option<String> {
         self.membership.lock().await.site_of(&peer)
@@ -1413,38 +1424,44 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         }
     }
 
-    async fn heartbeat_round(self: Arc<Self>, include_remote: bool) {
-        let payload = self.heartbeat_payload().await;
-        let msg = Message::Heartbeat {
-            source: self.id.0,
-            payload,
+    async fn heartbeat_round(self: Arc<Self>) {
+        let now = std::time::Instant::now();
+        let senders: Vec<(NodeId, mpsc::UnboundedSender<Vec<u8>>)> = self
+            .peers_tx
+            .lock()
+            .await
+            .iter()
+            .map(|(id, tx)| (*id, tx.clone()))
+            .collect();
+        // Per-peer cadence: configured local/remote interval, raised by
+        // measured RTT (wide-area.md §4-1/§4-2). Each peer is sent to only
+        // when its own interval has elapsed since its last heartbeat.
+        let due: Vec<(NodeId, mpsc::UnboundedSender<Vec<u8>>)> = {
+            let m = self.membership.lock().await;
+            let mut last = self.hb_last_sent.lock().await;
+            last.retain(|id, _| senders.iter().any(|(p, _)| p == id));
+            let mut due = Vec::new();
+            for (id, tx) in &senders {
+                let interval = m.hb_interval_for(id, self.hb_interval, self.remote_hb);
+                let ready = last
+                    .get(id)
+                    .map(|sent| now.duration_since(*sent) >= interval)
+                    .unwrap_or(true);
+                if ready {
+                    last.insert(*id, now);
+                    due.push((*id, tx.clone()));
+                }
+            }
+            due
         };
-        if include_remote || self.site.is_none() {
-            self.broadcast(0, 0, &msg).await;
-        } else {
-            // Local tick: same-site peers only (cross-site ones wait for
-            // the remote cadence).
-            let frame = match krapition_protocol::encode_frame(self.id.0, 0, 0, &msg) {
-                Ok(f) => f,
-                Err(_) => return,
+        if !due.is_empty() {
+            let payload = self.heartbeat_payload().await;
+            let msg = Message::Heartbeat {
+                source: self.id.0,
+                payload,
             };
-            let senders: Vec<(NodeId, mpsc::UnboundedSender<Vec<u8>>)> = self
-                .peers_tx
-                .lock()
-                .await
-                .iter()
-                .map(|(id, tx)| (*id, tx.clone()))
-                .collect();
-            let local_ids: HashSet<NodeId> = {
-                let m = self.membership.lock().await;
-                senders
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .filter(|id| m.is_local_site(id))
-                    .collect()
-            };
-            for (id, tx) in senders {
-                if local_ids.contains(&id) {
+            if let Ok(frame) = krapition_protocol::encode_frame(self.id.0, 0, 0, &msg) {
+                for (_, tx) in due {
                     let _ = tx.send(frame.clone());
                 }
             }
@@ -3564,6 +3581,58 @@ mod tests {
             "effective {effective:?} not 4x ~200ms"
         );
         assert!(effective > DEAD);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Heartbeat interval adapts to measured RTT (wide-area.md §4-1): with
+    /// the short test cadence (20ms) on a ~200ms-RTT link, heartbeats slow
+    /// to RTT/2 instead of hammering the link every 20ms, while the peer
+    /// stays alive thanks to the 4xRTT dead timeout floor.
+    #[tokio::test]
+    async fn hb_interval_slows_on_high_rtt_links() {
+        use krapition_protocol::MsgType;
+        let hb_idx = MsgType::Heartbeat.index();
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        a.set_link_delay(Duration::from_millis(100));
+        b.set_link_delay(Duration::from_millis(100));
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            8000,
+            "a sees b",
+        )
+        .await;
+        wait_for(
+            || async { a.rtt_of(b.my_id()).await.is_some() },
+            8000,
+            "rtt measured",
+        )
+        .await;
+        let rtt = a.rtt_of(b.my_id()).await.unwrap();
+        let interval = a.hb_interval_for(b.my_id()).await;
+        assert_eq!(
+            interval,
+            rtt / 2,
+            "effective interval {interval:?} not RTT/2 of {rtt:?}"
+        );
+        assert!(
+            interval > HB * 2,
+            "interval {interval:?} should be well above the 20ms base"
+        );
+
+        // Wire check: unadapted heartbeats (20ms) would be ~50 in 1s;
+        // adapted (~100-130ms) is ~8-10.
+        let before = b.message_stats().await.1[hb_idx];
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let delta = b.message_stats().await.1[hb_idx] - before;
+        assert!(delta <= 25, "heartbeats were not slowed: {delta} in 1s");
+        assert!(delta >= 1, "the peer must still hear heartbeats");
+        assert!(
+            a.alive_peers().await.contains(&b.my_id()),
+            "slowed cadence must stay inside the RTT-extended dead timeout"
+        );
+        assert!(b.alive_peers().await.contains(&a.my_id()));
         a.shutdown().await;
         b.shutdown().await;
     }
