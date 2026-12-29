@@ -55,8 +55,8 @@ Node::start_wide_area(listen, bootstrap)
    ——`docs/delivery-v0.2.md` の tier 方針は「viewer への配信」が目的で、
    クラスタ間 ghost は全件が必要な境界計算に使うため**そのままは
    適用できない**。距離順の間引きは精度トレードオフの設計が必要
-4. **拠点障害のフェイルドメイン**: 拠点が落ちても他の拠点が止まらない
-   構成（1 拠点=複製グループ）は、所有権の拠点割当と組み合わせて設計
+4. ~~**拠点障害のフェイルドメイン**~~ → **実装済み**（下記 §4-4:
+   standby の拠点分離配置ヘルパと拠点障害フェイルオーバーの検証）
 
 ## 4-1. RTT 測定と dead timeout の自動適応（実装済み）
 
@@ -127,6 +127,32 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
   遠い順に落とす）とペイロード圧縮。前者は衝突精度の設計が要る、
   後者は postcard + 58B/ghost の現状で優先度が低い
 
+## 4-4. 拠点障害のフェイルドメイン（実装済み）
+
+**拠点 = フェイルドメイン**とし、1 チャンクの複製は Active と Standby を
+**別拠点**に置く（1 拠点=1 レプリカ）。同じ拠点に両方を置くと、拠点障害で
+両方落ちてチャンクが止まる。別拠点なら、拠点障害時は残った拠点の Standby が
+`remote_dead` 後に昇格し、他拠点のチャンクは影響を受けずに継続する。
+
+- **配置ヘルパ**: `Node::standby_candidates(owner)` / `Node::choose_standby_host(owner)`
+  - site グルーピング有効時: `owner`（Active）の site と**異なる site が
+    既知の生存 peer のみ**を返す（同一 site の peer と site 不明の peer は
+    除外。site 不明を候補にすると同一障害ドメインに置く事故が防げない）
+  - site グルーピングなし、または owner に site ラベルがない場合は従来どおり
+    任意の生存 peer（owner 以外）。NodeId 順で決定的
+  - 呼び出し側（アプリ）は候補から standby ホストを選び
+    `add_standby_chunk` → `flush_chunk_to` で複製を立ち上げる
+- **拠点障害時の挙動**: 拠点内の全ノードが落ちると、他拠点のノードは
+  `remote_dead`（+RTT フロア）経過後に死亡を観測する。死者を owner に持つ
+  Standby だけが epoch+1 で昇格し、生存拠点がもともと所有している
+  チャンクは epoch・進行とも影響を受けない
+- **所有権の拠点割当との関係**: 昇格により所有権が受理側の拠点へ移る
+  （`on_peers_dead` → `OwnershipClaim` を broadcast）。gossip 所有マップ
+  （§4-1 の `owned`）と組み合わせると、クライアントの `resolve_chunk` も
+  新所有者（別拠点）へ辿れる
+- **未実装**: 自動での standby 再配置（昇格後や拠点復旧時に別拠点へ
+  再複製する）。現状は配置ヘルパを使ってアプリが明示的に置く
+
 ## 5. 検証
 
 - `cargo test -p krapition-cluster wide_area`（広域パラメータでの mesh 形成と
@@ -164,4 +190,12 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
     `[1,0,0,1,0,0]`、同拠点は `[1,1,1]`
   - `cross_site_handoff_is_not_thinned`: 送信ラウンドでない回でも
     越境 handoff は即時実行され、受信側にエンティティが届く
+- **拠点障害フェイルドメインのテスト**:
+  - `standby_candidates_respect_failure_domains`: tokyo の owner の候補に
+    同拠点 peer は入らず osaka のみ、osaka の owner の候補は tokyo の
+    両ノード、site 未設定クラスタは任意 peer
+  - `site_outage_fails_over_to_surviving_site`: tokyo の 2 ノードを
+    まとめて落とすと、osaka の standby が昇格（epoch 2）し、osaka 所有の
+    別チャンクは epoch 1 のまま継続して step できる。tokyo は生存側から
+    消え、osaka の 2 ノードは残る
 - 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題
