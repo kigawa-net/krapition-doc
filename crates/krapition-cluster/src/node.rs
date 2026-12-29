@@ -2,16 +2,20 @@
 //! voluntary migration. One writer per chunk; on partition the affected
 //! side stops (v0.2 §9) so two writers can never diverge.
 
+use crate::byzantine::{
+    ByzantineError, NodeIdentity, StatementKey, proof_digest, statement_key,
+    verify_equivocation_proof, verify_signed_statement,
+};
 use crate::membership::Membership;
 use crate::node_id::NodeId;
 use crate::transport::{BoxStream, TransportError, boxed, read_message};
 use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
-    ChunkCommitPayload, ChunkId, ClientSnapshotPayload, HeartbeatPayload, LogAckPayload,
-    LogBatchPayload, Message, MsgType, OwnershipAckPayload, OwnershipClaimPayload, OwnedHint,
-    PeerHint, PingPayload, PongPayload, ProofDataPayload, SnapshotDataPayload,
-    SnapshotRequestPayload,
+    ChunkCommitPayload, ChunkId, ClientSnapshotPayload, EquivocationProofPayload,
+    HeartbeatPayload, LogAckPayload, LogBatchPayload, Message, MsgType, OwnershipAckPayload,
+    OwnershipClaimPayload, OwnedHint, PeerHint, PingPayload, PongPayload, ProofDataPayload,
+    SignedStatementPayload, SnapshotDataPayload, SnapshotRequestPayload, Statement,
 };
 use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
@@ -158,6 +162,17 @@ type DeliveryChunk = (
 
 pub struct Node {
     id: NodeId,
+    /// Ed25519 identity; `id` is derived from its public key (byzantine.rs).
+    identity: NodeIdentity,
+    /// Latest signed statement per (signer, slot) for equivocation detection.
+    observed_statements:
+        std::sync::Mutex<HashMap<(NodeId, StatementKey), SignedStatementPayload>>,
+    /// Verified equivocation proofs collected so far.
+    equivocation_proofs: std::sync::Mutex<Vec<EquivocationProofPayload>>,
+    /// Digests of proofs already processed (gossip dedup).
+    seen_proofs: std::sync::Mutex<HashSet<[u8; 32]>>,
+    /// Nodes expelled after cryptographic evidence of equivocation.
+    expelled: std::sync::Mutex<HashSet<NodeId>>,
     advertise_addr: String,
     /// Heartbeat interval: the local (same-site) cadence when site
     /// grouping is on, the only cadence otherwise.
@@ -304,7 +319,8 @@ impl Node {
     ) -> Arc<Self> {
         let listener = TcpListener::bind(listen).await.expect("bind");
         let advertise_addr = listener.local_addr().expect("local addr").to_string();
-        let id = NodeId::random();
+        let identity = NodeIdentity::generate();
+        let id = identity.node_id();
         let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(NodeId, Message)>();
         let mut membership = Membership::new(id, dead_timeout);
         if let Some(c) = &site {
@@ -312,6 +328,11 @@ impl Node {
         }
         let node = Arc::new(Self {
             id,
+            identity,
+            observed_statements: std::sync::Mutex::new(HashMap::new()),
+            equivocation_proofs: std::sync::Mutex::new(Vec::new()),
+            seen_proofs: std::sync::Mutex::new(HashSet::new()),
+            expelled: std::sync::Mutex::new(HashSet::new()),
             advertise_addr,
             hb_interval,
             remote_hb: site.as_ref().map(|c| c.remote_hb).unwrap_or(hb_interval),
@@ -459,6 +480,216 @@ impl Node {
     pub fn my_id(&self) -> NodeId {
         self.id
     }
+    /// Ed25519 public key of this node (the node id is derived from it).
+    pub fn node_public_key(&self) -> [u8; 32] {
+        self.identity.public_key()
+    }
+
+    /// Sign a statement with this node's Ed25519 identity.
+    pub fn sign_statement(&self, statement: Statement) -> SignedStatementPayload {
+        self.identity.sign(statement)
+    }
+
+    /// Signed log-head statement for this node's current chunk replica
+    /// (Active, Standby or Frozen), if any.
+    pub async fn signed_chunk_head(&self, chunk_id: ChunkId) -> Option<SignedStatementPayload> {
+        let commit = self.chunk_commit(chunk_id).await?;
+        Some(self.sign_statement(Statement::LogHead {
+            chunk: commit.chunk,
+            epoch: commit.epoch,
+            seq: commit.seq,
+            time: commit.time,
+            state_hash: commit.state_hash,
+            history_hash: commit.history_hash,
+        }))
+    }
+
+    fn sign_snapshot_head(
+        &self,
+        chunk: ChunkId,
+        epoch: u64,
+        snapshot: &Snapshot,
+    ) -> SignedStatementPayload {
+        self.sign_statement(Statement::LogHead {
+            chunk,
+            epoch,
+            seq: snapshot.seq,
+            time: snapshot.time,
+            state_hash: krapition_physics::state_hash(
+                &snapshot.world,
+                snapshot.time,
+                snapshot.seq,
+                snapshot.gravity,
+            ),
+            history_hash: snapshot.history_hash,
+        })
+    }
+
+    /// True when `id` has been expelled after equivocation evidence.
+    pub fn is_expelled(&self, id: NodeId) -> bool {
+        self.expelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    }
+
+    pub fn expelled_nodes(&self) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self
+            .expelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub fn equivocation_proofs(&self) -> Vec<EquivocationProofPayload> {
+        self.equivocation_proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Record a signed statement for `signer` and return an equivocation
+    /// proof if it contradicts an earlier statement in the same slot.
+    fn note_statement(
+        &self,
+        signed: &SignedStatementPayload,
+        signer: NodeId,
+    ) -> Option<EquivocationProofPayload> {
+        let key = (signer, statement_key(&signed.statement));
+        let mut observed = self
+            .observed_statements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match observed.get(&key) {
+            None => {
+                observed.insert(key, signed.clone());
+                None
+            }
+            Some(prev) => match (&prev.statement, &signed.statement) {
+                (
+                    Statement::LogHead { seq: prev_seq, .. },
+                    Statement::LogHead { seq: new_seq, .. },
+                ) => {
+                    if new_seq == prev_seq {
+                        if prev.statement.signing_bytes() == signed.statement.signing_bytes() {
+                            None
+                        } else {
+                            Some(EquivocationProofPayload {
+                                accused: signer.0,
+                                first: prev.clone(),
+                                second: signed.clone(),
+                            })
+                        }
+                    } else if new_seq > prev_seq {
+                        observed.insert(key, signed.clone());
+                        None
+                    } else {
+                        // Stale lower-seq statement: ignore, no proof.
+                        None
+                    }
+                }
+                _ => {
+                    if prev.statement.signing_bytes() == signed.statement.signing_bytes() {
+                        None
+                    } else {
+                        Some(EquivocationProofPayload {
+                            accused: signer.0,
+                            first: prev.clone(),
+                            second: signed.clone(),
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    /// Verify a signed statement, require it to come from `sender`, record
+    /// it, and auto-expel on contradiction. Returns the verified signer id.
+    async fn admit_statement(
+        &self,
+        signed: &SignedStatementPayload,
+        sender: NodeId,
+    ) -> Result<NodeId, ByzantineError> {
+        let signer = verify_signed_statement(signed)?;
+        if signer != sender {
+            return Err(ByzantineError::SignerMismatch {
+                expected: sender,
+                derived: signer,
+            });
+        }
+        if let Some(proof) = self.note_statement(signed, signer) {
+            let _ = self.observe_evidence(proof).await;
+        }
+        Ok(signer)
+    }
+
+    /// Verify an equivocation proof, record it, expel the accused node and
+    /// gossip the proof to remaining peers. Returns true if newly expelled.
+    pub async fn observe_evidence(
+        &self,
+        proof: EquivocationProofPayload,
+    ) -> Result<bool, ByzantineError> {
+        let accused = verify_equivocation_proof(&proof)?;
+        let digest = proof_digest(&proof);
+        {
+            let mut seen = self
+                .seen_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(digest) {
+                return Ok(false);
+            }
+            self.equivocation_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(proof.clone());
+        }
+        if accused == self.id {
+            return Ok(false);
+        }
+        let newly = self
+            .expelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(accused);
+        if !newly {
+            return Ok(false);
+        }
+        self.membership.lock().await.remove_peer(&accused);
+        self.peers_tx.lock().await.remove(&accused);
+        self.pending_pings
+            .lock()
+            .await
+            .retain(|(peer, _), _| *peer != accused);
+        self.role_events.lock().await.partitions_observed += 1;
+        let chunk = proof.first.statement.chunk();
+        let epoch = proof.first.statement.epoch();
+        self.audit_event(
+            "node_expelled",
+            Some(chunk),
+            Some(epoch),
+            format!("accused {}", accused.hex()),
+        )
+        .await;
+        self.broadcast(
+            0,
+            0,
+            &Message::EquivocationProof {
+                source: self.id.0,
+                payload: Box::new(proof),
+            },
+        )
+        .await;
+        // Byzantine expulsion is treated like a permanent failure for
+        // ownership: standbys of the accused owner promote with epoch+1.
+        self.on_peers_dead(vec![accused]).await;
+        Ok(true)
+    }
+
     pub fn addr(&self) -> &str {
         &self.advertise_addr
     }
@@ -671,7 +902,11 @@ impl Node {
     ) -> Result<u64, NodeError> {
         enum Flush {
             Batch(LogBatchPayload),
-            Snapshot { snapshot: Box<Snapshot>, epoch: u64 },
+            Snapshot {
+                snapshot: Box<Snapshot>,
+                epoch: u64,
+                head: SignedStatementPayload,
+            },
             Empty,
         }
         let flush = {
@@ -681,9 +916,12 @@ impl Node {
                 Some(Role::Active { chunk, epoch }) => {
                     let from = sent.get(&(chunk_id, peer)).copied().unwrap_or(0);
                     if from < chunk.log_base() {
+                        let snapshot = chunk.snapshot();
+                        let head = self.sign_snapshot_head(chunk_id, *epoch, &snapshot);
                         Flush::Snapshot {
-                            snapshot: Box::new(chunk.snapshot()),
+                            snapshot: Box::new(snapshot),
                             epoch: *epoch,
+                            head,
                         }
                     } else {
                         let events: Vec<AppliedEvent> = chunk
@@ -697,11 +935,21 @@ impl Node {
                         } else {
                             let from_seq = events[0].seq;
                             let tip_time = chunk.time();
+                            let head = self.sign_statement(Statement::LogHead {
+                                chunk: chunk_id,
+                                epoch: *epoch,
+                                seq: chunk.seq(),
+                                time: tip_time,
+                                state_hash: chunk.state_hash(),
+                                history_hash: chunk.history_hash(),
+                            });
                             Flush::Batch(LogBatchPayload {
                                 chunk: chunk_id,
+                                epoch: *epoch,
                                 from_seq,
-                                tip_time,
                                 events,
+                                tip_time,
+                                head,
                             })
                         }
                     }
@@ -725,7 +973,11 @@ impl Node {
                 self.sent.lock().await.insert((chunk_id, peer), last);
                 Ok(last)
             }
-            Flush::Snapshot { snapshot, epoch } => {
+            Flush::Snapshot {
+                snapshot,
+                epoch,
+                head,
+            } => {
                 let seq = snapshot.seq;
                 self.send_to(
                     peer,
@@ -737,6 +989,7 @@ impl Node {
                         payload: Box::new(SnapshotDataPayload {
                             chunk: chunk_id,
                             snapshot: (*snapshot).clone(),
+                            head,
                         }),
                     },
                 )
@@ -783,6 +1036,7 @@ impl Node {
             (snap, epoch)
         };
         let new_epoch = epoch + 1;
+        let snap_head = self.sign_snapshot_head(chunk_id, new_epoch, &snapshot);
         self.send_to(
             peer,
             new_epoch,
@@ -790,7 +1044,11 @@ impl Node {
             &Message::SnapshotData {
                 source: self.id.0,
                 epoch: new_epoch,
-                payload: Box::new(SnapshotDataPayload { chunk: chunk_id, snapshot }),
+                payload: Box::new(SnapshotDataPayload {
+                    chunk: chunk_id,
+                    snapshot,
+                    head: snap_head,
+                }),
             },
         )
         .await?;
@@ -800,6 +1058,11 @@ impl Node {
             .await
             .insert((chunk_id, new_epoch), tx);
         let from_seq = self.chunk_seq(chunk_id).await.unwrap_or(0) + 1;
+        let signed = self.sign_statement(Statement::Ownership {
+            chunk: chunk_id,
+            epoch: new_epoch,
+            from_seq,
+        });
         let sent = self
             .send_to(
                 peer,
@@ -812,6 +1075,7 @@ impl Node {
                         chunk: chunk_id,
                         epoch: new_epoch,
                         from_seq,
+                        signed,
                     },
                 },
             )
@@ -888,20 +1152,31 @@ impl Node {
                 "chunk {new_id} already exists"
             )));
         }
-        let (new_chunk, cut_bonds, remaining, epoch, parent_snap) = match roles.get_mut(&chunk_id) {
-            Some(Role::Active { chunk, epoch }) => {
-                let (world, cut) = chunk.world_mut().split_by_plane(axis, coord);
-                let remaining = chunk.world().alive_count();
-                let new_chunk = Chunk::new_split(chunk, world);
-                let parent_snap = chunk.snapshot();
-                (new_chunk, cut, remaining, *epoch, parent_snap)
-            }
-            Some(_) => return Err(NodeError::NotActive(chunk_id)),
-            None => return Err(NodeError::NoRole(chunk_id)),
-        };
+        let (new_chunk, cut_bonds, remaining, child_epoch, parent_snap) =
+            match roles.get_mut(&chunk_id) {
+                Some(Role::Active { chunk, epoch }) => {
+                    let (world, cut) = chunk.world_mut().split_by_plane(axis, coord);
+                    let remaining = chunk.world().alive_count();
+                    let new_chunk = Chunk::new_split(chunk, world);
+                    let parent_snap = chunk.snapshot();
+                    // Structural changes are not applied events; bump the
+                    // parent epoch so its signed log-head slot changes (no
+                    // false equivocation). The child starts at epoch 1.
+                    *epoch += 1;
+                    (new_chunk, cut, remaining, 1u64, parent_snap)
+                }
+                Some(_) => return Err(NodeError::NotActive(chunk_id)),
+                None => return Err(NodeError::NoRole(chunk_id)),
+            };
         let moved = new_chunk.world().alive_count();
         let child_snap = new_chunk.snapshot();
-        roles.insert(new_id, Role::Active { chunk: new_chunk, epoch });
+        roles.insert(
+            new_id,
+            Role::Active {
+                chunk: new_chunk,
+                epoch: child_epoch,
+            },
+        );
         drop(roles);
         {
             // Structural split is not an applied event: reset proof bases
@@ -966,9 +1241,12 @@ impl Node {
             None => return Err(NodeError::NoRole(absorb)),
         };
         let (entities, keep_snap) = match roles.get_mut(&keep) {
-            Some(Role::Active { chunk, .. }) => {
+            Some(Role::Active { chunk, epoch }) => {
                 chunk.world_mut().absorb(absorb_chunk.world());
                 let n = chunk.world().alive_count();
+                // Structural merge changes state without events: bump the
+                // epoch so the signed log-head slot moves with it.
+                *epoch += 1;
                 (n, chunk.snapshot())
             }
             _ => unreachable!("checked Active above"),
@@ -1130,6 +1408,9 @@ impl Node {
         let peer = NodeId(first.source());
         if peer == self.id {
             return; // self-dial; ignore.
+        }
+        if self.is_expelled(peer) {
+            return; // expelled nodes are permanently cut off.
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         {
@@ -1417,6 +1698,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             .await
             .known_peers_with_site()
             .into_iter()
+            .filter(|(id, _, _)| !self.is_expelled(*id))
             .map(|(id, addr, site)| PeerHint {
                 id: id.0,
                 addr,
@@ -1524,7 +1806,11 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         {
             let m = self.membership.lock().await;
             for (id, addr) in m.known_peers() {
-                if id != me && id > me && !connected.contains(&id) {
+                if id != me
+                    && id > me
+                    && !connected.contains(&id)
+                    && !self.is_expelled(id)
+                {
                     to_dial.push(addr);
                 }
             }
@@ -1560,12 +1846,12 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                     .join(","),
             )
             .await;
-            self.clone().on_peers_dead(dead).await;
+            self.on_peers_dead(dead).await;
         }
     }
 
     /// Timeout-based failover: promote my Standby replicas whose owner died.
-    async fn on_peers_dead(self: Arc<Self>, dead: Vec<NodeId>) {
+    async fn on_peers_dead(&self, dead: Vec<NodeId>) {
         let mut promotions = Vec::new();
         {
             let mut roles = self.roles.lock().await;
@@ -1599,6 +1885,11 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             }
         }
         for (chunk_id, epoch, from_seq) in promotions {
+            let signed = self.sign_statement(Statement::Ownership {
+                chunk: chunk_id,
+                epoch,
+                from_seq,
+            });
             self.broadcast(
                 epoch,
                 0,
@@ -1609,6 +1900,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                         chunk: chunk_id,
                         epoch,
                         from_seq,
+                        signed,
                     },
                 },
             )
@@ -1875,6 +2167,10 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     }
 
     async fn handle_message(self: Arc<Self>, msg: Message) {
+        let sender = NodeId(msg.source());
+        if self.is_expelled(sender) {
+            return;
+        }
         self.msg_recv.lock().await[msg.msg_type().index()] += 1;
         match msg {
             Message::Heartbeat { source, payload } => {
@@ -1890,24 +2186,44 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 let known: Vec<(NodeId, String, Option<String>)> = payload
                     .known_peers
                     .iter()
+                    .filter(|h| !self.is_expelled(NodeId(h.id)))
                     .map(|h| (NodeId(h.id), h.addr.clone(), h.site.clone()))
                     .collect();
-                let dials = self.membership.lock().await.heartbeat_from(
-                    peer,
-                    &addr,
-                    from_site.as_deref(),
-                    &known,
-                    &connected,
-                );
+                let dials = {
+                    let mut m = self.membership.lock().await;
+                    let d = m.heartbeat_from(
+                        peer,
+                        &addr,
+                        from_site.as_deref(),
+                        &known,
+                        &connected,
+                    );
+                    for id in self.expelled_nodes() {
+                        m.remove_peer(&id);
+                    }
+                    d
+                };
                 for (id, dial_addr) in dials {
+                    if self.is_expelled(id) {
+                        continue;
+                    }
                     // Only the higher id dials: exactly one dialer per pair.
                     if id > self.id {
                         let me = self.clone();
                         me.dial(dial_addr).await;
                     }
                 }
-                // Ownership gossip (uri-routing-v0.2 §5-1).
-                self.note_ownership(&payload.owned).await;
+                // Ownership gossip (uri-routing-v0.2 §5-1). A node may
+                // only gossip itself as an owner (Byzantine hardening:
+                // third-party ownership claims in gossip are ignored; the
+                // authoritative transitions are signed OwnershipClaims).
+                let own_owned: Vec<OwnedHint> = payload
+                    .owned
+                    .iter()
+                    .filter(|h| h.owner == source)
+                    .cloned()
+                    .collect();
+                self.note_ownership(&own_owned).await;
             }
             Message::LogBatch { source, payload } => {
                 self.handle_log_batch(NodeId(source), payload).await;
@@ -2038,10 +2354,29 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             Message::ProofData { .. } => {
                 // Node → client direction only.
             }
+            Message::EquivocationProof { payload, .. } => {
+                let _ = self.observe_evidence(*payload).await;
+            }
         }
     }
 
     async fn handle_log_batch(&self, source: NodeId, batch: LogBatchPayload) {
+        // Byzantine check (docs/byzantine.md): the batch must carry the
+        // sender's signed log head matching the batch metadata.
+        let head_ok = matches!(
+            &batch.head.statement,
+            Statement::LogHead { chunk, epoch, seq, time, .. }
+                if *chunk == batch.chunk
+                    && *epoch == batch.epoch
+                    && *seq == batch.events.last().map(|e| e.seq).unwrap_or(0)
+                    && *time == batch.tip_time
+        );
+        if !head_ok || self.admit_statement(&batch.head, source).await.is_err() {
+            return;
+        }
+        if self.is_expelled(source) {
+            return;
+        }
         let mut need_snapshot = false;
         let mut ack_seq: Option<u64> = None;
         {
@@ -2131,6 +2466,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             }
         };
         if let Some((snapshot, epoch)) = snap {
+            let head = self.sign_snapshot_head(req.chunk, epoch, &snapshot);
             let _ = self
                 .send_to(
                     source,
@@ -2142,6 +2478,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                         payload: Box::new(SnapshotDataPayload {
                             chunk: req.chunk,
                             snapshot,
+                            head,
                         }),
                     },
                 )
@@ -2155,6 +2492,31 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         epoch: u64,
         data: Box<SnapshotDataPayload>,
     ) {
+        // Byzantine check: the snapshot must match the sender's signed
+        // log head (chunk, epoch, seq, time, state/history hashes) so an
+        // unsigned or substituted state is rejected.
+        let head_ok = matches!(
+            &data.head.statement,
+            Statement::LogHead { chunk, epoch: he, seq, time, state_hash, history_hash }
+                if *chunk == data.chunk
+                    && *he == epoch
+                    && *seq == data.snapshot.seq
+                    && *time == data.snapshot.time
+                    && *state_hash
+                        == krapition_physics::state_hash(
+                            &data.snapshot.world,
+                            data.snapshot.time,
+                            data.snapshot.seq,
+                            data.snapshot.gravity,
+                        )
+                    && *history_hash == data.snapshot.history_hash
+        );
+        if !head_ok || self.admit_statement(&data.head, source).await.is_err() {
+            return;
+        }
+        if self.is_expelled(source) {
+            return;
+        }
         let mut roles = self.roles.lock().await;
         match roles.get(&data.chunk).map(Role::epoch) {
             Some(cur) if epoch < cur => {} // stale: ignore.
@@ -2204,6 +2566,46 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     }
 
     async fn handle_claim(&self, source: NodeId, epoch: u64, claim: OwnershipClaimPayload) {
+        // Byzantine check: the claim must carry the sender's Ed25519
+        // signature over the matching Ownership statement.
+        let stmt_ok = claim.epoch == epoch
+            && matches!(
+                &claim.signed.statement,
+                Statement::Ownership { chunk, epoch: ce, from_seq }
+                    if *chunk == claim.chunk
+                        && *ce == claim.epoch
+                        && *from_seq == claim.from_seq
+            );
+        if !stmt_ok || self.admit_statement(&claim.signed, source).await.is_err() {
+            self.role_events.lock().await.claims_rejected += 1;
+            self.audit_event(
+                "claim_rejected",
+                Some(claim.chunk),
+                Some(epoch),
+                format!("bad signature from {}", source.hex()),
+            )
+            .await;
+            let _ = self
+                .send_to(
+                    source,
+                    epoch,
+                    0,
+                    &Message::OwnershipAck {
+                        source: self.id.0,
+                        epoch,
+                        payload: OwnershipAckPayload {
+                            chunk: claim.chunk,
+                            epoch,
+                            accepted: false,
+                        },
+                    },
+                )
+                .await;
+            return;
+        }
+        if self.is_expelled(source) {
+            return;
+        }
         // `cur > epoch` rejects stale claims. Equal epoch is accepted
         // idempotently (duplicate SnapshotData already staged the epoch);
         // single-standby per chunk is assumed (v0.2 §13).
@@ -2362,6 +2764,249 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    fn conflicting_log_head(stmt: &Statement) -> Statement {
+        match stmt {
+            Statement::LogHead {
+                chunk,
+                epoch,
+                seq,
+                time,
+                state_hash,
+                history_hash,
+            } => {
+                let mut sh = *state_hash;
+                sh[0] ^= 0xFF;
+                let mut hh = *history_hash;
+                hh[0] ^= 0xFF;
+                Statement::LogHead {
+                    chunk: *chunk,
+                    epoch: *epoch,
+                    seq: *seq,
+                    time: *time,
+                    state_hash: sh,
+                    history_hash: hh,
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Byzantine owner equivocation (docs/byzantine.md): a node signs two
+    /// conflicting log heads for the same `(chunk, epoch, seq)`. Any peer
+    /// verifies the Ed25519 proof, expels the accused, promotes its standby
+    /// with epoch+1, and gossips the proof so other honest nodes expel too.
+    #[tokio::test]
+    async fn equivocation_proof_expels_owner_propagates_and_fails_over() {
+        use krapition_protocol::EquivocationProofPayload;
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        let c = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        for n in [&a, &b, &c] {
+            wait_for(
+                || async { n.alive_peers().await.len() >= 2 },
+                5000,
+                "three-node mesh",
+            )
+            .await;
+        }
+        wait_for(
+            || async {
+                b.alive_peers().await.contains(&c.my_id())
+                    && c.alive_peers().await.contains(&b.my_id())
+            },
+            5000,
+            "b and c direct",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        b.add_standby_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        a.flush_chunk_to(1, b.my_id()).await.unwrap();
+        wait_for(
+            || async { b.chunk_seq(1).await == Some(1) },
+            3000,
+            "standby synced",
+        )
+        .await;
+
+        let honest = a.signed_chunk_head(1).await.unwrap();
+        let forged = a.sign_statement(conflicting_log_head(&honest.statement));
+        let proof = EquivocationProofPayload {
+            accused: a.my_id().0,
+            first: honest,
+            second: forged,
+        };
+        assert_eq!(
+            crate::byzantine::verify_equivocation_proof(&proof),
+            Ok(a.my_id())
+        );
+
+        // Deliver the proof to B from an unrelated client; B verifies,
+        // expels A, promotes its standby and broadcasts the proof to C.
+        let client = NodeId([0x91; 32]);
+        let mut stream = tokio::net::TcpStream::connect(b.addr()).await.unwrap();
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::EquivocationProof {
+                source: client.0,
+                payload: Box::new(proof),
+            },
+        )
+        .await
+        .unwrap();
+
+        wait_for(
+            || async { b.is_expelled(a.my_id()) },
+            3000,
+            "b expels a",
+        )
+        .await;
+        wait_for(|| async { b.is_active(1).await }, 8000, "b promotes standby").await;
+        assert_eq!(b.role_epoch(1).await, Some(2));
+        assert_eq!(b.role_event_stats().await.failover_promotions, 1);
+        wait_for(
+            || async { c.is_expelled(a.my_id()) },
+            5000,
+            "c expels a via gossip",
+        )
+        .await;
+        assert!(b.equivocation_proofs().iter().any(|p| p.accused == a.my_id().0));
+        assert!(c.equivocation_proofs().iter().any(|p| p.accused == a.my_id().0));
+        for p in c.equivocation_proofs() {
+            assert_eq!(crate::byzantine::verify_equivocation_proof(&p), Ok(a.my_id()));
+        }
+        assert!(!b.alive_peers().await.contains(&a.my_id()));
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// A contradictory signed log head received on the normal replication
+    /// path is detected automatically (same `(chunk, epoch, seq)`, different
+    /// hashes) and expels the signer without an operator.
+    #[tokio::test]
+    async fn conflicting_signed_head_is_auto_detected_and_expels_owner() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async {
+                a.alive_peers().await.contains(&b.my_id())
+                    && b.alive_peers().await.contains(&a.my_id())
+            },
+            3000,
+            "mesh",
+        )
+        .await;
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        b.add_standby_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        a.flush_chunk_to(1, b.my_id()).await.unwrap();
+        wait_for(
+            || async { b.chunk_seq(1).await == Some(1) },
+            3000,
+            "standby synced",
+        )
+        .await;
+
+        let honest = a.signed_chunk_head(1).await.unwrap();
+        let conflicting = a.sign_statement(conflicting_log_head(&honest.statement));
+        b.admit_statement(&conflicting, a.my_id())
+            .await
+            .expect("signature itself is valid");
+        wait_for(
+            || async { b.is_expelled(a.my_id()) },
+            3000,
+            "b expels a",
+        )
+        .await;
+        wait_for(|| async { b.is_active(1).await }, 8000, "b promotes").await;
+        assert_eq!(b.role_epoch(1).await, Some(2));
+        assert_eq!(b.role_event_stats().await.failover_promotions, 1);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Forged signatures, mismatched statements and framed proofs are
+    /// rejected: no unsigned/half-signed claim changes roles and no invalid
+    /// proof expels an innocent node.
+    #[tokio::test]
+    async fn forged_signatures_and_framed_evidence_are_rejected() {
+        use krapition_protocol::EquivocationProofPayload;
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "mesh",
+        )
+        .await;
+        a.add_active_chunk(1, Chunk::new(genesis(), [0.0; 3]), 1).await;
+
+        // Signed statement does not match the claim fields -> rejected.
+        let signed = b.sign_statement(Statement::Ownership {
+            chunk: 1,
+            epoch: 2,
+            from_seq: 99,
+        });
+        a.handle_claim(
+            b.my_id(),
+            2,
+            OwnershipClaimPayload {
+                chunk: 1,
+                epoch: 2,
+                from_seq: 5,
+                signed,
+            },
+        )
+        .await;
+        let st = a.role_event_stats().await;
+        assert_eq!(st.claims_accepted, 0);
+        assert_eq!(st.claims_rejected, 1);
+        assert_eq!(a.role_epoch(1).await, Some(1));
+
+        // Corrupted signature is not a proof.
+        let honest = a.signed_chunk_head(1).await.unwrap();
+        let mut bad = a.sign_statement(conflicting_log_head(&honest.statement));
+        bad.signature[0] ^= 1;
+        let proof = EquivocationProofPayload {
+            accused: a.my_id().0,
+            first: honest.clone(),
+            second: bad,
+        };
+        assert_eq!(
+            b.observe_evidence(proof).await,
+            Err(crate::byzantine::ByzantineError::BadSignature)
+        );
+        // Different signer cannot frame A.
+        let framed = EquivocationProofPayload {
+            accused: a.my_id().0,
+            first: honest.clone(),
+            second: b.sign_statement(conflicting_log_head(&honest.statement)),
+        };
+        assert_eq!(
+            b.observe_evidence(framed).await,
+            Err(crate::byzantine::ByzantineError::WrongAccused)
+        );
+        assert!(!b.is_expelled(a.my_id()));
+        assert!(b.equivocation_proofs().is_empty());
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     #[tokio::test]
@@ -3441,6 +4086,11 @@ mod tests {
                 chunk: 7,
                 epoch: 1,
                 from_seq: 0,
+                signed: a.sign_statement(Statement::Ownership {
+                    chunk: 7,
+                    epoch: 1,
+                    from_seq: 0,
+                }),
             },
         )
         .await;
@@ -4243,6 +4893,11 @@ mod tests {
                 chunk: 1,
                 epoch: 0,
                 from_seq: 0,
+                signed: b.sign_statement(Statement::Ownership {
+                    chunk: 1,
+                    epoch: 0,
+                    from_seq: 0,
+                }),
             },
         )
         .await;

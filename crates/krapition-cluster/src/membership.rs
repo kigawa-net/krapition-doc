@@ -223,6 +223,13 @@ impl Membership {
         dead
     }
 
+    /// Remove a peer entirely (Byzantine expulsion): not just timed out,
+    /// dropped from membership and RTT samples. Returns true if present.
+    pub fn remove_peer(&mut self, id: &NodeId) -> bool {
+        self.rtt.remove(id);
+        self.peers.remove(id).is_some()
+    }
+
     pub fn known_peers(&self) -> Vec<(NodeId, String)> {
         self.peers
             .iter()

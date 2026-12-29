@@ -1319,6 +1319,7 @@ dependencies = [
  "krapition-protocol",
  "krapition-region",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

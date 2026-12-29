@@ -26,6 +26,7 @@
 //! ([`node::Node::deliver_client_snapshots`], [`node::Node::delivery_stats`]).
 
 pub mod audit;
+pub mod byzantine;
 #[cfg(test)]
 mod chaos;
 pub mod boundary;
@@ -43,6 +44,10 @@ pub mod verification;
 pub use boundary::Neighbor;
 pub use membership::Membership;
 pub use audit::{AuditEntry, AuditLog, ChainError, RetentionPolicy};
+pub use byzantine::{
+    ByzantineError, NodeIdentity, StatementKey, node_id_from_public_key, proof_digest,
+    statement_key, verify_equivocation_proof, verify_signed_statement,
+};
 pub use delivery::{DeliveryStats, DeliveryTier};
 pub use node::{Node, RoleEvents, TlsFailures};
 pub use topology::Topology;
