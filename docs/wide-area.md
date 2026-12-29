@@ -46,8 +46,8 @@ Node::start_wide_area(listen, bootstrap)
 
 ## 4. 将来課題
 
-1. ~~**RTT 測定と HB 間隔の自動適応**~~ → **実装済み**（下記 §4-1）。
-   HB 間隔の自動適応は未実装（dead timeout のみ RTT に適応）
+1. ~~**RTT 測定と HB 間隔の自動適応**~~ → **実装済み**（下記 §4-1:
+   dead timeout と HB 間隔の双方が RTT に適応）
 2. ~~**拠点グルーピング**~~ → **実装済み**（下記 §4-2）。
    ghost の拠点別頻度は §4-3 で実装
 3. ~~**ghost の圧縮・間引き**~~ → **一部実装済み**（下記 §4-3:
@@ -68,11 +68,23 @@ Node::start_wide_area(listen, bootstrap)
   心拍より目立たないコスト。 unanswered は次のラウンドで古い分を破棄
 - **EWMA（α=1/4・上下対称）**: スパイク 1 回で値が飛び、回復後は下がる。
   片方向だけ更新すると推定値が過去の最悪値に固定される（実装時に踏んだ）
-- **適応**: `dead_timeout(peer) = max(設定値, 4×RTT)`
+- **dead timeout の適応**: `dead_timeout(peer) = max(設定値, 4×RTT)`
   （`RTT_DEAD_MULT`）。**設定値が上限ではなく下限**——速いリンクでは
   設定値のまま（RTT が小さく detectionを遅らせない）、遅いリンクでのみ
   4往復分のマージンを確保。`Membership::timeout_for` が `is_alive` と
   `prune` の双方に効く
+- **HB 間隔の適応**: `hb_interval(peer) = max(設定値, RTT / 2)`
+  （`HB_RTT_DIV = 2`、`Membership::hb_interval_for`）。拠点内/拠点間の
+  設定間隔（`local_hb` / `remote_hb`）を下限とし、遅いリンクでだけ
+  間隔を広げる。RTT の 1/2 を下限にするのは、`4×RTT` の dead timeout が
+  8 間隔ぶんをカバーし、遅延スパイクで cadence 自体が timeout を
+  追い越さないようにするため。速いリンクでは設定間隔のまま
+- **送信ループ**: heartbeat ループは拠点内間隔（`hb_interval`）で tick し、
+  **peer ごとに**前回送信時刻からその peer の `hb_interval_for` が経過した
+  ときだけ送る（`Node::hb_last_sent`）。site グルーピングの local/remote
+  間隔（§4-2）もこの per-peer 判定に統合。切断時に前回送信時刻は消え、
+  再接続は即時送信から始まる。プロトコル形式の変更は不要（RTT は自ノードの
+  測定値のみを使う）
 - RTT サンプルは prune と同時に消える（再ダイアルは再計測。古いリンクの
   滞空サンプルで新しいリンクを誤って保護しない）
 
@@ -172,8 +184,13 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
     dead timeout が設定値 200ms から 4×RTT ≈800ms に上がる
   - `rtt_floor_tolerates_outage_within_four_round_trips`: 500ms の停電
     （設定値 200ms 超・4×RTT 未満）で promote しない
+  - `hb_interval_slows_on_high_rtt_links`: RTT ≈200ms のリンクで
+    `hb_interval_for` が RTT/2（≈100ms）になり、1 秒間の受信 Heartbeat が
+    未適応の ~50 回から ~8-10 回に減り、peer は生存のまま
   - membership ユニット: EWMA の上下対称性、フロアが prune を遅らせるが
-    止めないこと、サンプルが peer と同時に消えること
+    止めないこと、サンプルが peer と同時に消えること、`hb_interval_for`
+    が local/remote の設定間隔を維持しつつ RTT/2 に適応し、回復で
+    設定間隔へ戻ること
 - **拠点グルーピングのテスト**:
   - `site_grouping_splits_local_and_remote_timeouts`（node）:
     同じ site の peer は local_dead、他 site は remote_dead、site は

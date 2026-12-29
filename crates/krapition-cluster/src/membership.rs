@@ -15,6 +15,14 @@ use std::time::{Duration, Instant};
 /// and must not shorten detection).
 pub const RTT_DEAD_MULT: u32 = 4;
 
+/// Heartbeat interval floor from measured RTT (wide-area.md §4-1): on a
+/// slow link heartbeats are spaced at least `RTT / HB_RTT_DIV` apart, so
+/// the `RTT_DEAD_MULT` (4×) dead timeout still spans 8 heartbeat intervals
+/// and a delay spike cannot outrun the cadence. The configured interval
+/// stays the floor on fast links (RTT is tiny on a LAN and must not speed
+/// heartbeats up).
+pub const HB_RTT_DIV: u32 = 2;
+
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
     pub addr: String,
@@ -105,6 +113,29 @@ impl Membership {
             .rtt
             .get(id)
             .map(|r| r.saturating_mul(RTT_DEAD_MULT))
+            .unwrap_or(Duration::ZERO);
+        base.max(floor)
+    }
+
+    /// Effective heartbeat interval for one peer (wide-area.md §4-1): the
+    /// configured local/remote cadence, raised to `RTT / HB_RTT_DIV` when
+    /// the measured RTT is larger. Prevents hammering a slow link with
+    /// heartbeats faster than useful; fast links keep their cadence.
+    pub fn hb_interval_for(
+        &self,
+        id: &NodeId,
+        local_hb: Duration,
+        remote_hb: Duration,
+    ) -> Duration {
+        let base = if self.is_local_site(id) {
+            local_hb
+        } else {
+            remote_hb
+        };
+        let floor = self
+            .rtt
+            .get(id)
+            .map(|r| *r / HB_RTT_DIV)
             .unwrap_or(Duration::ZERO);
         base.max(floor)
     }
@@ -320,6 +351,52 @@ mod tests {
         );
         assert!(m.is_local_site(&hinted)); // learned via gossip
         assert!(!m.is_local_site(&remote)); // direct heartbeat wins
+    }
+
+    #[test]
+    fn hb_interval_adapts_to_rtt() {
+        let me = NodeId([0u8; 32]);
+        let mut m = Membership::new(me, Duration::from_millis(2000));
+        m.configure_site("tokyo".into(), Duration::from_millis(200));
+        let local = NodeId([1u8; 32]);
+        let remote = NodeId([2u8; 32]);
+        m.heartbeat_from(local, "127.0.0.1:1", Some("tokyo"), &[], &[]);
+        m.heartbeat_from(remote, "127.0.0.1:2", Some("osaka"), &[], &[]);
+        let lhb = Duration::from_millis(20);
+        let rhb = Duration::from_millis(100);
+
+        // No RTT sample: configured local/remote cadence unchanged.
+        assert_eq!(m.hb_interval_for(&local, lhb, rhb), lhb);
+        assert_eq!(m.hb_interval_for(&remote, lhb, rhb), rhb);
+
+        // Fast link must not shorten the configured cadence.
+        m.note_rtt(remote, Duration::from_millis(10)); // floor 5ms
+        assert_eq!(m.hb_interval_for(&remote, lhb, rhb), rhb);
+        assert_eq!(m.hb_interval_for(&local, lhb, rhb), lhb);
+
+        // A sustained slow link converges the EWMA to 300ms and slows
+        // heartbeats to RTT/2, for both local and remote.
+        for _ in 0..20 {
+            m.note_rtt(remote, Duration::from_millis(300));
+            m.note_rtt(local, Duration::from_millis(300));
+        }
+        let r_iv = m.hb_interval_for(&remote, lhb, rhb);
+        let l_iv = m.hb_interval_for(&local, lhb, rhb);
+        assert!(
+            r_iv >= Duration::from_millis(145) && r_iv <= Duration::from_millis(150),
+            "remote interval {r_iv:?} not ~150ms"
+        );
+        assert!(
+            l_iv >= Duration::from_millis(145) && l_iv <= Duration::from_millis(150),
+            "local interval {l_iv:?} not ~150ms"
+        );
+
+        // Recovery lowers the interval back to the configured base (EWMA
+        // is symmetric, so the stale high estimate does not stick).
+        for _ in 0..40 {
+            m.note_rtt(remote, Duration::from_millis(10));
+        }
+        assert_eq!(m.hb_interval_for(&remote, lhb, rhb), rhb);
     }
 
     #[test]
