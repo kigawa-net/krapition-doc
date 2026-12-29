@@ -37,6 +37,9 @@ pub enum MsgType {
     ProofRequest = 18,
     /// Node → client: proof window for deterministic replay verification.
     ProofData = 19,
+    /// Node → node: signed equivocation proof (two conflicting statements
+    /// by the same accused node) for evidence-based expulsion.
+    EquivocationProof = 20,
 }
 
 impl MsgType {
@@ -44,7 +47,7 @@ impl MsgType {
     /// (`Node::message_stats`, demo labels) are sized by this; adding a
     /// variant without bumping `COUNT` fails `msgtype_count_matches`
     /// instead of panicking at runtime on an out-of-bounds index.
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
 
     /// Discriminant as a counter-array index (0 is unused).
     pub fn index(self) -> usize {
@@ -72,6 +75,7 @@ impl MsgType {
             17 => Some(MsgType::ChunkCommit),
             18 => Some(MsgType::ProofRequest),
             19 => Some(MsgType::ProofData),
+            20 => Some(MsgType::EquivocationProof),
             _ => None,
         }
     }
@@ -105,15 +109,116 @@ pub struct OwnedHint {
     pub owner: [u8; 32],
 }
 
+pub const STATEMENT_DOMAIN: &[u8] = b"krapition-statement-v1";
+
+/// A statement a node signs with its Ed25519 identity key
+/// (`docs/byzantine.md`). The signer's public key is carried in
+/// [`SignedStatementPayload`]; the node id is derived from that key.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Statement {
+    /// Commitment to a chunk's state/history at `(epoch, seq)` — attached
+    /// to LogBatch and SnapshotData so a node cannot later sign a
+    /// conflicting history for the same slot.
+    LogHead {
+        chunk: ChunkId,
+        epoch: u64,
+        seq: u64,
+        time: f64,
+        state_hash: [u8; 32],
+        history_hash: [u8; 32],
+    },
+    /// Ownership claim for `chunk` at `epoch` starting from `from_seq`.
+    Ownership {
+        chunk: ChunkId,
+        epoch: u64,
+        from_seq: u64,
+    },
+}
+
+impl Statement {
+    /// Deterministic bytes covered by the Ed25519 signature.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(STATEMENT_DOMAIN);
+        match self {
+            Statement::LogHead {
+                chunk,
+                epoch,
+                seq,
+                time,
+                state_hash,
+                history_hash,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&chunk.to_be_bytes());
+                out.extend_from_slice(&epoch.to_be_bytes());
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(&time.to_bits().to_be_bytes());
+                out.extend_from_slice(state_hash);
+                out.extend_from_slice(history_hash);
+            }
+            Statement::Ownership {
+                chunk,
+                epoch,
+                from_seq,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&chunk.to_be_bytes());
+                out.extend_from_slice(&epoch.to_be_bytes());
+                out.extend_from_slice(&from_seq.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn chunk(&self) -> ChunkId {
+        match self {
+            Statement::LogHead { chunk, .. } | Statement::Ownership { chunk, .. } => *chunk,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Statement::LogHead { epoch, .. } | Statement::Ownership { epoch, .. } => *epoch,
+        }
+    }
+}
+
+/// A signed [`Statement`]: `signer` is the Ed25519 public key (32 bytes),
+/// `signature` is the 64-byte Ed25519 signature over
+/// `statement.signing_bytes()`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SignedStatementPayload {
+    pub signer: [u8; 32],
+    pub statement: Statement,
+    /// 64-byte Ed25519 signature (Vec: serde arrays stop at 32 bytes).
+    pub signature: Vec<u8>,
+}
+
+/// Two signed statements by the same node for the same conflict slot
+/// (log head `(chunk, epoch, seq)` or ownership `(chunk, epoch)`) that
+/// differ — cryptographic proof of equivocation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EquivocationProofPayload {
+    pub accused: [u8; 32],
+    pub first: SignedStatementPayload,
+    pub second: SignedStatementPayload,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogBatchPayload {
     pub chunk: ChunkId,
+    /// Ownership epoch of the sending Active role.
+    pub epoch: u64,
     /// Seq of `events[0]`; receiver expects continuity from its own tip.
     pub from_seq: u64,
     pub events: Vec<AppliedEvent>,
     /// Active tip time: the standby advances to this after applying, so
     /// replicas stay time-aligned (v0.2 §3: simulation time = event time).
     pub tip_time: f64,
+    /// Sender-signed log head at the tip (`epoch`, last event seq,
+    /// `tip_time`, state/history hashes). Verified on receive.
+    pub head: SignedStatementPayload,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -131,6 +236,10 @@ pub struct SnapshotRequestPayload {
 pub struct SnapshotDataPayload {
     pub chunk: ChunkId,
     pub snapshot: Snapshot,
+    /// Sender-signed log head for this snapshot (`epoch`, seq, time,
+    /// state/history hashes). Verified on receive so a Byzantine sender
+    /// cannot substitute an unsigned state.
+    pub head: SignedStatementPayload,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -139,6 +248,8 @@ pub struct OwnershipClaimPayload {
     pub epoch: u64,
     /// First seq the claimant will produce (receiver validates continuity).
     pub from_seq: u64,
+    /// Signature over `Statement::Ownership { chunk, epoch, from_seq }`.
+    pub signed: SignedStatementPayload,
 }
 
 /// RTT probe (wide-area.md §4-1). The nonce is echoed verbatim by
@@ -441,6 +552,10 @@ pub enum Message {
         source: [u8; 32],
         payload: Box<ProofDataPayload>,
     },
+    EquivocationProof {
+        source: [u8; 32],
+        payload: Box<EquivocationProofPayload>,
+    },
 }
 
 impl Message {
@@ -465,6 +580,7 @@ impl Message {
             Message::ChunkCommit { .. } => MsgType::ChunkCommit,
             Message::ProofRequest { .. } => MsgType::ProofRequest,
             Message::ProofData { .. } => MsgType::ProofData,
+            Message::EquivocationProof { .. } => MsgType::EquivocationProof,
         }
     }
 
@@ -488,7 +604,8 @@ impl Message {
             | Message::CommitRequest { source, .. }
             | Message::ChunkCommit { source, .. }
             | Message::ProofRequest { source, .. }
-            | Message::ProofData { source, .. } => *source,
+            | Message::ProofData { source, .. }
+            | Message::EquivocationProof { source, .. } => *source,
         }
     }
 }
@@ -521,6 +638,7 @@ mod tests {
             ChunkCommit,
             ProofRequest,
             ProofData,
+            EquivocationProof,
         ];
         // Discriminants are exactly 1..COUNT (0 unused): any new variant
         // must bump COUNT, or this fails loudly at test time.
@@ -532,10 +650,17 @@ mod tests {
 
     #[test]
     fn payload_postcard_roundtrips() {
+        let dummy = SignedStatementPayload {
+            signer: [5u8; 32],
+            statement: Statement::Ownership { chunk: 9, epoch: 1, from_seq: 101 },
+            signature: vec![6u8; 64],
+        };
         let batch = LogBatchPayload {
             chunk: 9,
+            epoch: 1,
             from_seq: 101,
             tip_time: 0.5,
+            head: dummy.clone(),
             events: vec![AppliedEvent {
                 seq: 101,
                 time: 0.5,

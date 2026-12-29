@@ -118,9 +118,12 @@
   - ネットワーク盗聴・改ざん・なりすまし → 相互 TLS で防御（実装済み）
   - 不正ノードの混入 → 同一 CA 署名が必須のため、CA 漏洩時のみ成立。
     CA 漏洩時は全鍵再発行（失効基盤なしの代償）
-  - Byzantine ノード（署名は正しいが嘘のログを送る）は対象外。
-    Active/Standby は crash-stop 故障を仮定する。検証つきログの
-    将来骨子は `PHASE-BYZANTINE-NOTE.md`（長期課題）
+  - Byzantine ノード（正しい証明書で嘘の宣言・ログを送る）: **Ed25519
+    署名つき宣言**（`OwnershipClaim` / `LogBatch` / `SnapshotData`）と
+    **矛盾証拠**（同じスロットの別宣言 2 つ）の検証・ゴシップ・証拠ベース
+    追放を実装（`docs/byzantine.md`、PHASE-BYZANTINE、protocol v8）。
+    完全な BFT 合意（quorum による裁定）・Sybil/鍵漏洩・署名のない
+    heartbeat/ghost 層は対象外として残る
 - 対象外（v0.1 の縮小）: DDoS 対策、利用者認証・認可、URI 暗号化、
   異常検知・レート制限。これらは面（viewer・管理 API・運用層）の責務とし、
   基盤では扱わない
@@ -132,7 +135,7 @@
 | §1 原則（最小権限・多層防御・ゼロトラスト等） | 方針として継承 | 抽象原則であり v0.2 でも有効。「数兆規模」表現は長期目標として維持 |
 | §2 利用者認証・認可・セッション（password/JWT/RBAC） | 破棄 | 基盤に利用者概念なし（§0）。将来の面ごとに設計 |
 | §3.1 TLS（相互証明書・CA 検証） | 継承・実装済み | 本章 §1。`require_client_certificate` 相当は常時必須 |
-| §3.2/3.3 メッセージ暗号化・署名（AES/RSA/HMAC 等） | 縮小 | TLS に一本化。TLS 内側の追加暗号化・署名つきログは将来（Byzantine 対策時） |
+| §3.2/3.3 メッセージ暗号化・署名（AES/RSA/HMAC 等） | 縮小（宣言署名を追加） | 通信の暗号化は TLS に一本化。主要宣言（OwnershipClaim/LogHead）に Ed25519 署名を追加（PHASE-BYZANTINE）。全メッセージ署名はしない |
 | §4 URI 検証・暗号化・マルチホスト認証 | 破棄 | URI は論理識別子で保存先ホストを含まない（v0.2 §10）。ホスト認証は §1 に統合済み |
 | §5 数兆 anomaly 検出・レート制限 | 破棄（将来） | 運用層の責務。コンテスト版の対象外 |
 | §6 監査ログ | 縮小継承 | 対象をノードイベント 5 種に限定（本章 §3）。利用者・user_agent 等の概念は持たない |
@@ -160,4 +163,5 @@
   ポーリング。PHASE-VALIDITY / PHASE-CERTLIFE）
 - [x] leaf ローテーションの手順書（migrate による drain＋再参加。PHASE-CERTLIFE。
   無停止切替の自動化・CA 差し替えは将来）
-- [ ] 検証つきログ（Byzantine 耐性）は長期課題。現行は crash-stop 仮定を明記して使う
+- [x] 検証つき宣言・矛盾証拠・証拠ベース追放（PHASE-BYZANTINE、`docs/byzantine.md`）。
+  完全な BFT 合意・追放後の Standby 自動再複製・CRL 自動反映は将来課題

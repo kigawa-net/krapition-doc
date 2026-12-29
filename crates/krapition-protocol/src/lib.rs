@@ -13,9 +13,10 @@ pub use codec::{CodecError, decode_frame, encode_frame, max_frame_bytes};
 pub use header::{Header, HEADER_LEN, PROTOCOL_VERSION};
 pub use messages::{
     ChunkCommitPayload, ChunkId, ClientSnapshotPayload, CommitRequestPayload,
-    EntityHandoffAckPayload, EntityHandoffPayload, EntityState, FreezePayload,
-    GhostBatchPayload, GhostEntity, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
-    MsgType, OwnedHint, OwnershipAckPayload, OwnershipClaimPayload, PeerHint, PingPayload,
-    PongPayload, ProofDataPayload, ProofRequestPayload, SnapshotDataPayload,
-    SnapshotRequestPayload, ViewpointPayload, client_snapshot_commit,
+    EntityHandoffAckPayload, EntityHandoffPayload, EntityState, EquivocationProofPayload,
+    FreezePayload, GhostBatchPayload, GhostEntity, HeartbeatPayload, LogAckPayload,
+    LogBatchPayload, Message, MsgType, OwnedHint, OwnershipAckPayload, OwnershipClaimPayload,
+    PeerHint, PingPayload, PongPayload, ProofDataPayload, ProofRequestPayload,
+    SignedStatementPayload, SnapshotDataPayload, SnapshotRequestPayload, Statement,
+    ViewpointPayload, client_snapshot_commit,
 };

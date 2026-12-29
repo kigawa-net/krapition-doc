@@ -14,7 +14,10 @@ pub const MAGIC: u32 = 0x4B50_544E;
 /// v7: verifiable delivery (docs/verifiable-delivery.md): `ClientSnapshot`
 /// carries epoch/seq/state_hash/history_hash/commit, plus `CommitRequest` /
 /// `ChunkCommit` and `ProofRequest` / `ProofData`.
-pub const PROTOCOL_VERSION: u16 = 7;
+/// v8: Byzantine tolerance (docs/byzantine.md): signed `OwnershipClaim`,
+/// `LogBatch.head`, `SnapshotData.head` (Ed25519 statements) and
+/// `EquivocationProof` gossip.
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const HEADER_LEN: usize = 64;
 /// Bit 0: TLS required (Phase 2 sends cleartext and rejects the bit).
 pub const FLAG_TLS_REQUIRED: u16 = 0x0001;

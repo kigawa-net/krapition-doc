@@ -10,6 +10,7 @@ Krapitionは、**仮想世界を実行するための分散コンピューティ
 配信間引き [`docs/delivery-v0.2.md`](./docs/delivery-v0.2.md) /
 URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
 検証可能配信 [`docs/verifiable-delivery.md`](./docs/verifiable-delivery.md) /
+Byzantine 耐性 [`docs/byzantine.md`](./docs/byzantine.md) /
 デモ手順 [`docs/DEMO.md`](./docs/DEMO.md)
 
 **主要方針:**
@@ -42,6 +43,7 @@ URI解決 [`docs/uri-routing-v0.2.md`](./docs/uri-routing-v0.2.md) /
   standby は `standby_candidates` で別拠点に置き、拠点障害時は残拠点が昇格する
   （詳細は [`docs/wide-area.md`](./docs/wide-area.md)）
 - **検証可能配信（トラストレス・中央サーバーなし）**: どのノードでも配信・照会に応じ、クライアントは単一サーバーを信頼せず検証する。`ClientSnapshot` に SHA-256 の内容コミットと `state_hash`/`history_hash`/`seq`/`epoch` を載せ、`CommitRequest` で独立ノード（Active/Standby）のコミットを照合（食い違いは `Diverged` 証拠）、`ProofRequest` の基準スナップショット＋適用イベント列を決定論リプレイ検証する（protocol v7、詳細は [`docs/verifiable-delivery.md`](./docs/verifiable-delivery.md) / `PHASE-VERIFY.md`）
+- **ノード間 Byzantine 耐性**: ノードは Ed25519 鍵を持ち、NodeId は公開鍵から導出。`OwnershipClaim`・`LogBatch`・`SnapshotData` に署名をつけ、受信側が署名とスナップショットの状態/履歴ハッシュ一致を検証する。同じスロット（`(chunk, epoch, seq)` 等）の矛盾する 2 署名を**矛盾証拠**として受理すると、そのノードを追放し証拠を gossip、Standby が epoch+1 で昇格する（protocol v8、詳細は [`docs/byzantine.md`](./docs/byzantine.md) / `PHASE-BYZANTINE.md`）
 - **通信保護**: cluster-CA による相互 TLS（`Node::start_tls`、平文 `Node::start` も残す）＋CRL による失効検証（詳細は `PHASE-TLS.md` / `PHASE-CRL.md`）
 - **監査**: 所有権・failover・分断・TLS 失敗をハッシュチェーン付き監査ログに記録（改ざん検知、`PHASE-AUDITLOG.md`）
 - **Rust実装**: 汎用部品以外は自作（物理・分散制御）
@@ -54,7 +56,7 @@ crates/
 ├── krapition-physics/     # 単一チャンクのイベント駆動物理（運動・衝突応答）
 ├── krapition-collision/   # Spatial Hash ブロードフェーズ
 ├── krapition-region/      # 境界・Ghost・移譲の純粋関数
-├── krapition-protocol/    # バイナリノードプロトコル（64Bヘッダ + postcard、v7: 検証可能配信）
+├── krapition-protocol/    # バイナリノードプロトコル（64Bヘッダ + postcard、v8: Byzantine 署名）
 ├── krapition-cluster/     # 複数ノード：Gossip・複製・failover・移譲・相互TLS/CRL・監査ログ・URI解決
 ├── krapition-generator/   # 決定論的ワールド生成（seed → 初期状態）
 ├── krapition-renderer/    # カメラ・カリング・wgpu描画・egui
@@ -111,7 +113,7 @@ v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバ�
 | URI 解決 | `PHASE-URI-TYPES`（parse/format）、`PHASE-RESOLVE`（問合せ窓口）、`PHASE-CLIENTLOOP`（反復ループ）、`PHASE-GOSHIPOWN`（gossip 所有マップ）、`PHASE-RESOLVE-CACHE`（見送り判断） |
 | 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正）、`PHASE-RTT`（RTT 測定と dead timeout 自動適応）、`PHASE-HBADAPT`（RTT に応じた HB 間隔自動適応）、`PHASE-SITE`（拠点グルーピング・protocol v6）、`PHASE-GHOSTTHIN`（cross-site ghost ラウンド間引き）、`PHASE-SITEFAIL`（拠点障害のフェイルドメイン） |
 | 検証可能配信 | `PHASE-VERIFY`（SHA-256 内容コミット、独立ノード照合、決定論リプレイ証明、protocol v7） |
-| その他 | `PHASE-BYZANTINE-NOTE`（将来の検証つき宣言の骨子・実装しない） |
+| Byzantine | `PHASE-BYZANTINE`（Ed25519 署名つき宣言、矛盾証拠、証拠ベース追放と epoch+1 昇格、protocol v8）、`PHASE-BYZANTINE-NOTE`（元の骨子） |
 
 ## ライセンス
 

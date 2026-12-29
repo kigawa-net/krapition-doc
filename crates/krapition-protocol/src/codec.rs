@@ -59,6 +59,7 @@ pub fn encode_frame(
         Message::ChunkCommit { payload, .. } => postcard::to_allocvec(payload),
         Message::ProofRequest { payload, .. } => postcard::to_allocvec(payload),
         Message::ProofData { payload, .. } => postcard::to_allocvec(payload),
+        Message::EquivocationProof { payload, .. } => postcard::to_allocvec(payload),
     }
     .map_err(CodecError::Postcard)?;
     let header = Header {
@@ -176,6 +177,10 @@ pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
             source: header.source,
             payload: de(body)?,
         },
+        MsgType::EquivocationProof => Message::EquivocationProof {
+            source: header.source,
+            payload: de(body)?,
+        },
     })
 }
 
@@ -205,6 +210,18 @@ mod tests {
                 world,
                 gravity: [0.0, -9.81, 0.0],
                 history_hash: [0u8; 32],
+            },
+            head: SignedStatementPayload {
+                signer: [1u8; 32],
+                statement: Statement::LogHead {
+                    chunk: 7,
+                    epoch: 1,
+                    seq: 2600,
+                    time: 2.6,
+                    state_hash: [2u8; 32],
+                    history_hash: [3u8; 32],
+                },
+                signature: vec![4u8; 64],
             },
         };
         let raw = postcard::to_allocvec(&payload).expect("serialize");
@@ -249,6 +266,11 @@ mod tests {
                     chunk: 2,
                     epoch: 3,
                     from_seq: 56,
+                    signed: SignedStatementPayload {
+                        signer: [5u8; 32],
+                        statement: Statement::Ownership { chunk: 2, epoch: 3, from_seq: 56 },
+                        signature: vec![6u8; 64],
+                    },
                 },
             },
             Message::OwnershipAck {
@@ -329,6 +351,22 @@ mod tests {
                     tip_seq: 0,
                     tip_state_hash: [0u8; 32],
                     tip_history_hash: [0u8; 32],
+                }),
+            },
+            Message::EquivocationProof {
+                source: src,
+                payload: Box::new(EquivocationProofPayload {
+                    accused: [7u8; 32],
+                    first: SignedStatementPayload {
+                        signer: [8u8; 32],
+                        statement: Statement::Ownership { chunk: 2, epoch: 1, from_seq: 1 },
+                        signature: vec![9u8; 64],
+                    },
+                    second: SignedStatementPayload {
+                        signer: [8u8; 32],
+                        statement: Statement::Ownership { chunk: 2, epoch: 1, from_seq: 2 },
+                        signature: vec![10u8; 64],
+                    },
                 }),
             },
         ];
