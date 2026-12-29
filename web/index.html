@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Krapition MMO — Real World (WebGL2 ブラウザ版)</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <canvas id="gl" aria-label="Krapition MMO real world"></canvas>
+  <div id="labels" aria-hidden="true"></div>
+  <div id="node-labels" aria-hidden="true">
+    <div class="node-a">ノードA: C1, C2</div>
+    <div class="node-b">ノードB: C3</div>
+  </div>
+  <div id="controls">
+    <button id="btn-tour" type="button">▶ 自動ツアー</button>
+    <button id="btn-reset" type="button">↺ 視点リセット</button>
+  </div>
+  <div id="hud">
+    <div id="hud-title">MMO real world — リアルな世界とモデル表示</div>
+    <div id="hud-body"></div>
+  </div>
+  <div id="loading">読み込み中…</div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

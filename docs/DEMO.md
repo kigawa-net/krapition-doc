@@ -99,6 +99,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用。`KRAPITION_CAPTURE` なしならウィンドウで操作可） |
 | `KRAPITION_MMO_TOUR=1` | `KRAPITION_MMO_WORLD=1` / `KRAPITION_MMO_REAL=1` の撮影で自動カメラツアー（24秒）を使う |
 | `KRAPITION_MMO_REAL=1` | MMO リアルワールド（高さフィールド地形・空・霧・詳細モデル・ウィンドウ操作可） |
+| `KRAPITION_WEB_EXPORT=<dir>` | ブラウザ版用に `meshes.bin` / `world.json` を書き出して終了（GPU不要） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -251,6 +252,32 @@ KRAPITION_MMO_REAL=1 cargo run --release -p krapition-viewer
 
 - HUD にチャンク別の距離・tier・最終更新・受信回数・エンティティ数、
   帯域別の送信数・間引き数・KB、カメラ注視点・距離・高さを表示
+
+### MMO リアルワールド ブラウザ版（WebGL2、`web/`）
+
+Rust 版 `KRAPITION_MMO_REAL=1` と同じ世界をブラウザで操作できる。
+`web/` は静的なファイルだけで動く（外部 CDN・追加ビルド不要）。
+
+```bash
+python3 -m http.server 8080 --directory web
+# ブラウザで http://localhost:8080/ を開く
+```
+
+- 操作: 左ドラッグ回転 / ホイールズーム / W A S D 移動 / Q E 上下
+- 右下ボタン: 「▶ 自動ツアー」（24 秒、`KRAPITION_MMO_TOUR=1` と同じ経路）、
+  「↺ 視点リセット」。ツアー中に操作すると停止
+- URL: `?tour=1`（自動ツアー開始）、`&t=8`（開始時刻）、`?hud=0`（UI 非表示）
+- メッシュ・配置は Rust 版 `mmo_real.rs` から書き出す:
+  `KRAPITION_WEB_EXPORT="$PWD/web" cargo run --release -p krapition-viewer`
+  → `web/meshes.bin`（頂点 pos3+normal3+color4）と `web/world.json`
+- `web/main.js` は WebGL2 インスタンス描画で、頂点色（発光フラグ）・暖色太陽光＋
+  青空環境光・距離フォグ・sRGB 出力を Rust 版と揃える
+- クライアント配信もブラウザ内で再現: 3 チャンク（A=C1+C2 / B=C3）、
+  視点 `[15,12,30]`、near 毎回 / mid 1/3 / far 1/10。受信した最新スナップショット
+  だけを描画し、歩く人物はローカル移動＋バウンド。HUD に受信回数・エンティティ数・
+  帯域別の送信/間引き/KB を表示
+- 注意: ブラウザから raw TCP のクラスタへは接続できないため TCP 通信は行わない。
+  実配信はネイティブ版 `KRAPITION_MMO_REAL=1` を使う。詳細は `web/README.md`
 
 ## 3. テスト・計測
 

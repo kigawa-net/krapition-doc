@@ -1438,6 +1438,7 @@ dependencies = [
  "krapition-region",
  "krapition-renderer",
  "pollster",
+ "serde_json",
  "tokio",
  "winit",
 ]

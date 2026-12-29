@@ -1406,6 +1406,14 @@ fn spawn_initial_objects(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // KRAPITION_WEB_EXPORT=<dir> でブラウザ版のアセット（meshes.bin / world.json）を書き出す
+    if let Ok(dir) = std::env::var("KRAPITION_WEB_EXPORT") {
+        if !dir.is_empty() {
+            mmo_real::export_web_assets(&dir)?;
+            println!("web assets exported to {dir}");
+            return Ok(());
+        }
+    }
     // KRAPITION_CAPTURE=<dir> で画面なしの撮影モード（GPU があれば GPU で描画する）
     if std::env::var("KRAPITION_CAPTURE").map(|v| !v.is_empty()).unwrap_or(false) {
         return run_capture();

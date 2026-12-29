@@ -1,0 +1,867 @@
+// Krapition MMO リアルワールド — ブラウザ版（WebGL2）
+// Rust 版 viewer の mmo_real シーンを、書き出したメッシュ・配置データ
+// （meshes.bin / world.json）から描画し、クライアント配信（near/mid/far の
+// 間引き）をブラウザ内で再現する。
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('gl');
+const loading = $('loading');
+const hudBody = $('hud-body');
+const labelsRoot = $('labels');
+
+const TIERS = ['near', 'mid', 'far'];
+const RATE = ['毎回', '1/3', '1/10'];
+const STAGGER = [1, 3, 10];
+const LIGHT = [0.42, 0.86, 0.48];
+const TOUR_LEN = 24;
+const TOUR_SEG_LEN = 4;
+
+// ===== ベクトル・行列 =====
+
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const norm = (v) => {
+  const l = Math.hypot(v[0], v[1], v[2]);
+  return l > 1e-9 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 1, 0];
+};
+
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  }
+  return o;
+}
+
+// WebGL 用の右手系パースペクティブ（NDC z は -1..1）
+function perspectiveGL(fovY, aspect, near, far) {
+  const f = 1 / Math.tan(0.5 * fovY);
+  return new Float32Array([
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) / (near - far), -1,
+    0, 0, (2 * far * near) / (near - far), 0,
+  ]);
+}
+
+// カメラ姿勢（eye / target / yaw / pitch / dist / fov）→ view-projection
+function buildViewProj(pose, aspect) {
+  const cp = Math.cos(pose.pitch);
+  const sp = Math.sin(pose.pitch);
+  const eye = [
+    pose.target[0] + pose.dist * cp * Math.sin(pose.yaw),
+    pose.target[1] + pose.dist * sp,
+    pose.target[2] + pose.dist * cp * Math.cos(pose.yaw),
+  ];
+  const f = norm(sub(pose.target, eye));
+  const s = norm(cross(f, [0, 1, 0]));
+  const u = cross(s, f);
+  const view = new Float32Array([
+    s[0], u[0], -f[0], 0,
+    s[1], u[1], -f[1], 0,
+    s[2], u[2], -f[2], 0,
+    -dot(s, eye), -dot(u, eye), dot(f, eye), 1,
+  ]);
+  const proj = perspectiveGL(pose.fov, aspect, 0.1, 1400);
+  const vp = mat4Mul(proj, view);
+  return { vp, eye, eyeY: eye[1] };
+}
+
+function projectPoint(vp, p, w, h) {
+  const x = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12];
+  const y = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13];
+  const cw = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+  if (cw <= 0.001) return null;
+  return [
+    (x / cw * 0.5 + 0.5) * w,
+    (1 - (y / cw * 0.5 + 0.5)) * h,
+  ];
+}
+
+// ===== シェーダ（Rust 版 MESH_SHADER と同じ照明・フォグ・頂点色） =====
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec4 aColor;
+layout(location=3) in vec3 iPos;
+layout(location=4) in vec3 iScale;
+layout(location=5) in vec4 iRot;
+layout(location=6) in vec4 iColor;
+uniform mat4 uVP;
+uniform vec3 uLight;
+uniform vec4 uFog;
+out vec3 vColor;
+out float vDepth;
+out float vFog;
+vec3 qrot(vec4 q, vec3 v) {
+  return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+void main() {
+  vec3 local = aPos * iScale;
+  vec3 world = qrot(iRot, local) + iPos;
+  vec4 clip = uVP * vec4(world, 1.0);
+  gl_Position = clip;
+  vDepth = clip.w;
+  vec3 n = normalize(qrot(iRot, aNormal));
+  vec3 l = normalize(uLight);
+  float diff = max(dot(n, l), 0.0);
+  vec3 base = aColor.rgb * iColor.rgb;
+  float unlit = clamp(1.0 - aColor.a * iColor.a, 0.0, 1.0);
+  vFog = 1.0 - unlit;
+  float litOld = 0.40 + 0.12 * n.y + 0.62 * diff;
+  vec3 sky = vec3(0.62, 0.74, 0.92);
+  vec3 sun = vec3(1.04, 0.96, 0.84);
+  vec3 litNew = sky * (0.25 + 0.22 * max(n.y, 0.0)) + sun * (0.74 * diff) + vec3(0.02);
+  vec3 shade = mix(vec3(litOld), litNew, uFog.w);
+  vColor = mix(base * max(shade, vec3(0.0)), base, unlit);
+}
+`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec3 vColor;
+in float vDepth;
+in float vFog;
+uniform vec4 uFog;
+uniform vec3 uFogColor;
+out vec4 outColor;
+vec3 srgb(vec3 c) {
+  c = max(c, vec3(0.0));
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), c));
+}
+void main() {
+  float span = max(uFog.y - uFog.x, 1.0);
+  float fogT = clamp((vDepth - uFog.x) / span, 0.0, 1.0) * uFog.z * uFog.w * vFog;
+  vec3 c = mix(vColor, uFogColor, fogT);
+  outColor = vec4(srgb(c), 1.0);
+}
+`;
+
+// ===== グローバル状態 =====
+
+let world = null;
+let floats = null;
+let gl = null;
+let program = null;
+let uniforms = {};
+let meshes = [];
+let alwaysByMesh = [];
+let ambientByMesh = [];
+let sim = null;
+let gpuName = 'WebGL2';
+let hudTimer = 0;
+let lastNow = 0;
+
+const cam = {
+  target: [90, 7, 30],
+  yaw: 0,
+  pitch: 0.33,
+  dist: 150,
+  fov: 0.88,
+};
+const keys = [false, false, false, false, false, false]; // W S A D Q E
+let dragging = false;
+let dragX = 0;
+let dragY = 0;
+
+const tour = { active: false, t: 0 };
+
+// ===== ツアーカメラ =====
+
+function catmull(p0, p1, p2, p3, u) {
+  const u2 = u * u;
+  const u3 = u2 * u;
+  return 0.5 * (
+    2 * p1 +
+    (-p0 + p2) * u +
+    (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 +
+    (-p0 + 3 * p1 - 3 * p2 + p3) * u3
+  );
+}
+
+function tourPose(t) {
+  const keysArr = world.tourKeys;
+  const n = keysArr.length;
+  const tt = clamp(t, 0, TOUR_SEG_LEN * (n - 1));
+  const seg = Math.min(Math.floor(tt / TOUR_SEG_LEN), n - 2);
+  const u = (tt - seg * TOUR_SEG_LEN) / TOUR_SEG_LEN;
+  const i0 = Math.max(seg - 1, 0);
+  const i1 = seg;
+  const i2 = seg + 1;
+  const i3 = Math.min(seg + 2, n - 1);
+  const v = [0, 0, 0, 0, 0, 0];
+  for (let j = 0; j < 6; j++) {
+    v[j] = catmull(keysArr[i0][j], keysArr[i1][j], keysArr[i2][j], keysArr[i3][j], u);
+  }
+  return {
+    target: [v[0], v[1], v[2]],
+    yaw: v[3],
+    pitch: clamp(v[4], 0.06, 1.3),
+    dist: Math.max(v[5], 10),
+    fov: 0.84,
+  };
+}
+
+function startTour(t0 = 0) {
+  tour.active = true;
+  tour.t = ((t0 % TOUR_LEN) + TOUR_LEN) % TOUR_LEN;
+  updateTourButton();
+}
+
+function stopTour() {
+  if (!tour.active) return;
+  const p = tourPose(tour.t);
+  cam.target = [p.target[0], p.target[1], p.target[2]];
+  cam.yaw = p.yaw;
+  cam.pitch = p.pitch;
+  cam.dist = p.dist;
+  tour.active = false;
+  updateTourButton();
+}
+
+function updateTourButton() {
+  const btn = $('btn-tour');
+  if (!btn) return;
+  btn.textContent = tour.active ? '■ ツアー停止' : '▶ 自動ツアー';
+  btn.classList.toggle('active', tour.active);
+}
+
+// ===== アセット読み込み =====
+
+async function loadAssets() {
+  const [wRes, bRes] = await Promise.all([fetch('world.json'), fetch('meshes.bin')]);
+  if (!wRes.ok) throw new Error(`world.json: HTTP ${wRes.status}`);
+  if (!bRes.ok) throw new Error(`meshes.bin: HTTP ${bRes.status}`);
+  const w = await wRes.json();
+  const buf = await bRes.arrayBuffer();
+  const f = new Float32Array(buf);
+  const total = w.meshVertexCounts.reduce((a, b) => a + b, 0);
+  if (f.length !== total * 10) {
+    throw new Error(`meshes.bin のサイズが一致しません (${f.length} floats / 期待 ${total * 10})`);
+  }
+  return { w, f };
+}
+
+function compileShader(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error('シェーダのコンパイルに失敗:\n' + gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+
+function describeGpu(raw) {
+  if (/SwiftShader/i.test(raw)) return 'WebGL2 (SwiftShader)';
+  const m = raw.match(/ANGLE \([^,]+, ([^(]+?)(?: \(0x| \(|,)/);
+  if (m) return `WebGL2 (${m[1].trim()})`;
+  return `WebGL2 (${raw.length > 48 ? raw.slice(0, 48) + '…' : raw})`;
+}
+
+function initGL() {
+  gl = canvas.getContext('webgl2', {
+    antialias: true,
+    alpha: false,
+    depth: true,
+    powerPreference: 'high-performance',
+  });
+  if (!gl) throw new Error('このブラウザは WebGL2 に対応していません');
+  const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+  const fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+  program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error('シェーダのリンクに失敗:\n' + gl.getProgramInfoLog(program));
+  }
+  uniforms = {
+    vp: gl.getUniformLocation(program, 'uVP'),
+    light: gl.getUniformLocation(program, 'uLight'),
+    fog: gl.getUniformLocation(program, 'uFog'),
+    fogColor: gl.getUniformLocation(program, 'uFogColor'),
+  };
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.disable(gl.CULL_FACE);
+  gl.disable(gl.BLEND);
+  gl.clearColor(0.02, 0.03, 0.05, 1.0);
+
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  if (dbg) {
+    const r = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+    if (r) gpuName = describeGpu(String(r));
+  }
+}
+
+function buildMeshes() {
+  const meshCount = world.meshVertexCounts.length;
+  let offset = 0;
+  meshes = [];
+  for (let i = 0; i < meshCount; i++) {
+    const count = world.meshVertexCounts[i];
+    const data = floats.subarray(offset * 10, (offset + count) * 10);
+    offset += count;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    // 頂点: pos3 + normal3 + color4 = 10 floats (40 bytes)
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, 24);
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ARRAY_BUFFER, 56 * 4, gl.DYNAMIC_DRAW);
+    // インスタンス: pos3 + scale3 + rot4 + color4 = 14 floats (56 bytes)
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 56, 0);
+    gl.vertexAttribDivisor(3, 1);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 56, 12);
+    gl.vertexAttribDivisor(4, 1);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 56, 24);
+    gl.vertexAttribDivisor(5, 1);
+    gl.enableVertexAttribArray(6);
+    gl.vertexAttribPointer(6, 4, gl.FLOAT, false, 56, 40);
+    gl.vertexAttribDivisor(6, 1);
+    meshes.push({ vao, vbo, ibo, count });
+  }
+  gl.bindVertexArray(null);
+
+  const meshCount2 = world.meshVertexCounts.length;
+  alwaysByMesh = new Array(meshCount2).fill(null);
+  for (const m of world.alwaysDraw) {
+    alwaysByMesh[m] = [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1];
+  }
+  ambientByMesh = flattenInstances(world.ambient, meshCount2);
+}
+
+function flattenInstances(arr, meshCount) {
+  const byMesh = new Array(meshCount).fill(null);
+  for (const it of arr) {
+    let a = byMesh[it.mesh];
+    if (!a) {
+      a = [];
+      byMesh[it.mesh] = a;
+    }
+    a.push(
+      it.pos[0], it.pos[1], it.pos[2],
+      it.scale[0], it.scale[1], it.scale[2],
+      it.rot[0], it.rot[1], it.rot[2], it.rot[3],
+      it.color[0], it.color[1], it.color[2], it.color[3],
+    );
+  }
+  return byMesh;
+}
+
+// ===== クライアント配信のローカルシミュレーション =====
+
+function createSim() {
+  const meshCount = world.meshVertexCounts.length;
+  const staticByChunk = new Map();
+  const staticCount = new Map();
+  const serverMoving = new Map();
+  for (const ch of world.chunks) {
+    const cid = ch.id;
+    staticByChunk.set(cid, flattenInstances(world.staticByChunk[String(cid)], meshCount));
+    staticCount.set(cid, world.staticByChunk[String(cid)].length);
+    serverMoving.set(cid, world.movingByChunk[String(cid)].map((m) => ({ ...m })));
+  }
+  const s = {
+    dt: 1 / 60,
+    step: 0,
+    round: 3,
+    acc: 0,
+    received: new Map(),
+    serverMoving,
+    staticByChunk,
+    staticCount,
+    sent: [0, 0, 0],
+    skipped: [0, 0, 0],
+    bytes: [0, 0, 0],
+    recvCount: new Map(world.chunks.map((c) => [c.id, 0])),
+    lastRound: new Map(world.chunks.map((c) => [c.id, 0])),
+  };
+  s.time = () => s.step * s.dt;
+
+  function deliver(ch, round) {
+    const cid = ch.id;
+    const tier = ch.tier;
+    const list = serverMoving.get(cid);
+    const moving = list.map((m) => ({
+      mesh: m.mesh,
+      x: m.x,
+      z: m.z,
+      baseY: m.baseY,
+      vx: m.vx,
+      vz: m.vz,
+      scale: m.scale,
+      color: m.color,
+    }));
+    const count = staticCount.get(cid) + moving.length;
+    s.received.set(cid, {
+      round,
+      staticByMesh: staticByChunk.get(cid),
+      moving,
+    });
+    s.sent[tier]++;
+    s.bytes[tier] += 48 + 66 * count;
+    s.recvCount.set(cid, s.recvCount.get(cid) + 1);
+    s.lastRound.set(cid, round);
+  }
+
+  function stepRound(round) {
+    for (const ch of world.chunks) {
+      const stag = STAGGER[ch.tier];
+      if (stag === 1 || round % stag === ch.id % stag) deliver(ch, round);
+      else s.skipped[ch.tier]++;
+    }
+  }
+
+  // Rust 版と同じく、表示前に round 0..=3 の配信を行う
+  for (let r = 0; r <= 3; r++) stepRound(r);
+
+  s.advance = function (dt) {
+    s.acc += Math.min(dt, 0.1);
+    let n = 0;
+    while (s.acc >= s.dt && n < 4) {
+      s.acc -= s.dt;
+      n++;
+      s.step++;
+      for (const ch of world.chunks) {
+        const list = serverMoving.get(ch.id);
+        const r = 0.5;
+        const minx = ch.innerMin[0] + r;
+        const maxx = ch.innerMax[0] - r;
+        const minz = ch.innerMin[2] + r;
+        const maxz = ch.innerMax[2] - r;
+        for (const m of list) {
+          m.x += m.vx * s.dt;
+          m.z += m.vz * s.dt;
+          if (m.x < minx) {
+            m.x = minx;
+            if (m.vx < 0) m.vx = -m.vx * 0.95;
+          } else if (m.x > maxx) {
+            m.x = maxx;
+            if (m.vx > 0) m.vx = -m.vx * 0.95;
+          }
+          if (m.z < minz) {
+            m.z = minz;
+            if (m.vz < 0) m.vz = -m.vz * 0.95;
+          } else if (m.z > maxz) {
+            m.z = maxz;
+            if (m.vz > 0) m.vz = -m.vz * 0.95;
+          }
+        }
+      }
+      s.round++;
+      stepRound(s.round);
+    }
+  };
+  return s;
+}
+
+// ===== 描画 =====
+
+function resizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
+function updateFreeCamera(dt) {
+  const speed = Math.max(cam.dist * 0.45, 20) * dt;
+  const sy = Math.sin(cam.yaw);
+  const cy = Math.cos(cam.yaw);
+  const fwd = [-sy, 0, -cy];
+  const right = [cy, 0, -sy];
+  const t = cam.target;
+  if (keys[0]) {
+    t[0] += fwd[0] * speed;
+    t[2] += fwd[2] * speed;
+  }
+  if (keys[1]) {
+    t[0] -= fwd[0] * speed;
+    t[2] -= fwd[2] * speed;
+  }
+  if (keys[2]) {
+    t[0] -= right[0] * speed;
+    t[2] -= right[2] * speed;
+  }
+  if (keys[3]) {
+    t[0] += right[0] * speed;
+    t[2] += right[2] * speed;
+  }
+  if (keys[4]) t[1] -= speed;
+  if (keys[5]) t[1] += speed;
+  t[0] = clamp(t[0], -20, 200);
+  t[1] = clamp(t[1], 0, 60);
+  t[2] = clamp(t[2], -20, 80);
+}
+
+function currentPose() {
+  if (tour.active) return tourPose(tour.t);
+  return {
+    target: cam.target,
+    yaw: cam.yaw,
+    pitch: cam.pitch,
+    dist: cam.dist,
+    fov: cam.fov,
+  };
+}
+
+function renderFrame(time, dt) {
+  if (!tour.active) updateFreeCamera(dt);
+  resizeCanvas();
+  const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+  const pose = currentPose();
+  const { vp, eye, eyeY } = buildViewProj(pose, aspect);
+
+  const meshCount = meshes.length;
+  const lists = new Array(meshCount).fill(null);
+  const pushArr = (mi, arr) => {
+    let dst = lists[mi];
+    if (!dst) {
+      dst = [];
+      lists[mi] = dst;
+    }
+    for (let i = 0; i < arr.length; i++) dst.push(arr[i]);
+  };
+
+  // 地形・水面・空・太陽
+  for (let mi = 0; mi < meshCount; mi++) {
+    if (alwaysByMesh[mi]) pushArr(mi, alwaysByMesh[mi]);
+  }
+  // 周囲の植生（クライアント専用）
+  for (let mi = 0; mi < meshCount; mi++) {
+    if (ambientByMesh[mi]) pushArr(mi, ambientByMesh[mi]);
+  }
+  // 雲（ゆっくり流れる）
+  const cloudMesh = world.cloudMesh;
+  if (!lists[cloudMesh]) lists[cloudMesh] = [];
+  const cloudArr = lists[cloudMesh];
+  for (let ci = 0; ci < world.clouds.length; ci++) {
+    const cl = world.clouds[ci];
+    const drift = ((time * 0.8 + ci * 31.0) % 300.0 - 60.0) * 0.25;
+    const cx = cl.center[0] + drift;
+    for (const p of cl.puffs) {
+      cloudArr.push(
+        cx + p.o[0], cl.center[1] + p.o[1], cl.center[2] + p.o[2],
+        p.scale[0], p.scale[1], p.scale[2],
+        0, 0, 0, 1,
+        p.color[0], p.color[1], p.color[2], p.color[3],
+      );
+    }
+  }
+  // クライアントが受信したスナップショットのエンティティ
+  for (const ch of world.chunks) {
+    const rec = sim.received.get(ch.id);
+    if (!rec) continue;
+    for (let mi = 0; mi < meshCount; mi++) {
+      const src = rec.staticByMesh[mi];
+      if (src) pushArr(mi, src);
+    }
+    for (const m of rec.moving) {
+      const speed = Math.hypot(m.vx, m.vz);
+      const yaw = speed > 0.15 ? Math.atan2(m.vx, m.vz) : 0;
+      const bob = speed > 0.15
+        ? 0.05 * Math.abs(Math.sin(time * 7.5 + m.x * 0.7 + m.z * 0.5))
+        : 0;
+      const qy = Math.sin(yaw * 0.5);
+      const qw = Math.cos(yaw * 0.5);
+      let dst = lists[m.mesh];
+      if (!dst) {
+        dst = [];
+        lists[m.mesh] = dst;
+      }
+      dst.push(
+        m.x, m.baseY + bob, m.z,
+        m.scale[0], m.scale[1], m.scale[2],
+        0, qy, 0, qw,
+        m.color[0], m.color[1], m.color[2], m.color[3],
+      );
+    }
+  }
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(program);
+  gl.uniformMatrix4fv(uniforms.vp, false, vp);
+  gl.uniform3fv(uniforms.light, LIGHT);
+  gl.uniform4f(uniforms.fog, world.fog.start, world.fog.end, world.fog.strength, 1.0);
+  gl.uniform3fv(uniforms.fogColor, world.fog.color);
+
+  for (let mi = 0; mi < meshCount; mi++) {
+    const arr = lists[mi];
+    if (!arr || arr.length === 0) continue;
+    const mesh = meshes[mi];
+    gl.bindVertexArray(mesh.vao);
+    const data = new Float32Array(arr);
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.ibo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, mesh.count, arr.length / 14);
+  }
+  gl.bindVertexArray(null);
+
+  return {
+    vp,
+    pose: { ...pose, eyeY },
+  };
+}
+
+// ===== ラベル・HUD =====
+
+let chunkLabels = [];
+let vpMarker = null;
+
+function initLabels() {
+  chunkLabels = world.chunks.map((ch) => {
+    const el = document.createElement('div');
+    el.className = 'world-label';
+    labelsRoot.appendChild(el);
+    return { ch, el };
+  });
+  vpMarker = document.createElement('div');
+  vpMarker.className = 'viewpoint';
+  vpMarker.innerHTML = '<span class="vp-text">視点</span>';
+  labelsRoot.appendChild(vpMarker);
+}
+
+function updateLabels(vp) {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  for (const { ch, el } of chunkLabels) {
+    const cx = (ch.min[0] + ch.max[0]) / 2;
+    const p = projectPoint(vp, [cx, 0.4, 58.0], w, h);
+    if (!p || p[0] < -120 || p[0] > w + 120 || p[1] < -60 || p[1] > h + 60) {
+      el.style.display = 'none';
+    } else {
+      el.style.display = 'block';
+      el.style.left = `${p[0]}px`;
+      el.style.top = `${p[1]}px`;
+      el.textContent = `C${ch.id} ${TIERS[ch.tier]}`;
+      el.className = `world-label ${TIERS[ch.tier]}`;
+    }
+  }
+  const vpPos = world.viewpoint;
+  const q = projectPoint(vp, [vpPos[0], 0.6, vpPos[2]], w, h);
+  if (!q || q[0] < -40 || q[0] > w + 40 || q[1] < -40 || q[1] > h + 40) {
+    vpMarker.style.display = 'none';
+  } else {
+    vpMarker.style.display = 'block';
+    vpMarker.style.left = `${q[0]}px`;
+    vpMarker.style.top = `${q[1]}px`;
+  }
+}
+
+function buildHudHtml(pose, time) {
+  const n0 = (x) => Math.round(x);
+  let html = '';
+  html += `<div class="row">round ${sim.round} / step ${sim.step} / sim ${time.toFixed(2)}s   視点 (${n0(world.viewpoint[0])}, ${n0(world.viewpoint[1])}, ${n0(world.viewpoint[2])})</div>`;
+  html += `<div class="row">カメラ 注視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])}) / 距離 ${n0(pose.dist)}m / 高さ ${n0(pose.eyeY)}</div>`;
+  html += '<div class="sep"></div>';
+  for (const ch of world.chunks) {
+    const tn = TIERS[ch.tier];
+    const owner = ch.owner === 0 ? 'A' : 'B';
+    const count = sim.staticCount.get(ch.id) + sim.serverMoving.get(ch.id).length;
+    html += `<div class="row"><span class="${tn}">C${ch.id} [${owner}]</span> 距離 ${n0(ch.distance)}m <span class="${tn}">${tn}（${RATE[ch.tier]}）</span> 最終 R${sim.lastRound.get(ch.id)} / 受信 ${sim.recvCount.get(ch.id)}回 / ${count} e</div>`;
+  }
+  html += '<div class="sep"></div>';
+  for (let i = 0; i < 3; i++) {
+    html += `<div class="row ${TIERS[i]}"><span style="display:inline-block;min-width:4ch">${TIERS[i]}</span> 送信 <span class="num">${sim.sent[i]}</span> 間引き <span class="num">${sim.skipped[i]}</span> <span class="kb">${(sim.bytes[i] / 1000).toFixed(1)}</span> KB</div>`;
+  }
+  html += '<div class="sep"></div>';
+  html += '<div class="row">状態: 視点 [15,12,30] — 近傍は滑らか、遠方はモデルも間引かれる</div>';
+  html += '<div class="row muted">描画 = 受信した最新スナップショット（ブラウザ内で near/mid/far 間引きを再現）</div>';
+  html += '<div class="row muted">地形=高さフィールド/滑らかな法線/頂点色、空=グラデーションドーム、霧、暖色の太陽光</div>';
+  html += '<div class="row muted">モデル=切妻屋根の家・石塔・遺跡・広葉樹/松・岩・水晶・詳細な人物</div>';
+  html += `<div class="row">GPU: ${gpuName}</div>`;
+  return html;
+}
+
+// ===== 入力 =====
+
+function initInput() {
+  const keyMap = {
+    KeyW: 0,
+    KeyS: 1,
+    KeyA: 2,
+    KeyD: 3,
+    KeyQ: 4,
+    KeyE: 5,
+  };
+  window.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const idx = keyMap[e.code];
+    if (idx !== undefined) {
+      if (tour.active) stopTour();
+      keys[idx] = true;
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    const idx = keyMap[e.code];
+    if (idx !== undefined) keys[idx] = false;
+  });
+  window.addEventListener('blur', () => {
+    for (let i = 0; i < keys.length; i++) keys[i] = false;
+  });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    dragging = true;
+    dragX = e.clientX;
+    dragY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+    canvas.classList.add('grabbing');
+    if (tour.active) stopTour();
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - dragX;
+    const dy = e.clientY - dragY;
+    dragX = e.clientX;
+    dragY = e.clientY;
+    cam.yaw -= dx * 0.005;
+    cam.pitch = clamp(cam.pitch - dy * 0.005, 0.05, 1.45);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    canvas.classList.remove('grabbing');
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch (_) {
+      // ignore
+    }
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (tour.active) stopTour();
+    const dy = e.deltaMode === 0 ? e.deltaY / 100 : e.deltaY;
+    cam.dist = clamp(cam.dist * (1 + dy * 0.12), 15, 450);
+  }, { passive: false });
+
+  const btnTour = $('btn-tour');
+  const btnReset = $('btn-reset');
+  btnTour.addEventListener('click', () => {
+    if (tour.active) stopTour();
+    else startTour(0);
+    btnTour.blur();
+  });
+  btnReset.addEventListener('click', () => {
+    stopTour();
+    cam.target = [90, 7, 30];
+    cam.yaw = 0;
+    cam.pitch = 0.33;
+    cam.dist = 150;
+    cam.fov = 0.88;
+    for (let i = 0; i < keys.length; i++) keys[i] = false;
+    btnReset.blur();
+  });
+}
+
+// ===== メインループ =====
+
+function frame(now) {
+  const dt = clamp((now - lastNow) / 1000, 0, 0.1);
+  lastNow = now;
+  sim.advance(dt);
+  if (tour.active) tour.t = (tour.t + dt) % TOUR_LEN;
+  const time = sim.time();
+  const { vp, pose } = renderFrame(time, dt);
+  updateLabels(vp);
+  hudTimer += dt;
+  if (hudTimer >= 0.08) {
+    hudTimer = 0;
+    hudBody.innerHTML = buildHudHtml(pose, time);
+  }
+  requestAnimationFrame(frame);
+}
+
+async function main() {
+  try {
+    const assets = await loadAssets();
+    world = assets.w;
+    floats = assets.f;
+    initGL();
+    buildMeshes();
+    sim = createSim();
+    initLabels();
+    initInput();
+    updateTourButton();
+
+    const params = new URLSearchParams(location.search);
+    if (params.get('hud') === '0') {
+      $('hud').style.display = 'none';
+      $('node-labels').style.display = 'none';
+    }
+    if (params.has('tour')) {
+      const t0 = parseFloat(params.get('t') || '0');
+      startTour(Number.isFinite(t0) ? t0 : 0);
+    }
+
+    window.__krapition = {
+      world,
+      get sim() { return sim; },
+      cam,
+      tour,
+      keys,
+      startTour,
+      stopTour,
+      tourPose,
+      get state() {
+        return {
+          step: sim.step,
+          round: sim.round,
+          received: [...sim.received.entries()].map(([id, r]) => ({
+            id,
+            round: r.round,
+            moving: r.moving.length,
+          })),
+          cam: { target: [...cam.target], yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist },
+        };
+      },
+    };
+
+    loading.classList.add('hidden');
+    lastNow = performance.now();
+    requestAnimationFrame(frame);
+  } catch (err) {
+    console.error(err);
+    loading.classList.remove('hidden');
+    loading.classList.add('error');
+    loading.textContent = '読み込みに失敗しました:\n' + (err && err.message ? err.message : String(err));
+  }
+}
+
+main();

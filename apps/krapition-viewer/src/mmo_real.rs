@@ -3122,6 +3122,224 @@ pub fn run_capture_mmo_real(dir: &str, frames: usize) -> Result<(), Box<dyn std:
     })
 }
 
+// ===== ブラウザ版アセット書き出し（KRAPITION_WEB_EXPORT） =====
+
+fn emit_one(id: u128, pos: [f32; 3], vel: [f32; 3], time: f64) -> (usize, MeshInstance) {
+    let mut by = vec![Vec::new(); M_COUNT];
+    emit_entity(&mut by, id, pos, vel, time);
+    for (mi, list) in by.iter().enumerate() {
+        if let Some(inst) = list.first() {
+            return (mi, *inst);
+        }
+    }
+    panic!("emit_one: no instance");
+}
+
+fn inst_json(mesh: usize, inst: &MeshInstance) -> serde_json::Value {
+    serde_json::json!({
+        "mesh": mesh,
+        "pos": [inst.pos[0], inst.pos[1], inst.pos[2]],
+        "scale": [inst.scale[0], inst.scale[1], inst.scale[2]],
+        "rot": [inst.rot[0], inst.rot[1], inst.rot[2], inst.rot[3]],
+        "color": [inst.color[0], inst.color[1], inst.color[2], inst.color[3]],
+    })
+}
+
+/// ブラウザ版（WebGL2）用に、メッシュの頂点バッファと配置・世界設定を書き出す。
+pub fn export_web_assets(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    std::fs::create_dir_all(dir)?;
+    let mset = mesh_set();
+    // meshes.bin: 全メッシュの頂点を連結（1 頂点 = pos3 + normal3 + color4 = 10 f32）
+    let mut bin: Vec<u8> = Vec::new();
+    let mut mesh_counts: Vec<usize> = Vec::with_capacity(mset.meshes.len());
+    for m in &mset.meshes {
+        mesh_counts.push(m.vertices.len());
+        for v in &m.vertices {
+            let vals = [
+                v.position[0],
+                v.position[1],
+                v.position[2],
+                v.normal[0],
+                v.normal[1],
+                v.normal[2],
+                v.color[0],
+                v.color[1],
+                v.color[2],
+                v.color[3],
+            ];
+            for f in vals {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    std::fs::write(format!("{dir}/meshes.bin"), &bin)?;
+
+    let mesh_names: Vec<&str> = vec![
+        "terrain", "water", "sky", "sun", "cloud", "house_a", "house_b", "house_c", "tower",
+        "spire", "ruin_wall", "ruin_column", "well", "stall", "dock", "tree_broad_a",
+        "tree_broad_b", "tree_pine_a", "tree_pine_b", "rock_a", "rock_b", "rock_c",
+        "crystal_a", "crystal_b", "crystal_c", "lantern", "bush_a", "bush_b", "grass", "fence",
+        "char_0", "char_1", "char_2", "char_3", "char_4", "char_5",
+    ];
+    assert_eq!(mesh_names.len(), mset.meshes.len());
+
+    let mut chunks_json = Vec::new();
+    let mut statics_json = serde_json::Map::new();
+    let mut moving_json = serde_json::Map::new();
+    for &chunk in &CHUNKS {
+        let b = bounds_of(chunk);
+        let ib = inner_bounds(chunk);
+        let dist = distance_to_bounds(VIEWPOINT, &b);
+        let tier = tier_for_distance(dist);
+        chunks_json.push(json!({
+            "id": chunk,
+            "owner": if owner_is_a(chunk) { 0 } else { 1 },
+            "min": [b.min[0], b.min[1], b.min[2]],
+            "max": [b.max[0], b.max[1], b.max[2]],
+            "innerMin": [ib.min[0], ib.min[1], ib.min[2]],
+            "innerMax": [ib.max[0], ib.max[1], ib.max[2]],
+            "distance": dist,
+            "tier": tier as u8,
+        }));
+
+        let mut seq = 0u64;
+        let mut statics = Vec::new();
+        for p in placements(chunk) {
+            let id = make_id(chunk, seq, p.kind, p.yaw_q);
+            let (mesh, inst) = emit_one(id, [p.x, 0.0, p.z], [0.0; 3], 0.0);
+            statics.push(inst_json(mesh, &inst));
+            seq += 1;
+        }
+        for (x, z, yaw_q) in static_chars(chunk) {
+            let id = make_id(chunk, seq, K_CHAR, yaw_q);
+            let (mesh, inst) = emit_one(id, [x, 0.0, z], [0.0; 3], 0.0);
+            statics.push(inst_json(mesh, &inst));
+            seq += 1;
+        }
+        statics_json.insert(chunk.to_string(), json!(statics));
+
+        // 歩くキャラクター（サーバ側の初期配置と同じ乱数・順序）
+        let mut rng = Lcg(0x5245_414C_0000_0001u64 ^ chunk.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let n_chars = match chunk {
+            C1 => 7,
+            C2 => 6,
+            _ => 5,
+        };
+        let (xmin, xmax, zmin, zmax) = match chunk {
+            C1 => (10.0f64, 50.0f64, 14.0f64, 50.0f64),
+            C2 => (64.0f64, 92.0f64, 10.0f64, 50.0f64),
+            _ => (126.0f64, 172.0f64, 24.0f64, 50.0f64),
+        };
+        let mut movings = Vec::new();
+        for _ in 0..n_chars {
+            let x = rng.range(xmin, xmax) as f32;
+            let z = rng.range(zmin, zmax) as f32;
+            let ang = rng.range(0.0, std::f64::consts::TAU);
+            let speed = rng.range(2.6, 4.4);
+            let vel = [
+                (ang.cos() * speed) as f32,
+                0.0,
+                (ang.sin() * speed) as f32,
+            ];
+            let id = make_id(chunk, seq, K_CHAR, 0);
+            let (mesh, inst) = emit_one(id, [x, world_h(x, z), z], vel, 0.0);
+            movings.push(json!({
+                "mesh": mesh,
+                "x": x,
+                "baseY": world_h(x, z) + 0.02,
+                "z": z,
+                "vx": vel[0],
+                "vz": vel[2],
+                "scale": [inst.scale[0], inst.scale[1], inst.scale[2]],
+                "color": [inst.color[0], inst.color[1], inst.color[2], inst.color[3]],
+            }));
+            seq += 1;
+        }
+        moving_json.insert(chunk.to_string(), json!(movings));
+    }
+
+    // クライアント専用の周囲植生
+    let mut ambient = Vec::new();
+    for a in ambient_decor() {
+        let gy = world_h(a.x, a.z);
+        let base = [a.x, gy + 0.02, a.z];
+        let yaw = ((a.yaw_q as f32) / 256.0) * TAU;
+        let s = a.scale;
+        let hsh = (a.x * 73.1 + a.z * 41.7) as u32;
+        let (mesh, scale) = match a.kind {
+            K_TREE_BROAD => (
+                M_TREE_BROAD_A + (hsh as usize % 2),
+                [s, s, s],
+            ),
+            K_TREE_PINE => (M_TREE_PINE_A + (hsh as usize % 2), [s, s, s]),
+            K_ROCK => (M_ROCK_A + (hsh as usize % 3), [s * 1.1, s * 0.9, s]),
+            K_BUSH => (M_BUSH_A + (hsh as usize % 2), [s, s, s]),
+            K_GRASS => (M_GRASS, [s, s, s]),
+            _ => continue,
+        };
+        let mut inst = MeshInstance::new(base, scale, [1.0, 1.0, 1.0, 1.0]);
+        inst.rot = yaw_quat(yaw);
+        ambient.push(inst_json(mesh, &inst));
+    }
+
+    // 雲（クラスタ中心とパフの局部オフセット。流れは JS 側で計算）
+    let cloud_bases: [([f32; 3], u32); 7] = [
+        ([22.0, 92.0, -40.0], 1),
+        ([74.0, 108.0, -90.0], 2),
+        ([132.0, 96.0, -55.0], 3),
+        ([178.0, 112.0, -110.0], 4),
+        ([52.0, 120.0, 32.0], 5),
+        ([116.0, 116.0, 40.0], 6),
+        ([158.0, 124.0, 20.0], 7),
+    ];
+    let mut clouds = Vec::new();
+    for (b, seed) in cloud_bases.iter() {
+        let mut rng = Lcg(*seed as u64 * 9973 + 5);
+        let mut puffs = Vec::new();
+        for _ in 0..5 {
+            let idx = puffs.len() as f32;
+            let ox = (idx - 2.0) * 11.0 + (rng.f() as f32 - 0.5) * 6.0;
+            let oz = (rng.f() as f32 - 0.5) * 16.0;
+            let oy = (rng.f() as f32 - 0.5) * 4.0;
+            let sx = 12.0 + rng.f() as f32 * 10.0;
+            let sy = 4.5 + rng.f() as f32 * 3.5;
+            let sz = 8.0 + rng.f() as f32 * 7.0;
+            let tint = 0.95 + rng.f() as f32 * 0.05;
+            puffs.push(json!({
+                "o": [ox, oy, oz],
+                "scale": [sx, sy, sz],
+                "color": [tint, tint, tint * 1.02, 1.0],
+            }));
+        }
+        clouds.push(json!({"center": [b[0], b[1], b[2]], "puffs": puffs}));
+    }
+
+    let tour_keys: Vec<[f32; 6]> = TOUR_KEYS.to_vec();
+    let world = json!({
+        "version": 1,
+        "viewpoint": [VIEWPOINT[0], VIEWPOINT[1], VIEWPOINT[2]],
+        "chunkWidth": CHUNK_W,
+        "chunks": chunks_json,
+        "meshNames": mesh_names,
+        "meshVertexCounts": mesh_counts,
+        "alwaysDraw": [M_TERRAIN, M_WATER, M_SKY, M_SUN],
+        "cloudMesh": M_CLOUD,
+        "staticByChunk": statics_json,
+        "movingByChunk": moving_json,
+        "ambient": ambient,
+        "clouds": clouds,
+        "tourKeys": tour_keys,
+        "fog": {"start": 70.0, "end": 470.0, "strength": 0.78, "color": [0.68, 0.78, 0.89]},
+    });
+    let f = std::fs::File::create(format!("{dir}/world.json"))?;
+    let mut w = std::io::BufWriter::new(f);
+    serde_json::to_writer(&mut w, &world)?;
+    use std::io::Write;
+    w.write_all(b"\n")?;
+    Ok(())
+}
+
 /// 対話ウィンドウ用にメッシュセットを返す。
 pub fn mesh_set_public() -> MeshSet {
     mesh_set()
