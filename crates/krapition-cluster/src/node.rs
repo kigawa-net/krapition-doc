@@ -8,9 +8,10 @@ use crate::transport::{BoxStream, TransportError, boxed, read_message};
 use crate::tls::{TlsConfig, TlsState};
 use krapition_physics::{AppliedEvent, Chunk, Event, Snapshot, krapition_ecs::World};
 use krapition_protocol::{
-    ChunkId, ClientSnapshotPayload, HeartbeatPayload, LogAckPayload, LogBatchPayload, Message,
-    MsgType, OwnershipAckPayload, OwnershipClaimPayload, OwnedHint, PeerHint, PingPayload,
-    PongPayload, SnapshotDataPayload, SnapshotRequestPayload,
+    ChunkCommitPayload, ChunkId, ClientSnapshotPayload, HeartbeatPayload, LogAckPayload,
+    LogBatchPayload, Message, MsgType, OwnershipAckPayload, OwnershipClaimPayload, OwnedHint,
+    PeerHint, PingPayload, PongPayload, ProofDataPayload, SnapshotDataPayload,
+    SnapshotRequestPayload,
 };
 use krapition_region::Bounds;
 use std::collections::{HashMap, HashSet};
@@ -142,6 +143,19 @@ pub struct SiteConfig {
     pub remote_ghost_every: u32,
 }
 
+/// One chunk's delivery snapshot inputs: (chunk, bounds, epoch, seq, time,
+/// state_hash, history_hash, projected entities).
+type DeliveryChunk = (
+    ChunkId,
+    Bounds,
+    u64,
+    u64,
+    f64,
+    [u8; 32],
+    [u8; 32],
+    Vec<krapition_protocol::GhostEntity>,
+);
+
 pub struct Node {
     id: NodeId,
     advertise_addr: String,
@@ -186,6 +200,10 @@ pub struct Node {
     /// [`SNAPSHOT_EVERY_N`] applied events by [`Node::step_chunk_until`];
     /// served to lagging standbys that outran the compacted log.
     snap_cache: Mutex<HashMap<ChunkId, Snapshot>>,
+    /// Replay proof base per active chunk: state at `chunk.log_base()`
+    /// (verifiable delivery, docs/verifiable-delivery.md). Updated with the
+    /// previous periodic snapshot whenever the log is compacted.
+    proof_bases: Mutex<HashMap<ChunkId, Snapshot>>,
     /// Gossiped ownership facts (uri-routing-v0.2 §5-1): highest epoch seen
     /// per chunk, minus chunks I manage myself (my roles win).
     ownership: Mutex<HashMap<ChunkId, (NodeId, u64)>>,
@@ -323,6 +341,7 @@ impl Node {
             ghost_baseline: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
             snap_cache: Mutex::new(HashMap::new()),
+            proof_bases: Mutex::new(HashMap::new()),
             ownership: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; MsgType::COUNT]),
             msg_recv: Mutex::new([0; MsgType::COUNT]),
@@ -458,10 +477,12 @@ impl Node {
     // ---- chunk roles ----
 
     pub async fn add_active_chunk(&self, chunk_id: ChunkId, chunk: Chunk, epoch: u64) {
+        let base = chunk.snapshot();
         self.roles
             .lock()
             .await
             .insert(chunk_id, Role::Active { chunk, epoch });
+        self.proof_bases.lock().await.insert(chunk_id, base);
     }
 
     pub async fn add_standby_chunk(
@@ -481,6 +502,9 @@ impl Node {
                 expected_seq: expected,
             },
         );
+        // Standbys answer commitments, not replay proofs (proof_bases are
+        // maintained for the Active writer's event log).
+        self.proof_bases.lock().await.remove(&chunk_id);
     }
 
     pub async fn is_active(&self, chunk_id: ChunkId) -> bool {
@@ -526,7 +550,12 @@ impl Node {
                         && chunk.seq().saturating_sub(cached_seq) >= SNAPSHOT_EVERY_N
                     {
                         let s = chunk.snapshot();
-                        chunk.compact_log(COMPACT_KEEP_N);
+                        // Keep the log from the previous periodic snapshot
+                        // (the new proof base) so replays stay contiguous
+                        // (verifiable delivery); normally this is exactly
+                        // COMPACT_KEEP_N entries.
+                        let keep = chunk.seq().saturating_sub(cached_seq) as usize;
+                        chunk.compact_log(keep);
                         Some(s)
                     } else {
                         None
@@ -538,7 +567,12 @@ impl Node {
             }
         };
         if let Some(s) = snap {
-            self.snap_cache.lock().await.insert(chunk_id, s);
+            let prev = self.snap_cache.lock().await.insert(chunk_id, s);
+            if let Some(prev) = prev {
+                // The previous periodic snapshot becomes the base of the
+                // retained log window (compact_log above kept its tail).
+                self.proof_bases.lock().await.insert(chunk_id, prev);
+            }
         }
         self.add_chunk_work(chunk_id, t0);
         result
@@ -708,7 +742,8 @@ impl Node {
                 )
                 .await?;
                 self.sent.lock().await.insert((chunk_id, peer), seq);
-                self.snap_cache.lock().await.insert(chunk_id, *snapshot);
+                self.snap_cache.lock().await.insert(chunk_id, (*snapshot).clone());
+                self.proof_bases.lock().await.insert(chunk_id, *snapshot);
                 Ok(seq)
             }
             Flush::Empty => self
@@ -853,19 +888,28 @@ impl Node {
                 "chunk {new_id} already exists"
             )));
         }
-        let (new_chunk, cut_bonds, remaining, epoch) = match roles.get_mut(&chunk_id) {
+        let (new_chunk, cut_bonds, remaining, epoch, parent_snap) = match roles.get_mut(&chunk_id) {
             Some(Role::Active { chunk, epoch }) => {
                 let (world, cut) = chunk.world_mut().split_by_plane(axis, coord);
                 let remaining = chunk.world().alive_count();
                 let new_chunk = Chunk::new_split(chunk, world);
-                (new_chunk, cut, remaining, *epoch)
+                let parent_snap = chunk.snapshot();
+                (new_chunk, cut, remaining, *epoch, parent_snap)
             }
             Some(_) => return Err(NodeError::NotActive(chunk_id)),
             None => return Err(NodeError::NoRole(chunk_id)),
         };
         let moved = new_chunk.world().alive_count();
+        let child_snap = new_chunk.snapshot();
         roles.insert(new_id, Role::Active { chunk: new_chunk, epoch });
         drop(roles);
+        {
+            // Structural split is not an applied event: reset proof bases
+            // (clients anchor the new chunks' chains here).
+            let mut pb = self.proof_bases.lock().await;
+            pb.insert(chunk_id, parent_snap);
+            pb.insert(new_id, child_snap);
+        }
 
         let mut b = self.bounds.lock().await;
         let mut lo = old_bounds;
@@ -921,14 +965,21 @@ impl Node {
             }
             None => return Err(NodeError::NoRole(absorb)),
         };
-        let entities = match roles.get_mut(&keep) {
+        let (entities, keep_snap) = match roles.get_mut(&keep) {
             Some(Role::Active { chunk, .. }) => {
                 chunk.world_mut().absorb(absorb_chunk.world());
-                chunk.world().alive_count()
+                let n = chunk.world().alive_count();
+                (n, chunk.snapshot())
             }
             _ => unreachable!("checked Active above"),
         };
         drop(roles);
+        {
+            // Structural merge resets the keep chunk's proof anchor.
+            let mut pb = self.proof_bases.lock().await;
+            pb.insert(keep, keep_snap);
+            pb.remove(&absorb);
+        }
 
         let bounds = Bounds {
             min: [
@@ -1613,6 +1664,82 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Current commitment of any chunk replica this node holds (Active,
+    /// Standby or Frozen). Used for cross-node verification: independent
+    /// nodes serving the same `(chunk, seq)` must report the same hashes.
+    pub async fn chunk_commit(&self, chunk_id: ChunkId) -> Option<ChunkCommitPayload> {
+        let roles = self.roles.lock().await;
+        match roles.get(&chunk_id) {
+            Some(Role::Active { chunk, epoch })
+            | Some(Role::Standby { chunk, epoch, .. }) => Some(ChunkCommitPayload {
+                chunk: chunk_id,
+                epoch: *epoch,
+                seq: chunk.seq(),
+                time: chunk.time(),
+                state_hash: chunk.state_hash(),
+                history_hash: chunk.history_hash(),
+            }),
+            Some(Role::Frozen { snapshot, epoch }) => Some(ChunkCommitPayload {
+                chunk: chunk_id,
+                epoch: *epoch,
+                seq: snapshot.seq,
+                time: snapshot.time,
+                state_hash: krapition_physics::state_hash(
+                    &snapshot.world,
+                    snapshot.time,
+                    snapshot.seq,
+                    snapshot.gravity,
+                ),
+                history_hash: snapshot.history_hash,
+            }),
+            None => None,
+        }
+    }
+
+    /// Replay proof window for an Active chunk: base snapshot + retained
+    /// applied events + tip commitments. Falls back to a checkpoint-only
+    /// proof (base == current snapshot, empty events) when no aligned base
+    /// exists (e.g. just after failover or a structural split/merge).
+    pub async fn chunk_proof(&self, chunk_id: ChunkId) -> Option<ProofDataPayload> {
+        let roles = self.roles.lock().await;
+        let (chunk, epoch) = match roles.get(&chunk_id) {
+            Some(Role::Active { chunk, epoch }) => (chunk, *epoch),
+            _ => return None,
+        };
+        let stored = self.proof_bases.lock().await.get(&chunk_id).cloned();
+        let (base, events) = match stored {
+            Some(base) if base.seq <= chunk.seq() => {
+                let events: Vec<AppliedEvent> = chunk
+                    .log()
+                    .iter()
+                    .filter(|e| e.seq > base.seq)
+                    .cloned()
+                    .collect();
+                let contiguous = events.len() as u64 == chunk.seq() - base.seq
+                    && events
+                        .iter()
+                        .enumerate()
+                        .all(|(i, e)| e.seq == base.seq + 1 + i as u64);
+                if contiguous {
+                    (base, events)
+                } else {
+                    (chunk.snapshot(), Vec::new())
+                }
+            }
+            _ => (chunk.snapshot(), Vec::new()),
+        };
+        Some(ProofDataPayload {
+            chunk: chunk_id,
+            epoch,
+            base: Box::new(base),
+            events,
+            tip_time: chunk.time(),
+            tip_seq: chunk.seq(),
+            tip_state_hash: chunk.state_hash(),
+            tip_history_hash: chunk.history_hash(),
+        })
+    }
+
     /// 接続中のクライアントへ、所有 Active チャンクのスナップショットを
     /// 距離帯（near/mid/far）に応じた間引きで配信する。
     ///
@@ -1621,23 +1748,27 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
     /// で決まる。戻り値はこの呼び出しで送信したバッチ数。
     pub async fn deliver_client_snapshots(&self, round: u64) -> usize {
         // ラウンド内はチャンク内容を固定し、クライアントごとに再利用する
-        let chunks: Vec<(
-            ChunkId,
-            Bounds,
-            f64,
-            Vec<krapition_protocol::GhostEntity>,
-        )> = {
+        let chunks: Vec<DeliveryChunk> = {
             let roles = self.roles.lock().await;
             let bounds = self.bounds.lock().await;
             let mut out = Vec::new();
             for (&chunk_id, role) in roles.iter() {
-                if let Role::Active { chunk, .. } = role {
+                if let Role::Active { chunk, epoch } = role {
                     let Some(b) = bounds.get(&chunk_id).copied() else {
                         continue;
                     };
                     let time = chunk.time();
                     let entities = crate::delivery::snapshot_entities(chunk.world(), time);
-                    out.push((chunk_id, b, time, entities));
+                    out.push((
+                        chunk_id,
+                        b,
+                        *epoch,
+                        chunk.seq(),
+                        time,
+                        chunk.state_hash(),
+                        chunk.history_hash(),
+                        entities,
+                    ));
                 }
             }
             out.sort_by_key(|x| x.0);
@@ -1660,7 +1791,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             .rounds += 1;
         let mut sent = 0usize;
         for (client, pos) in clients {
-            for (chunk_id, bounds, time, entities) in &chunks {
+            for (chunk_id, bounds, epoch, seq, time, state_hash, history_hash, entities) in &chunks {
                 let tier = crate::delivery::tier_for_distance(
                     crate::delivery::distance_to_bounds(pos, bounds),
                 );
@@ -1671,13 +1802,19 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                         .skipped[tier.index()] += 1;
                     continue;
                 }
-                let payload = ClientSnapshotPayload {
+                let mut payload = ClientSnapshotPayload {
                     chunk: *chunk_id,
                     round,
                     tier: tier as u8,
+                    epoch: *epoch,
+                    seq: *seq,
                     time: *time,
+                    state_hash: *state_hash,
+                    history_hash: *history_hash,
+                    commit: [0u8; 32],
                     entities: entities.clone(),
                 };
+                payload.commit = payload.recompute_commit();
                 let msg = Message::ClientSnapshot {
                     source: self.id.0,
                     payload,
@@ -1864,6 +2001,42 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             }
             Message::ClientSnapshot { .. } => {
                 // Node → client direction only; ignore if a peer sends it here.
+            }
+            Message::CommitRequest { source, payload } => {
+                if let Some(commit) = self.chunk_commit(payload.chunk).await {
+                    let _ = self
+                        .send_to(
+                            NodeId(source),
+                            0,
+                            0,
+                            &Message::ChunkCommit {
+                                source: self.id.0,
+                                payload: commit,
+                            },
+                        )
+                        .await;
+                }
+            }
+            Message::ChunkCommit { .. } => {
+                // Node → client direction only.
+            }
+            Message::ProofRequest { source, payload } => {
+                if let Some(proof) = self.chunk_proof(payload.chunk).await {
+                    let _ = self
+                        .send_to(
+                            NodeId(source),
+                            0,
+                            0,
+                            &Message::ProofData {
+                                source: self.id.0,
+                                payload: Box::new(proof),
+                            },
+                        )
+                        .await;
+                }
+            }
+            Message::ProofData { .. } => {
+                // Node → client direction only.
             }
         }
     }
@@ -2909,6 +3082,289 @@ mod tests {
         a.shutdown().await;
     }
 
+    /// Trustless delivery (docs/verifiable-delivery.md): every
+    /// `ClientSnapshot` carries a recomputable content commit plus chunk
+    /// state/history hashes, and a `CommitRequest` returns the same hashes
+    /// from the serving node. Tampering with any entity breaks the commit.
+    #[tokio::test]
+    async fn client_snapshot_is_verifiable_and_matches_chunk_commit() {
+        use crate::verification::verify_client_snapshot;
+        use krapition_protocol::{CommitRequestPayload, ViewpointPayload};
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let bounds = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 10.0],
+        };
+        let mut active = Chunk::new(world_with_xs(&[1.0, 5.0, 9.0]), [0.0; 3]);
+        active.push_event(Event {
+            time: 0.1,
+            id: krapition_physics::EventId(42),
+            kind: krapition_physics::EventKind::Force {
+                entity: krapition_ecs::EntityId(1),
+                impulse: [0.5, 0.0, 0.0],
+            },
+        })
+        .unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        a.set_bounds(1, bounds).await;
+        a.step_chunk_until(1, 0.5).await.unwrap();
+        assert_eq!(a.chunk_seq(1).await, Some(1));
+
+        let client = NodeId([0x81; 32]);
+        let mut stream = tokio::net::TcpStream::connect(a.addr()).await.unwrap();
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::Viewpoint {
+                source: client.0,
+                payload: ViewpointPayload { position: [5.0, 5.0, 5.0] },
+            },
+        )
+        .await
+        .unwrap();
+        wait_for(
+            || async { a.viewpoints().await.iter().any(|(id, _)| *id == client) },
+            3000,
+            "viewpoint registered",
+        )
+        .await;
+        assert_eq!(a.deliver_client_snapshots(0).await, 1);
+
+        let snap = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let m = crate::transport::read_message(&mut stream).await.unwrap();
+                if let Message::ClientSnapshot { payload, .. } = m {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        verify_client_snapshot(&snap).expect("snapshot commit verifies");
+        assert_eq!(snap.chunk, 1);
+        assert_eq!(snap.epoch, 1);
+        assert_eq!(snap.seq, 1);
+        let commit = a.chunk_commit(1).await.unwrap();
+        assert_eq!(snap.state_hash, commit.state_hash);
+        assert_eq!(snap.history_hash, commit.history_hash);
+        assert_eq!(snap.seq, commit.seq);
+        assert_eq!(snap.time, commit.time);
+        assert_eq!(snap.epoch, commit.epoch);
+
+        // Tampering with an entity breaks the commit.
+        let mut bad = snap.clone();
+        bad.entities[0].position[0] += 0.5;
+        assert!(verify_client_snapshot(&bad).is_err());
+
+        // CommitRequest returns the node's current commitment.
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::CommitRequest {
+                source: client.0,
+                payload: CommitRequestPayload { chunk: 1 },
+            },
+        )
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let m = crate::transport::read_message(&mut stream).await.unwrap();
+                if let Message::ChunkCommit { payload, .. } = m {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, commit);
+        a.shutdown().await;
+    }
+
+    /// No central server: an independent replica (standby) reports the same
+    /// state/history commitment as the active owner; a forged report at the
+    /// same seq is flagged as divergence (equivocation evidence).
+    #[tokio::test]
+    async fn independent_replicas_agree_and_divergence_is_detected() {
+        use crate::verification::{
+            Agreement, NodeCommitment, check_commitments,
+        };
+        use krapition_protocol::CommitRequestPayload;
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async {
+                a.alive_peers().await.contains(&b.my_id())
+                    && b.alive_peers().await.contains(&a.my_id())
+            },
+            3000,
+            "mesh",
+        )
+        .await;
+
+        let mut active = Chunk::new(world_with_xs(&[1.0, 5.0]), [0.0; 3]);
+        active.push_event(Event {
+            time: 0.2,
+            id: krapition_physics::EventId(1),
+            kind: krapition_physics::EventKind::Force {
+                entity: krapition_ecs::EntityId(1),
+                impulse: [1.0, 0.0, 0.0],
+            },
+        })
+        .unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        b.add_standby_chunk(
+            1,
+            Chunk::new(world_with_xs(&[1.0, 5.0]), [0.0; 3]),
+            1,
+            a.my_id(),
+        )
+        .await;
+        a.flush_chunk_to(1, b.my_id()).await.unwrap();
+        wait_for(
+            || async { b.chunk_seq(1).await == Some(1) },
+            3000,
+            "standby synced",
+        )
+        .await;
+
+        let ca = a.chunk_commit(1).await.unwrap();
+        let cb = b.chunk_commit(1).await.unwrap();
+        assert_eq!(ca.seq, cb.seq);
+        assert_eq!(ca.state_hash, cb.state_hash);
+        assert_eq!(ca.history_hash, cb.history_hash);
+
+        // Query both independent servers over TCP (any server can answer).
+        let client = NodeId([0x82; 32]);
+        let mut streams = [
+            (a.my_id(), tokio::net::TcpStream::connect(a.addr()).await.unwrap()),
+            (b.my_id(), tokio::net::TcpStream::connect(b.addr()).await.unwrap()),
+        ];
+        let mut reports = Vec::new();
+        for (node, stream) in streams.iter_mut() {
+            crate::transport::write_message(
+                stream,
+                client.0,
+                0,
+                0,
+                &Message::CommitRequest {
+                    source: client.0,
+                    payload: CommitRequestPayload { chunk: 1 },
+                },
+            )
+            .await
+            .unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let m = crate::transport::read_message(stream).await.unwrap();
+                    if let Message::ChunkCommit { payload, .. } = m {
+                        return payload;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            reports.push(NodeCommitment {
+                node: *node,
+                commit: got,
+            });
+        }
+        assert!(matches!(
+            check_commitments(&reports, 1),
+            Agreement::Agreed { seq: 1, .. }
+        ));
+
+        // A lying replica claiming a different state at the same seq is
+        // caught as divergence (two groups of evidence).
+        let mut forged = reports.clone();
+        forged[1].commit.state_hash[0] ^= 0xFF;
+        match check_commitments(&forged, 1) {
+            Agreement::Diverged { seq, groups, .. } => {
+                assert_eq!(seq, 1);
+                assert_eq!(groups.len(), 2);
+            }
+            other => panic!("expected Diverged, got {other:?}"),
+        }
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Replay proof over the network: base snapshot + applied events replay
+    /// deterministically to the advertised tip hashes; tampering is rejected.
+    /// Also covers the compaction rollover where the previous periodic
+    /// snapshot becomes the proof base.
+    #[tokio::test]
+    async fn proof_replays_to_tip_across_compaction() {
+        use crate::verification::verify_proof;
+        use krapition_protocol::ProofRequestPayload;
+
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let mut active = Chunk::new(world_with_xs(&[1.0]), [0.0; 3]);
+        for i in 1..=2100u64 {
+            active
+                .push_event(Event {
+                    time: i as f64 * 0.001,
+                    id: krapition_physics::EventId(i),
+                    kind: krapition_physics::EventKind::Nop,
+                })
+                .unwrap();
+        }
+        a.add_active_chunk(3, active, 1).await;
+        // Slice the stepping so period snapshots fire at seq 1000 and 2000.
+        for step in 1..=5u64 {
+            a.step_chunk_until(3, step as f64 * 0.5).await.unwrap();
+        }
+        assert_eq!(a.chunk_seq(3).await, Some(2100));
+
+        let local = a.chunk_proof(3).await.unwrap();
+        assert_eq!(local.base.seq, 1000, "previous periodic snapshot is the base");
+        assert_eq!(local.events.len(), 1100);
+        assert_eq!(local.tip_seq, 2100);
+        verify_proof(&local).expect("replay matches tip hashes");
+        let mut tampered = local.clone();
+        tampered.events[5].time += 0.25;
+        assert!(verify_proof(&tampered).is_err());
+        let mut wrong_tip = local.clone();
+        wrong_tip.tip_state_hash[0] ^= 1;
+        assert!(verify_proof(&wrong_tip).is_err());
+
+        // Same proof over the wire via ProofRequest / ProofData.
+        let client = NodeId([0x83; 32]);
+        let mut stream = tokio::net::TcpStream::connect(a.addr()).await.unwrap();
+        crate::transport::write_message(
+            &mut stream,
+            client.0,
+            0,
+            0,
+            &Message::ProofRequest {
+                source: client.0,
+                payload: ProofRequestPayload { chunk: 3 },
+            },
+        )
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let m = crate::transport::read_message(&mut stream).await.unwrap();
+                if let Message::ProofData { payload, .. } = m {
+                    return *payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.tip_seq, 2100);
+        verify_proof(&got).expect("wire proof verifies");
+        a.shutdown().await;
+    }
+
     #[tokio::test]
     async fn migration_clears_sender_work_accounting() {
         let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
@@ -3484,9 +3940,23 @@ mod tests {
         )
         .await;
         wait_for(
-            || async { o1.site_of(t1.my_id()).await.as_deref() == Some("tokyo") },
+            || async {
+                o1.site_of(t1.my_id()).await.as_deref() == Some("tokyo")
+                    && t1.site_of(o1.my_id()).await.as_deref() == Some("osaka")
+                    && t1.site_of(o2.my_id()).await.as_deref() == Some("osaka")
+            },
             8000,
             "sites known",
+        )
+        .await;
+
+        wait_for(
+            || async {
+                let alive = t1.alive_peers().await;
+                alive.contains(&o1.my_id()) && alive.contains(&o2.my_id())
+            },
+            8000,
+            "t1 sees both osaka peers alive",
         )
         .await;
 

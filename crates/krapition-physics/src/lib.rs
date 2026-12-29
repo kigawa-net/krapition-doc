@@ -7,12 +7,14 @@
 
 pub mod chunk;
 pub mod collision;
+pub mod commit;
 pub mod event;
 pub mod queue;
 
 pub use krapition_ecs;
 
 pub use chunk::{AppliedEvent, Chunk, Snapshot};
+pub use commit::{ReplayError, replay_applied, state_hash, verify_replay};
 pub use collision::{Contact, detect_collisions, resolve_contacts};
 pub use event::{Event, EventId, EventKind, hash_event_id};
 pub use queue::{EventQueue, TIME_QUANTUM, quantize_time};

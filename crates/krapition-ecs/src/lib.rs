@@ -343,6 +343,85 @@ impl World {
         &self.alive
     }
 
+    /// Deterministic canonical bytes of the physical world state, used by
+    /// `krapition-physics` state commitments (verifiable delivery).
+    ///
+    /// Alive entities are sorted by `EntityId` (slot order never affects
+    /// the digest), dead slots are omitted, and static boxes / bonds are
+    /// sorted too. Floating-point values are encoded by their bit patterns
+    /// so two replicas of the same simulation hash identically.
+    pub fn write_canonical(&self, out: &mut Vec<u8>) {
+        fn put_f64(out: &mut Vec<u8>, v: f64) {
+            out.extend_from_slice(&v.to_bits().to_be_bytes());
+        }
+        fn put_f32(out: &mut Vec<u8>, v: f32) {
+            out.extend_from_slice(&v.to_bits().to_be_bytes());
+        }
+        let mut slots: Vec<usize> = (0..self.ids.len())
+            .filter(|&s| self.alive[s])
+            .collect();
+        slots.sort_by_key(|&s| self.ids[s].0);
+        out.extend_from_slice(&(slots.len() as u64).to_be_bytes());
+        for s in slots {
+            out.extend_from_slice(&self.ids[s].0.to_be_bytes());
+            for v in self.pos[s] {
+                put_f64(out, v);
+            }
+            for v in self.rot[s] {
+                put_f32(out, v);
+            }
+            for v in self.vel[s] {
+                put_f32(out, v);
+            }
+            for v in self.ang[s] {
+                put_f32(out, v);
+            }
+            put_f32(out, self.inv_mass[s]);
+            put_f32(out, self.restitution[s]);
+            put_f32(out, self.radius[s]);
+        }
+        let mut boxes: Vec<Vec<u8>> = self
+            .static_boxes
+            .iter()
+            .map(|b| {
+                let mut v = Vec::with_capacity(56);
+                for x in b.min {
+                    put_f64(&mut v, x);
+                }
+                for x in b.max {
+                    put_f64(&mut v, x);
+                }
+                put_f32(&mut v, b.restitution);
+                put_f32(&mut v, b.friction);
+                v
+            })
+            .collect();
+        boxes.sort();
+        out.extend_from_slice(&(boxes.len() as u64).to_be_bytes());
+        for b in boxes {
+            out.extend_from_slice(&b);
+        }
+        let mut bonds: Vec<[u8; 40]> = self
+            .bonds
+            .iter()
+            .map(|b| {
+                let mut v = [0u8; 40];
+                v[0..16].copy_from_slice(&b.a.0.to_be_bytes());
+                v[16..32].copy_from_slice(&b.b.0.to_be_bytes());
+                v[32..36].copy_from_slice(&b.rest.to_bits().to_be_bytes());
+                v[36..40].copy_from_slice(&b.limit.to_bits().to_be_bytes());
+                v
+            })
+            .collect();
+        bonds.sort();
+        out.extend_from_slice(&(bonds.len() as u64).to_be_bytes());
+        for b in bonds {
+            out.extend_from_slice(&b);
+        }
+        put_f64(out, self.bond_dt);
+        out.extend_from_slice(&(self.bond_breaks as u64).to_be_bytes());
+    }
+
     pub fn inv_mass_at(&self, slot: usize) -> f32 {
         self.inv_mass[slot]
     }
@@ -930,7 +1009,7 @@ mod tests {
         assert_eq!(child.col_radius()[s3], 0.5);
         assert_eq!(child.col_restitution()[s3], 0.5);
         // 元側は残った側だけ
-        assert_eq!(w.slot_of(EntityId(1)).is_some(), true);
+        assert!(w.slot_of(EntityId(1)).is_some());
         assert_eq!(w.slot_of(EntityId(3)), None);
     }
 
@@ -1063,6 +1142,44 @@ mod bond_tests {
         }
         assert_eq!(w.bond_count(), 1);
         assert_eq!(w.bond_breaks(), 0);
+    }
+
+    #[test]
+    fn canonical_bytes_ignore_slot_order_and_dead_slots() {
+        let mut a = World::new();
+        let mut b = World::new();
+        let mk = |id: EntityId, x: f64| (id, x);
+        for (id, x) in [mk(EntityId(1), 1.0), mk(EntityId(2), 2.0)] {
+            a.spawn(
+                id,
+                Transform { position: [x, 0.0, 0.0], rotation: [0.0; 4] },
+                Velocity { linear: [0.0; 3], angular: [0.0; 3] },
+                RigidBody { inverse_mass: 1.0, friction: 0.0, restitution: 0.0 },
+                0.5,
+            )
+            .unwrap();
+        }
+        // Spawn in reverse, plus a dead entity that must be ignored.
+        for (id, x) in [mk(EntityId(9), 9.0), mk(EntityId(2), 2.0), mk(EntityId(1), 1.0)] {
+            b.spawn(
+                id,
+                Transform { position: [x, 0.0, 0.0], rotation: [0.0; 4] },
+                Velocity { linear: [0.0; 3], angular: [0.0; 3] },
+                RigidBody { inverse_mass: 1.0, friction: 0.0, restitution: 0.0 },
+                0.5,
+            )
+            .unwrap();
+        }
+        b.despawn(EntityId(9));
+        let (mut ca, mut cb) = (Vec::new(), Vec::new());
+        a.write_canonical(&mut ca);
+        b.write_canonical(&mut cb);
+        assert_eq!(ca, cb);
+        // Any physical change changes the bytes.
+        a.set_pos(EntityId(2), [2.5, 0.0, 0.0]);
+        let mut ca2 = Vec::new();
+        a.write_canonical(&mut ca2);
+        assert_ne!(ca2, ca);
     }
 
     /// 支えられた球の速度が重力で蓄積しない（PBD 速度補正の検証）。

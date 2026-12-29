@@ -1,6 +1,7 @@
 //! Message types and postcard payloads.
 
 use krapition_physics::{AppliedEvent, Snapshot};
+use sha2::{Digest, Sha256};
 
 /// Chunk identifier (v0.2 §4 unit of ownership).
 pub type ChunkId = u64;
@@ -26,6 +27,16 @@ pub enum MsgType {
     /// Node → client: full-state entity snapshot of one owned chunk,
     /// thinned by the distance tier from the client's viewpoint.
     ClientSnapshot = 15,
+    /// Client → node: ask for the chunk state/history commitment this node
+    /// currently serves (verifiable delivery). Any replica may answer.
+    CommitRequest = 16,
+    /// Node → client: current chunk commitment (state + history hashes).
+    ChunkCommit = 17,
+    /// Client → node: ask for a replayable proof window (base snapshot +
+    /// retained applied events + tip commitments).
+    ProofRequest = 18,
+    /// Node → client: proof window for deterministic replay verification.
+    ProofData = 19,
 }
 
 impl MsgType {
@@ -33,7 +44,7 @@ impl MsgType {
     /// (`Node::message_stats`, demo labels) are sized by this; adding a
     /// variant without bumping `COUNT` fails `msgtype_count_matches`
     /// instead of panicking at runtime on an out-of-bounds index.
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 20;
 
     /// Discriminant as a counter-array index (0 is unused).
     pub fn index(self) -> usize {
@@ -57,6 +68,10 @@ impl MsgType {
             13 => Some(MsgType::Pong),
             14 => Some(MsgType::Viewpoint),
             15 => Some(MsgType::ClientSnapshot),
+            16 => Some(MsgType::CommitRequest),
+            17 => Some(MsgType::ChunkCommit),
+            18 => Some(MsgType::ProofRequest),
+            19 => Some(MsgType::ProofData),
             _ => None,
         }
     }
@@ -194,9 +209,128 @@ pub struct ClientSnapshotPayload {
     pub round: u64,
     /// 0 = near (≤30m), 1 = mid (30–100m), 2 = far (>100m).
     pub tier: u8,
+    /// Ownership epoch of the serving chunk.
+    pub epoch: u64,
+    /// Applied-event log position of the chunk at `time`.
+    pub seq: u64,
     pub time: f64,
+    /// Full chunk state commitment (`krapition_physics::Chunk::state_hash`).
+    pub state_hash: [u8; 32],
+    /// Applied-event history chain commitment
+    /// (`krapition_physics::Chunk::history_hash`).
+    pub history_hash: [u8; 32],
+    /// SHA-256 over every field of this payload except `commit` itself.
+    /// Clients recompute it (`recompute_commit`) and reject a mismatch.
+    pub commit: [u8; 32],
     /// Sorted by entity id (same projection as boundary ghosts).
     pub entities: Vec<GhostEntity>,
+}
+
+pub const CLIENT_SNAPSHOT_COMMIT_DOMAIN: &[u8] = b"krapition-client-snapshot-v1";
+
+/// Canonical content commitment for a [`ClientSnapshotPayload`]. Any party
+/// holding the payload can recompute it; a single modified field or entity
+/// changes the digest.
+#[allow(clippy::too_many_arguments)]
+pub fn client_snapshot_commit(
+    chunk: ChunkId,
+    round: u64,
+    tier: u8,
+    epoch: u64,
+    seq: u64,
+    time: f64,
+    state_hash: &[u8; 32],
+    history_hash: &[u8; 32],
+    entities: &[GhostEntity],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CLIENT_SNAPSHOT_COMMIT_DOMAIN);
+    h.update(chunk.to_be_bytes());
+    h.update(round.to_be_bytes());
+    h.update([tier]);
+    h.update(epoch.to_be_bytes());
+    h.update(seq.to_be_bytes());
+    h.update(time.to_bits().to_be_bytes());
+    h.update(state_hash);
+    h.update(history_hash);
+    h.update((entities.len() as u64).to_be_bytes());
+    for e in entities {
+        h.update(e.id.0.to_be_bytes());
+        for v in e.position {
+            h.update(v.to_bits().to_be_bytes());
+        }
+        for v in e.velocity {
+            h.update(v.to_bits().to_be_bytes());
+        }
+        h.update(e.radius.to_bits().to_be_bytes());
+        h.update(e.inverse_mass.to_bits().to_be_bytes());
+        h.update(e.restitution.to_bits().to_be_bytes());
+        h.update(e.time.to_bits().to_be_bytes());
+    }
+    h.finalize().into()
+}
+
+impl ClientSnapshotPayload {
+    pub fn recompute_commit(&self) -> [u8; 32] {
+        client_snapshot_commit(
+            self.chunk,
+            self.round,
+            self.tier,
+            self.epoch,
+            self.seq,
+            self.time,
+            &self.state_hash,
+            &self.history_hash,
+            &self.entities,
+        )
+    }
+
+    pub fn verify_commit(&self) -> bool {
+        self.commit == self.recompute_commit()
+    }
+}
+
+/// Client → node: request the current commitment of `chunk`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommitRequestPayload {
+    pub chunk: ChunkId,
+}
+
+/// Node → client: commitment of a chunk replica (Active, Standby or Frozen).
+/// Two independent nodes serving the same `(chunk, seq)` must report the
+/// same `state_hash` and `history_hash`; otherwise one can be proven to lie
+/// (equivocation evidence, `krapition_cluster::verification`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChunkCommitPayload {
+    pub chunk: ChunkId,
+    pub epoch: u64,
+    pub seq: u64,
+    pub time: f64,
+    pub state_hash: [u8; 32],
+    pub history_hash: [u8; 32],
+}
+
+/// Client → node: request a replay proof window for `chunk`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProofRequestPayload {
+    pub chunk: ChunkId,
+}
+
+/// Node → client: a replayable window. Restoring `base`, applying `events`
+/// in order and advancing to `tip_time` must reproduce `tip_seq`,
+/// `tip_state_hash` and `tip_history_hash` (see
+/// `krapition_physics::verify_replay`). An empty `events` with
+/// `base.seq == tip_seq` is a valid checkpoint-only proof.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProofDataPayload {
+    pub chunk: ChunkId,
+    pub epoch: u64,
+    pub base: Box<Snapshot>,
+    pub events: Vec<AppliedEvent>,
+    pub tip_time: f64,
+    pub tip_seq: u64,
+    pub tip_state_hash: [u8; 32],
+    pub tip_history_hash: [u8; 32],
 }
 
 /// Full entity state crossing a chunk border (v0.2 §5.2 migration).
@@ -291,6 +425,22 @@ pub enum Message {
         source: [u8; 32],
         payload: ClientSnapshotPayload,
     },
+    CommitRequest {
+        source: [u8; 32],
+        payload: CommitRequestPayload,
+    },
+    ChunkCommit {
+        source: [u8; 32],
+        payload: ChunkCommitPayload,
+    },
+    ProofRequest {
+        source: [u8; 32],
+        payload: ProofRequestPayload,
+    },
+    ProofData {
+        source: [u8; 32],
+        payload: Box<ProofDataPayload>,
+    },
 }
 
 impl Message {
@@ -311,6 +461,10 @@ impl Message {
             Message::Pong { .. } => MsgType::Pong,
             Message::Viewpoint { .. } => MsgType::Viewpoint,
             Message::ClientSnapshot { .. } => MsgType::ClientSnapshot,
+            Message::CommitRequest { .. } => MsgType::CommitRequest,
+            Message::ChunkCommit { .. } => MsgType::ChunkCommit,
+            Message::ProofRequest { .. } => MsgType::ProofRequest,
+            Message::ProofData { .. } => MsgType::ProofData,
         }
     }
 
@@ -330,7 +484,11 @@ impl Message {
             | Message::Ping { source, .. }
             | Message::Pong { source, .. }
             | Message::Viewpoint { source, .. }
-            | Message::ClientSnapshot { source, .. } => *source,
+            | Message::ClientSnapshot { source, .. }
+            | Message::CommitRequest { source, .. }
+            | Message::ChunkCommit { source, .. }
+            | Message::ProofRequest { source, .. }
+            | Message::ProofData { source, .. } => *source,
         }
     }
 }
@@ -359,6 +517,10 @@ mod tests {
             Pong,
             Viewpoint,
             ClientSnapshot,
+            CommitRequest,
+            ChunkCommit,
+            ProofRequest,
+            ProofData,
         ];
         // Discriminants are exactly 1..COUNT (0 unused): any new variant
         // must bump COUNT, or this fails loudly at test time.

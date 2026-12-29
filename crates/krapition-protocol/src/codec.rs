@@ -55,6 +55,10 @@ pub fn encode_frame(
         Message::Pong { payload, .. } => postcard::to_allocvec(payload),
         Message::Viewpoint { payload, .. } => postcard::to_allocvec(payload),
         Message::ClientSnapshot { payload, .. } => postcard::to_allocvec(payload),
+        Message::CommitRequest { payload, .. } => postcard::to_allocvec(payload),
+        Message::ChunkCommit { payload, .. } => postcard::to_allocvec(payload),
+        Message::ProofRequest { payload, .. } => postcard::to_allocvec(payload),
+        Message::ProofData { payload, .. } => postcard::to_allocvec(payload),
     }
     .map_err(CodecError::Postcard)?;
     let header = Header {
@@ -156,6 +160,22 @@ pub fn decode_frame(raw: &[u8]) -> Result<Message, CodecError> {
             source: header.source,
             payload: de(body)?,
         },
+        MsgType::CommitRequest => Message::CommitRequest {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::ChunkCommit => Message::ChunkCommit {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::ProofRequest => Message::ProofRequest {
+            source: header.source,
+            payload: de(body)?,
+        },
+        MsgType::ProofData => Message::ProofData {
+            source: header.source,
+            payload: de(body)?,
+        },
     })
 }
 
@@ -184,6 +204,7 @@ mod tests {
                 seq: 2600,
                 world,
                 gravity: [0.0, -9.81, 0.0],
+                history_hash: [0u8; 32],
             },
         };
         let raw = postcard::to_allocvec(&payload).expect("serialize");
@@ -255,13 +276,60 @@ mod tests {
             },
             Message::ClientSnapshot {
                 source: src,
-                payload: ClientSnapshotPayload {
-                    chunk: 2,
-                    round: 5,
-                    tier: 1,
-                    time: 0.5,
-                    entities: vec![],
+                payload: {
+                    let mut p = ClientSnapshotPayload {
+                        chunk: 2,
+                        round: 5,
+                        tier: 1,
+                        epoch: 1,
+                        seq: 7,
+                        time: 0.5,
+                        state_hash: [1u8; 32],
+                        history_hash: [2u8; 32],
+                        commit: [0u8; 32],
+                        entities: vec![],
+                    };
+                    p.commit = p.recompute_commit();
+                    p
                 },
+            },
+            Message::CommitRequest {
+                source: src,
+                payload: CommitRequestPayload { chunk: 2 },
+            },
+            Message::ChunkCommit {
+                source: src,
+                payload: ChunkCommitPayload {
+                    chunk: 2,
+                    epoch: 1,
+                    seq: 7,
+                    time: 0.5,
+                    state_hash: [1u8; 32],
+                    history_hash: [2u8; 32],
+                },
+            },
+            Message::ProofRequest {
+                source: src,
+                payload: ProofRequestPayload { chunk: 2 },
+            },
+            Message::ProofData {
+                source: src,
+                payload: Box::new(ProofDataPayload {
+                    chunk: 2,
+                    epoch: 1,
+                    base: Box::new(krapition_physics::Snapshot {
+                        time: 0.0,
+                        seq: 0,
+                        world: krapition_physics::krapition_ecs::World::new(),
+                        gravity: [0.0, 0.0, 0.0],
+                        history_hash: [0u8; 32],
+                    }),
+                    events: vec![],
+                    tip_time: 0.5,
+                    tip_seq: 0,
+                    tip_state_hash: [0u8; 32],
+                    tip_history_hash: [0u8; 32],
+                }),
             },
         ];
         for m in msgs {
@@ -272,6 +340,45 @@ mod tests {
             assert_eq!(back.msg_type() as u16, m.msg_type() as u16);
             assert_eq!(back.source(), src);
         }
+    }
+
+    #[test]
+    fn client_snapshot_commit_detects_tampering() {
+        use crate::messages::{GhostEntity, client_snapshot_commit};
+        let entities = vec![GhostEntity {
+            id: krapition_physics::krapition_ecs::EntityId(1),
+            position: [1.0, 2.0, 3.0],
+            velocity: [0.0; 3],
+            radius: 0.5,
+            inverse_mass: 1.0,
+            restitution: 0.3,
+            time: 0.5,
+        }];
+        let mut p = ClientSnapshotPayload {
+            chunk: 1,
+            round: 0,
+            tier: 0,
+            epoch: 1,
+            seq: 3,
+            time: 0.5,
+            state_hash: [7u8; 32],
+            history_hash: [8u8; 32],
+            commit: [0u8; 32],
+            entities: entities.clone(),
+        };
+        p.commit = client_snapshot_commit(
+            1, 0, 0, 1, 3, 0.5, &p.state_hash, &p.history_hash, &p.entities,
+        );
+        assert!(p.verify_commit());
+        let mut bad = p.clone();
+        bad.entities[0].position[0] += 0.01;
+        assert!(!bad.verify_commit());
+        let mut bad2 = p.clone();
+        bad2.seq += 1;
+        assert!(!bad2.verify_commit());
+        let mut bad3 = p;
+        bad3.state_hash[0] ^= 1;
+        assert!(!bad3.verify_commit());
     }
 
     #[test]
