@@ -170,10 +170,31 @@ impl Node {
             let neighbors = self.neighbors.lock().await.get(&chunk_id).cloned().unwrap_or_default();
             (ghosts, time, neighbors)
         };
+        // Ghost cadence for cross-site neighbors (wide-area.md §4-3):
+        // same full set every `remote_ghost_every` rounds, staggered by
+        // chunk id so chunks do not burst together. Handoffs below are
+        // never thinned.
+        let round = {
+            let mut rounds = self
+                .sync_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let r = rounds.entry(chunk_id).or_insert(0);
+            *r = r.wrapping_add(1);
+            *r
+        };
         let mut ghosts_sent = 0;
         for nb in &neighbors {
             if nb.owner == self.my_id() {
                 continue; // local neighbor: no ghost traffic needed.
+            }
+            // Cross-site (or ungrouped): throttle to every Nth round.
+            if self.site.is_some()
+                && !self.is_local_site(nb.owner).await
+                && self.remote_ghost_every > 1
+                && !remote_ghost_due(round, chunk_id, self.remote_ghost_every)
+            {
+                continue;
             }
             // Static border: the neighbor already holds this exact set.
             let unchanged = self
@@ -483,6 +504,14 @@ impl Node {
     }
 }
 
+/// True when `round` is a ghost-send round for `chunk` on the cross-site
+/// cadence: every `every`-th round, staggered by chunk id (same phase rule
+/// as `delivery::send_due`).
+pub fn remote_ghost_due(round: u64, chunk: ChunkId, every: u32) -> bool {
+    let s = every.max(1) as u64;
+    s == 1 || round % s == chunk % s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +618,168 @@ mod tests {
         )
         .await;
         (a, b)
+    }
+
+    fn sited_cfg(site: &str, remote_ghost_every: u32) -> crate::node::SiteConfig {
+        crate::node::SiteConfig {
+            site: site.to_string(),
+            local_hb: HB,
+            local_dead: DEAD,
+            remote_hb: HB,
+            remote_dead: DEAD,
+            remote_ghost_every,
+        }
+    }
+
+    /// Like [`pair`] but with site labels and a cross-site ghost cadence.
+    async fn sited_pair(
+        a_site: &str,
+        b_site: &str,
+        remote_ghost_every: u32,
+    ) -> (std::sync::Arc<Node>, std::sync::Arc<Node>) {
+        let a = Node::start_sited("127.0.0.1:0", vec![], sited_cfg(a_site, remote_ghost_every)).await;
+        let b = Node::start_sited(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            sited_cfg(b_site, remote_ghost_every),
+        )
+        .await;
+        wait_for(
+            || async { a.alive_peers().await.contains(&b.my_id()) },
+            3000,
+            "mesh",
+        )
+        .await;
+        wait_for(
+            || async { b.alive_peers().await.contains(&a.my_id()) },
+            3000,
+            "mesh back",
+        )
+        .await;
+        // Site labels must be learned before cadence can be judged.
+        wait_for(
+            || async { a.site_of(b.my_id()).await.is_some() && b.site_of(a.my_id()).await.is_some() },
+            3000,
+            "sites known",
+        )
+        .await;
+        let mut w1 = World::new();
+        spawn(&mut w1, 1, 95.0, 10.0);
+        a.add_active_chunk(1, Chunk::new(w1, [0.0, 0.0, 0.0]), 1).await;
+        a.set_bounds(1, bounds1()).await;
+        let mut w2 = World::new();
+        spawn(&mut w2, 2, 150.0, 0.0);
+        b.add_active_chunk(2, Chunk::new(w2, [0.0, 0.0, 0.0]), 1).await;
+        b.set_bounds(2, bounds2()).await;
+        a.add_neighbor(
+            1,
+            Neighbor {
+                chunk: 2,
+                owner: b.my_id(),
+                bounds: bounds2(),
+            },
+        )
+        .await;
+        b.add_neighbor(
+            2,
+            Neighbor {
+                chunk: 1,
+                owner: a.my_id(),
+                bounds: bounds1(),
+            },
+        )
+        .await;
+        (a, b)
+    }
+
+    #[test]
+    fn remote_ghost_due_staggers_by_chunk() {
+        // every=3: chunk 1 sends on rounds 1,4,7...; chunk 2 on 2,5...
+        let due1: Vec<u64> = (1..=6).filter(|r| remote_ghost_due(*r, 1, 3)).collect();
+        let due2: Vec<u64> = (1..=6).filter(|r| remote_ghost_due(*r, 2, 3)).collect();
+        assert_eq!(due1, vec![1, 4]);
+        assert_eq!(due2, vec![2, 5]);
+        // every=1 (no grouping): always due.
+        assert!((1..=5).all(|r| remote_ghost_due(r, 9, 1)));
+    }
+
+    /// Cross-site neighbors get the full ghost set only every Nth round
+    /// (wide-area.md §4-3); same-site neighbors keep the every-round
+    /// cadence.
+    #[tokio::test]
+    async fn cross_site_ghosts_are_thinned_but_same_site_are_not() {
+        // Entity moves along y so ghosts change every round while it
+        // stays inside the bounds (only x=100 is a border).
+        let (a, _b) = sited_pair("tokyo", "osaka", 3).await;
+        a.add_active_chunk(1, Chunk::new(moving_world(), [0.0, 0.0, 0.0]), 1).await;
+        let mut sent = Vec::new();
+        for i in 1..=6u32 {
+            a.step_chunk_until(1, i as f64 * 0.25).await.unwrap();
+            let r = a.sync_round(1, 5.0).await.unwrap();
+            sent.push(r.ghosts_sent);
+        }
+        // Chunk 1, every=3 -> due on rounds 1 and 4.
+        assert_eq!(sent, vec![1, 0, 0, 1, 0, 0], "cross-site cadence");
+        a.shutdown().await;
+        _b.shutdown().await;
+
+        // Same site: every round (motion changes ghosts each round).
+        let (a, b) = sited_pair("tokyo", "tokyo", 3).await;
+        a.add_active_chunk(1, Chunk::new(moving_world(), [0.0, 0.0, 0.0]), 1).await;
+        let mut sent = Vec::new();
+        for i in 1..=3u32 {
+            a.step_chunk_until(1, i as f64 * 0.25).await.unwrap();
+            let r = a.sync_round(1, 5.0).await.unwrap();
+            sent.push(r.ghosts_sent);
+        }
+        assert_eq!(sent, vec![1, 1, 1], "same-site cadence");
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    fn moving_world() -> World {
+        let mut w = World::new();
+        w.spawn(
+            EntityId(1),
+            Transform {
+                position: [99.0, 50.0, 50.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            Velocity {
+                linear: [0.0, 2.0, 0.0],
+                angular: [0.0; 3],
+            },
+            RigidBody {
+                inverse_mass: 1.0,
+                friction: 0.0,
+                restitution: 1.0,
+            },
+            1.1,
+        )
+        .unwrap();
+        w
+    }
+
+    /// Handoffs are correctness, never thinned: an exit on a non-due ghost
+    /// round is still routed immediately.
+    #[tokio::test]
+    async fn cross_site_handoff_is_not_thinned() {
+        let (a, b) = sited_pair("tokyo", "osaka", 5).await;
+        // Round 1: due (1 % 5 == 1 % 5); entity still inside, no exit yet.
+        let r1 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r1.ghosts_sent, 1);
+        assert!(r1.handoffs.is_empty());
+
+        // Cross the border: x = 95 + 10 * 1.0 = 105.
+        a.step_chunk_until(1, 1.0).await.unwrap();
+        // Round 2 is not a ghost round, but the exit must still hand off.
+        let r2 = a.sync_round(1, 5.0).await.unwrap();
+        assert_eq!(r2.ghosts_sent, 0, "round 2 ghost must be thinned");
+        assert_eq!(r2.handoffs.len(), 1);
+        assert!(matches!(r2.handoffs[0].1, HandoffOutcome::Remote(2)));
+        assert!(b.clone_world(2).await.unwrap().slot_of(EntityId(1)).is_some());
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     #[tokio::test]

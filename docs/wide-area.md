@@ -49,12 +49,12 @@ Node::start_wide_area(listen, bootstrap)
 1. ~~**RTT 測定と HB 間隔の自動適応**~~ → **実装済み**（下記 §4-1）。
    HB 間隔の自動適応は未実装（dead timeout のみ RTT に適応）
 2. ~~**拠点グルーピング**~~ → **実装済み**（下記 §4-2）。
-   ghost の送信頻度だけは呼び出し側（`sync_round`）の制御のままで未実装
-3. **ghost の圧縮・間引き**: `docs/delivery-v0.2.md` の tier 方針は
-   「viewer への配信」が目的で、クラスタ間 ghost は全件が必要な
-   境界計算に使うため**そのままは適用できない**。クラスタ間用の
-   間引きは「境界マージン内の entity を遠い順に間引く」等の
-   別設計（精度トレードオフの明示が必要）
+   ghost の拠点別頻度は §4-3 で実装
+3. ~~**ghost の圧縮・間引き**~~ → **一部実装済み**（下記 §4-3:
+   cross-site のラウンド間引き）。**距離順の間引きとペイロード圧縮は未実装**
+   ——`docs/delivery-v0.2.md` の tier 方針は「viewer への配信」が目的で、
+   クラスタ間 ghost は全件が必要な境界計算に使うため**そのままは
+   適用できない**。距離順の間引きは精度トレードオフの設計が必要
 4. **拠点障害のフェイルドメイン**: 拠点が落ちても他の拠点が止まらない
    構成（1 拠点=複製グループ）は、所有権の拠点割当と組み合わせて設計
 
@@ -99,7 +99,33 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
 - **gossip**: site ラベルは `PeerHint` に載って伝播する。直接 heartbeat が
   来ていない peer も gossip で site を学習でき、欠落（None）は後続の gossip
   で補完するが、既存の値は上書きしない（直接観測が正）
-- **未実装**: cross-site の ghost 送信頻度（`sync_round` 呼び出し側依存）
+- **ghost 頻度**: `SiteConfig.remote_ghost_every` で拠点間 neighbor への
+  `GhostBatch` を N ラウンドに 1 回に間引く（§4-3）
+
+## 4-3. ghost の間引き（cross-site ラウンド間引き、実装済み）
+
+**何を削るか**: 拠点間（cross-site）neighbor への `GhostBatch` を
+`remote_ghost_every` ラウンドに 1 回にする。**同じ拠点の neighbor は毎ラウンド
+のまま**。`remote_ghost_every <= 1`（既定・site 未設定）は従来と同一。
+
+- **実装**: `boundary.rs` の `sync_round_inner`
+  - `Node::sync_rounds: Mutex<HashMap<ChunkId, u64>>` がチャンクごとの
+    ラウンド番号を数える（`sync_round` 呼び出しごとに +1）
+  - `boundary::remote_ghost_due(round, chunk, every)`:
+    `round % every == chunk % every`（チャンク ID で位相をずらし、
+    全チャンクが同じラウンドに集中しない。`delivery::send_due` と同じ規則）
+  - 間引くのは **GhostBatch のみ**。**EntityHandoff は毎ラウンド**
+    （正しさは間引かない）
+  - 静的境界の抑制（`ghosts_unchanged`）は間引いた後にも従来どおり効く
+- **精度トレードオフ（明示）**: 送る ghost 集合は**毎回全件**（部分集合に
+  しない）。間引きで古くなるのは「前回送った位置からの経過」だけなので、
+  受信側の replace 意味論は崩れず、遠隔 ghost の位置ずれは最大
+  `(N-1) × ラウンド間隔` 秒ぶん。速い物体（例: 10m/s、N=3、
+  1 ラウンド 50ms なら最大 1m）は衝突判定がその分ずれうる。
+  拠点内（cm 精度が要る範囲）は毎ラウンドのため影響なし
+- **未実装（意図的）**: 距離順のエンティティ間引き（境界マージン内を
+  遠い順に落とす）とペイロード圧縮。前者は衝突精度の設計が要る、
+  後者は postcard + 58B/ghost の現状で優先度が低い
 
 ## 5. 検証
 
@@ -131,4 +157,11 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
     欠落を補完するが上書きしない
   - `cross_site_heartbeats_are_sparser_than_local`: 拠点間 peer への
     heartbeat が拠点内より明確に少ない（800ms で local ~40 / remote ~4）
+- **ghost 間引きのテスト**:
+  - `remote_ghost_due_staggers_by_chunk`: every=3 で chunk 1 は
+    ラウンド 1,4、chunk 2 は 2,5 が送信ラウンド
+  - `cross_site_ghosts_are_thinned_but_same_site_are_not`: 拠点間は
+    `[1,0,0,1,0,0]`、同拠点は `[1,1,1]`
+  - `cross_site_handoff_is_not_thinned`: 送信ラウンドでない回でも
+    越境 handoff は即時実行され、受信側にエンティティが届く
 - 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題
