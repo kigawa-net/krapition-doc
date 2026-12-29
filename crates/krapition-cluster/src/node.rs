@@ -1278,6 +1278,46 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         self.membership.lock().await.is_local_site(&peer)
     }
 
+    /// Alive peers that may host a standby replica for a chunk whose
+    /// active owner is `owner` (wide-area.md §4-4).
+    ///
+    /// With site grouping on, a standby must sit in a **different failure
+    /// domain (site)** from the active, otherwise a single site outage
+    /// takes both replicas down. So only alive peers whose site label is
+    /// known and differs from the owner's are returned. Without site
+    /// grouping (or when the owner carries no site label) every alive peer
+    /// other than `owner` qualifies. Sorted by node id for determinism.
+    pub async fn standby_candidates(&self, owner: NodeId) -> Vec<NodeId> {
+        let m = self.membership.lock().await;
+        let owner_site = if owner == self.id {
+            self.site.clone()
+        } else {
+            m.site_of(&owner)
+        };
+        let mut out: Vec<NodeId> = m
+            .known_peers()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| *id != owner && m.is_alive(id))
+            .filter(|id| match (&self.site, &owner_site) {
+                (Some(_), Some(os)) => m
+                    .site_of(id)
+                    .map(|ps| ps != *os)
+                    .unwrap_or(false),
+                // No grouping, or the owner has no site label: domain
+                // separation cannot be enforced, keep the old behaviour.
+                _ => true,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Deterministic single pick from [`Node::standby_candidates`].
+    pub async fn choose_standby_host(&self, owner: NodeId) -> Option<NodeId> {
+        self.standby_candidates(owner).await.into_iter().next()
+    }
+
     /// Send one Ping to every connected peer and age out lost probes.
     async fn probe_round(&self) {
         let peers: Vec<NodeId> = self.peers_tx.lock().await.keys().copied().collect();
@@ -3329,6 +3369,159 @@ mod tests {
         a.shutdown().await;
         b.shutdown().await;
         c.shutdown().await;
+    }
+
+    /// Standby placement must separate failure domains (wide-area.md §4-4):
+    /// with site grouping on, a chunk active in tokyo may only put its
+    /// standby on an osaka node. Without grouping every alive peer
+    /// qualifies (old behaviour).
+    #[tokio::test]
+    async fn standby_candidates_respect_failure_domains() {
+        let cfg = |site: &str| {
+            site_cfg(
+                site,
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            )
+        };
+        let a = Node::start_sited("127.0.0.1:0", vec![], cfg("tokyo")).await;
+        let b = Node::start_sited("127.0.0.1:0", vec![a.addr().to_string()], cfg("tokyo")).await;
+        let c = Node::start_sited("127.0.0.1:0", vec![a.addr().to_string()], cfg("osaka")).await;
+        wait_for(
+            || async { a.alive_peers().await.len() >= 2 && c.alive_peers().await.len() >= 2 },
+            8000,
+            "mesh",
+        )
+        .await;
+        wait_for(
+            || async {
+                a.site_of(c.my_id()).await.as_deref() == Some("osaka")
+                    && c.site_of(a.my_id()).await.as_deref() == Some("tokyo")
+                    && c.site_of(b.my_id()).await.as_deref() == Some("tokyo")
+            },
+            8000,
+            "sites known",
+        )
+        .await;
+
+        // tokyo owner: the same-site peer b is NOT a valid standby host.
+        assert_eq!(
+            a.standby_candidates(a.my_id()).await,
+            vec![c.my_id()],
+            "only the other-site peer may host the standby"
+        );
+        assert_eq!(a.choose_standby_host(a.my_id()).await, Some(c.my_id()));
+
+        // osaka owner: both tokyo peers qualify, sorted by id.
+        let mut want = vec![a.my_id(), b.my_id()];
+        want.sort();
+        assert_eq!(c.standby_candidates(c.my_id()).await, want);
+
+        // Ungrouped cluster: any other alive peer qualifies.
+        let d = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let e = Node::start("127.0.0.1:0", vec![d.addr().to_string()], HB, DEAD).await;
+        wait_for(
+            || async {
+                d.alive_peers().await.contains(&e.my_id())
+                    && e.alive_peers().await.contains(&d.my_id())
+            },
+            3000,
+            "plain mesh",
+        )
+        .await;
+        assert_eq!(d.standby_candidates(d.my_id()).await, vec![e.my_id()]);
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+        d.shutdown().await;
+        e.shutdown().await;
+    }
+
+    /// Whole-site outage (wide-area.md §4-4): when the tokyo site (both
+    /// nodes) goes down, the osaka standby promotes and the osaka site's
+    /// own chunk keeps running untouched.
+    #[tokio::test]
+    async fn site_outage_fails_over_to_surviving_site() {
+        let cfg = |site: &str| {
+            site_cfg(
+                site,
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            )
+        };
+        let t1 = Node::start_sited("127.0.0.1:0", vec![], cfg("tokyo")).await;
+        let t2 = Node::start_sited("127.0.0.1:0", vec![t1.addr().to_string()], cfg("tokyo")).await;
+        let o1 = Node::start_sited("127.0.0.1:0", vec![t1.addr().to_string()], cfg("osaka")).await;
+        let o2 = Node::start_sited("127.0.0.1:0", vec![o1.addr().to_string()], cfg("osaka")).await;
+        wait_for(
+            || async {
+                o1.alive_peers().await.len() >= 3 && o2.alive_peers().await.len() >= 3
+            },
+            8000,
+            "mesh",
+        )
+        .await;
+        wait_for(
+            || async { o1.site_of(t1.my_id()).await.as_deref() == Some("tokyo") },
+            8000,
+            "sites known",
+        )
+        .await;
+
+        // Chunk 1: active on t1 (tokyo), standby on o1 (osaka). Both osaka
+        // peers are valid hosts (failure-domain rule), never same-site t2.
+        let candidates = t1.standby_candidates(t1.my_id()).await;
+        assert!(candidates.contains(&o1.my_id()) && candidates.contains(&o2.my_id()));
+        assert!(!candidates.contains(&t2.my_id()));
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        t1.add_active_chunk(1, active, 1).await;
+        o1.add_standby_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, t1.my_id())
+            .await;
+        t1.flush_chunk_to(1, o1.my_id()).await.unwrap();
+        wait_for(
+            || async { o1.chunk_seq(1).await == Some(1) },
+            3000,
+            "synced",
+        )
+        .await;
+
+        // Chunk 2: owned by the surviving site (osaka), no standby needed.
+        o2.add_active_chunk(2, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1).await;
+
+        // Whole tokyo site goes down.
+        t1.shutdown().await;
+        t2.shutdown().await;
+
+        // The osaka standby promotes after the cross-site dead timeout.
+        wait_for(|| async { o1.is_active(1).await }, 8000, "osaka standby promotes").await;
+        assert_eq!(o1.role_epoch(1).await, Some(2));
+        assert_eq!(o1.role_event_stats().await.failover_promotions, 1);
+
+        // The osaka site's own chunk is unaffected: still active at epoch
+        // 1 and still simulating.
+        assert!(o2.is_active(2).await);
+        assert_eq!(o2.role_epoch(2).await, Some(1));
+        o2.step_chunk_until(2, 0.5).await.unwrap();
+        assert_eq!(o2.role_event_stats().await.failover_promotions, 0);
+
+        // Tokyo peers are gone from the survivor's view.
+        wait_for(
+            || async { o1.alive_peers().await.len() == 1 },
+            8000,
+            "tokyo pruned",
+        )
+        .await;
+        assert!(o1.alive_peers().await.contains(&o2.my_id()));
+
+        o1.shutdown().await;
+        o2.shutdown().await;
     }
 
     /// RTT probes (wide-area.md §4-1): a one-way delay of 100ms must show
