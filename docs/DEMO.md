@@ -97,6 +97,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
 | `KRAPITION_MMO=1` | MMO クライアント配信デモ（near/mid/far 間引き・実クライアント接続・撮影専用） |
 | `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用。`KRAPITION_CAPTURE` なしならウィンドウで操作可） |
+| `KRAPITION_MMO_TOUR=1` | `KRAPITION_MMO_WORLD=1` の撮影で自動カメラツアー（24秒）を使う |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -202,6 +203,18 @@ KRAPITION_MMO_WORLD=1 cargo run --release -p krapition-viewer
 - シミュレーションは表示 1 フレームにつき 1 ステップだけ進む（処理落ちで溜めない）
 - 描画は撮影と同じくクライアントが受信した最新 `ClientSnapshot` から組み立てる
   （HUD に注視点・距離・カメラ高さを表示）
+
+#### 自動カメラツアー（`KRAPITION_MMO_TOUR=1`、24 秒）
+
+ウィンドウ操作のカメラ移動を自動化した撮影用ツアー。4 秒区間の
+キーフレーム（注視点・yaw・pitch・距離）を Catmull-Rom 補間する。
+全景 → 村 → 村周回 → 森/池/クリスタル → 遺跡/山 → 俯瞰の順。
+
+```bash
+KRAPITION_MMO_WORLD=1 KRAPITION_MMO_TOUR=1 \
+  KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+```
 
 ## 3. テスト・計測
 

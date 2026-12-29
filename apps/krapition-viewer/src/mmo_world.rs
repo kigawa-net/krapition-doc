@@ -1360,6 +1360,76 @@ pub fn draw_overlay(
         });
 }
 
+// ===== 自動カメラツアー（撮影用） =====
+
+/// 4 秒区間のキーフレーム: [target x, y, z, yaw, pitch, dist]
+const TOUR_KEYS: [[f32; 6]; 7] = [
+    [90.0, 7.0, 30.0, -0.40, 0.34, 165.0],
+    [70.0, 6.0, 30.0, -0.05, 0.33, 130.0],
+    [30.0, 5.0, 28.0, 0.35, 0.30, 58.0],
+    [32.0, 5.0, 29.0, -0.55, 0.32, 50.0],
+    [88.0, 5.0, 31.0, 0.05, 0.30, 55.0],
+    [146.0, 10.0, 22.0, 0.30, 0.26, 75.0],
+    [90.0, 8.0, 30.0, 0.50, 0.44, 175.0],
+];
+
+fn catmull(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * u
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+}
+
+/// 自動カメラツアー（KRAPITION_MMO_TOUR=1）: 24 秒で全景 → 村 →
+/// 村周回 → 森/池 → 遺跡/山 → 俯瞰へ。`yaw=0` で +z から -z を見る。
+pub fn tour_camera(t: f64, aspect: f32) -> Camera {
+    let seg_len = 4.0f32;
+    let n = TOUR_KEYS.len();
+    let tt = (t as f32).clamp(0.0, seg_len * (n - 1) as f32);
+    let seg = ((tt / seg_len).floor() as usize).min(n - 2);
+    let u = (tt - seg as f32 * seg_len) / seg_len;
+    let i0 = seg.saturating_sub(1);
+    let i1 = seg;
+    let i2 = seg + 1;
+    let i3 = (seg + 2).min(n - 1);
+    let mut v = [0.0f32; 6];
+    for j in 0..6 {
+        v[j] = catmull(
+            TOUR_KEYS[i0][j],
+            TOUR_KEYS[i1][j],
+            TOUR_KEYS[i2][j],
+            TOUR_KEYS[i3][j],
+            u,
+        );
+    }
+    let target = Vec3::new(v[0], v[1], v[2]);
+    let yaw = v[3];
+    let pitch = v[4].clamp(0.08, 1.3);
+    let dist = v[5].max(10.0);
+    let cp = pitch.cos();
+    let eye = target + Vec3::new(cp * yaw.sin(), pitch.sin(), cp * yaw.cos()) * dist;
+    Camera {
+        eye,
+        target,
+        up: Vec3::Y,
+        fov_y_rad: 0.88,
+        aspect,
+        near: 0.1,
+        far: 1200.0,
+    }
+}
+
+/// カメラ情報の HUD 文字列。
+pub fn cam_info(camera: &Camera) -> String {
+    let dist = (camera.eye - camera.target).length();
+    format!(
+        "カメラ 注視点 ({:.0}, {:.0}, {:.0}) / 距離 {:.0}m / 高さ {:.0}",
+        camera.target.x, camera.target.y, camera.target.z, dist, camera.eye.y
+    )
+}
+
 // ===== 画面なし撮影 =====
 
 
@@ -1379,6 +1449,9 @@ pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std
         r.upload_meshes(&mset);
         let egui_ctx = Renderer::egui_context();
         let target = Vec3::new(90.0, 6.0, 32.0);
+        let tour = std::env::var("KRAPITION_MMO_TOUR")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         let make_camera = |sway: f32| -> Camera {
             let eye =
                 target + Vec3::new(sway.sin() * 140.0, 50.0, sway.cos() * 140.0);
@@ -1414,7 +1487,16 @@ pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std
             }
             sim_time = expect as f64 / 30.0;
             let s = snap.read().unwrap().clone();
-            let camera = make_camera((sim_time * 0.55).sin() as f32 * 0.07);
+            let camera = if tour {
+                tour_camera(sim_time, cw as f32 / ch as f32)
+            } else {
+                make_camera((sim_time * 0.55).sin() as f32 * 0.07)
+            };
+            let cam_line = if tour {
+                Some(cam_info(&camera))
+            } else {
+                None
+            };
             let frustum = Frustum::from_view_proj(camera.view_proj());
             let by_mesh = build_by_mesh(mset.len(), &s.entities, &frustum);
             let vp = camera.view_proj();
@@ -1442,7 +1524,7 @@ pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std
                     sim_time,
                     &gpu_v,
                     false,
-                    None,
+                    cam_line.as_deref(),
                 );
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
