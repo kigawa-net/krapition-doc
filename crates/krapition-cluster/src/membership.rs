@@ -22,16 +22,25 @@ pub struct PeerInfo {
     /// True only for directly received heartbeats. Gossip spreads
     /// knowledge, never liveness.
     pub direct: bool,
+    /// Site label advertised by the peer (wide-area.md §4-2). `None` when
+    /// the peer does not advertise one; treated as cross-site.
+    pub site: Option<String>,
 }
 
 pub struct Membership {
     me: NodeId,
     peers: HashMap<NodeId, PeerInfo>,
+    /// Dead timeout for cross-site (or site-less) peers; also the only
+    /// timeout when this node has no site configured.
     dead_timeout: Duration,
     /// Measured RTT (EWMA) per peer; drives [`RTT_DEAD_MULT`] in
     /// [`Membership::timeout_for`]. Kept out of `PeerInfo` so a pruned
     /// peer's sample survives a re-dial instead of restarting cold.
     rtt: HashMap<NodeId, Duration>,
+    /// Site grouping (wide-area.md §4-2): my site label and the dense
+    /// dead timeout used toward peers advertising the same label.
+    my_site: Option<String>,
+    local_dead: Option<Duration>,
 }
 
 impl Membership {
@@ -41,6 +50,27 @@ impl Membership {
             peers: HashMap::new(),
             dead_timeout,
             rtt: HashMap::new(),
+            my_site: None,
+            local_dead: None,
+        }
+    }
+
+    /// Enable site grouping: peers advertising the same `site` use the
+    /// dense `local_dead` timeout; everyone else keeps `dead_timeout`.
+    pub fn configure_site(&mut self, site: String, local_dead: Duration) {
+        self.my_site = Some(site);
+        self.local_dead = Some(local_dead);
+    }
+
+    /// True when site grouping is on and `id` advertises my site label.
+    /// Unknown or absent labels are cross-site (conservative).
+    pub fn is_local_site(&self, id: &NodeId) -> bool {
+        match (
+            self.my_site.as_deref(),
+            self.peers.get(id).and_then(|p| p.site.as_deref()),
+        ) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => false,
         }
     }
 
@@ -66,12 +96,17 @@ impl Membership {
     /// Effective dead timeout for one peer: the configured timeout, raised
     /// to `RTT_DEAD_MULT` round trips when the link is slower than that.
     pub fn timeout_for(&self, id: &NodeId) -> Duration {
+        let base = if self.is_local_site(id) {
+            self.local_dead.unwrap_or(self.dead_timeout)
+        } else {
+            self.dead_timeout
+        };
         let floor = self
             .rtt
             .get(id)
             .map(|r| r.saturating_mul(RTT_DEAD_MULT))
             .unwrap_or(Duration::ZERO);
-        self.dead_timeout.max(floor)
+        base.max(floor)
     }
 
     pub fn me(&self) -> NodeId {
@@ -84,7 +119,8 @@ impl Membership {
         &mut self,
         from: NodeId,
         from_addr: &str,
-        known: &[(NodeId, String)],
+        from_site: Option<&str>,
+        known: &[(NodeId, String, Option<String>)],
         connected: &[NodeId],
     ) -> Vec<(NodeId, String)> {
         let now = Instant::now();
@@ -94,33 +130,41 @@ impl Membership {
                 p.last_seen = now;
                 p.direct = true;
                 p.addr = from_addr.to_string();
+                p.site = from_site.map(str::to_string);
             })
             .or_insert(PeerInfo {
                 addr: from_addr.to_string(),
                 last_seen: now,
                 direct: true,
+                site: from_site.map(str::to_string),
             });
         let mut dial = Vec::new();
         if from != self.me && !connected.contains(&from) {
             dial.push((from, from_addr.to_string()));
         }
-        for (id, addr) in known {
+        for (id, addr, site) in known {
             if *id == self.me {
                 continue;
             }
-            if !self.peers.contains_key(id) {
-                self.peers.insert(
-                    *id,
-                    PeerInfo {
-                        addr: addr.clone(),
-                        last_seen: now,
-                        direct: false,
-                    },
-                );
-                // Only auto-dial in id order to avoid duplicate dials.
-                if *id > self.me && !connected.contains(id) {
-                    dial.push((*id, addr.clone()));
+            if let Some(p) = self.peers.get_mut(id) {
+                // A later gossip hop may fill in a missing site label.
+                if p.site.is_none() && site.is_some() {
+                    p.site = site.clone();
                 }
+                continue;
+            }
+            self.peers.insert(
+                *id,
+                PeerInfo {
+                    addr: addr.clone(),
+                    last_seen: now,
+                    direct: false,
+                    site: site.clone(),
+                },
+            );
+            // Only auto-dial in id order to avoid duplicate dials.
+            if *id > self.me && !connected.contains(id) {
+                dial.push((*id, addr.clone()));
             }
         }
         dial
@@ -154,6 +198,18 @@ impl Membership {
             .map(|(id, p)| (*id, p.addr.clone()))
             .collect()
     }
+
+    pub fn site_of(&self, id: &NodeId) -> Option<String> {
+        self.peers.get(id).and_then(|p| p.site.clone())
+    }
+
+    /// Known peers with their advertised site labels, for gossip.
+    pub fn known_peers_with_site(&self) -> Vec<(NodeId, String, Option<String>)> {
+        self.peers
+            .iter()
+            .map(|(id, p)| (*id, p.addr.clone(), p.site.clone()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -165,7 +221,7 @@ mod tests {
         let me = NodeId([0u8; 32]);
         let mut m = Membership::new(me, Duration::from_millis(50));
         let peer = NodeId([1u8; 32]);
-        let dial = m.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        let dial = m.heartbeat_from(peer, "127.0.0.1:1", None, &[], &[]);
         assert_eq!(dial, vec![(peer, "127.0.0.1:1".to_string())]);
         assert!(m.is_alive(&peer));
         std::thread::sleep(Duration::from_millis(80));
@@ -178,7 +234,7 @@ mod tests {
         let me = NodeId([0u8; 32]);
         let mut m = Membership::new(me, Duration::from_millis(200));
         let peer = NodeId([1u8; 32]);
-        m.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        m.heartbeat_from(peer, "127.0.0.1:1", None, &[], &[]);
         // No sample yet: the configured timeout applies unchanged.
         assert_eq!(m.timeout_for(&peer), Duration::from_millis(200));
 
@@ -190,7 +246,7 @@ mod tests {
         // The EWMA damps a single spike: from a 10ms baseline one 500ms
         // sample must not jump to 500ms.
         let mut m2 = Membership::new(me, Duration::from_millis(200));
-        m2.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        m2.heartbeat_from(peer, "127.0.0.1:1", None, &[], &[]);
         for _ in 0..20 {
             m2.note_rtt(peer, Duration::from_millis(10));
         }
@@ -213,7 +269,7 @@ mod tests {
         let me = NodeId([0u8; 32]);
         let mut m = Membership::new(me, Duration::from_millis(50));
         let peer = NodeId([1u8; 32]);
-        m.heartbeat_from(peer, "127.0.0.1:1", &[], &[]);
+        m.heartbeat_from(peer, "127.0.0.1:1", None, &[], &[]);
         m.note_rtt(peer, Duration::from_millis(100)); // floor = 400ms
         std::thread::sleep(Duration::from_millis(150));
         // Past the configured 50ms, still inside the RTT floor: alive.
@@ -228,6 +284,45 @@ mod tests {
     }
 
     #[test]
+    fn site_grouping_splits_local_and_remote_dead_timeouts() {
+        let me = NodeId([0u8; 32]);
+        let mut m = Membership::new(me, Duration::from_millis(2000));
+        m.configure_site("tokyo".into(), Duration::from_millis(200));
+        let local = NodeId([1u8; 32]);
+        let remote = NodeId([2u8; 32]);
+        let unknown = NodeId([3u8; 32]);
+        m.heartbeat_from(local, "127.0.0.1:1", Some("tokyo"), &[], &[]);
+        m.heartbeat_from(remote, "127.0.0.1:2", Some("osaka"), &[], &[]);
+        m.heartbeat_from(unknown, "127.0.0.1:3", None, &[], &[]);
+
+        assert!(m.is_local_site(&local));
+        assert!(!m.is_local_site(&remote));
+        assert!(!m.is_local_site(&unknown));
+        assert_eq!(m.timeout_for(&local), Duration::from_millis(200));
+        assert_eq!(m.timeout_for(&remote), Duration::from_millis(2000));
+        assert_eq!(m.timeout_for(&unknown), Duration::from_millis(2000));
+
+        // The RTT floor still wins over the local timeout on a slow link.
+        m.note_rtt(local, Duration::from_millis(100)); // floor 400ms
+        assert_eq!(m.timeout_for(&local), Duration::from_millis(400));
+
+        // Gossip fills in a missing site label but never overwrites one.
+        let hinted = NodeId([4u8; 32]);
+        m.heartbeat_from(
+            local,
+            "127.0.0.1:1",
+            Some("tokyo"),
+            &[
+                (hinted, "127.0.0.1:4".into(), Some("tokyo".into())),
+                (remote, "127.0.0.1:2".into(), Some("tokyo".into())),
+            ],
+            &[],
+        );
+        assert!(m.is_local_site(&hinted)); // learned via gossip
+        assert!(!m.is_local_site(&remote)); // direct heartbeat wins
+    }
+
+    #[test]
     fn gossip_learns_but_does_not_revive() {
         let me = NodeId([9u8; 32]);
         let mut m = Membership::new(me, Duration::from_secs(60));
@@ -235,11 +330,11 @@ mod tests {
         let far = NodeId([2u8; 32]);
         // `far` learned via gossip: known, but `direct == false` means it
         // is not trusted until a direct heartbeat arrives.
-        m.heartbeat_from(relay, "127.0.0.1:1", &[(far, "127.0.0.1:2".into())], &[]);
+        m.heartbeat_from(relay, "127.0.0.1:1", None, &[(far, "127.0.0.1:2".into(), None)], &[]);
         assert!(m.known_peers().iter().any(|(id, _)| *id == far));
         m.prune();
         assert!(!m.is_alive(&far));
-        m.heartbeat_from(far, "127.0.0.1:2", &[], &[]);
+        m.heartbeat_from(far, "127.0.0.1:2", None, &[], &[]);
         assert!(m.is_alive(&far));
     }
 }

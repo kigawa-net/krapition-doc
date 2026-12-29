@@ -48,8 +48,8 @@ Node::start_wide_area(listen, bootstrap)
 
 1. ~~**RTT 測定と HB 間隔の自動適応**~~ → **実装済み**（下記 §4-1）。
    HB 間隔の自動適応は未実装（dead timeout のみ RTT に適応）
-2. **拠点グルーピング**: 拠点内は密（短 HB・高頻度 ghost）、拠点間は疎
-   （長 HB・低頻度）。トポロジ-aware な gossip（拠点 ID を PeerHint に載せる）
+2. ~~**拠点グルーピング**~~ → **実装済み**（下記 §4-2）。
+   ghost の送信頻度だけは呼び出し側（`sync_round`）の制御のままで未実装
 3. **ghost の圧縮・間引き**: `docs/delivery-v0.2.md` の tier 方針は
    「viewer への配信」が目的で、クラスタ間 ghost は全件が必要な
    境界計算に使うため**そのままは適用できない**。クラスタ間用の
@@ -76,6 +76,31 @@ Node::start_wide_area(listen, bootstrap)
 - RTT サンプルは prune と同時に消える（再ダイアルは再計測。古いリンクの
   滞空サンプルで新しいリンクを誤って保護しない）
 
+## 4-2. 拠点グルーピング（実装済み）
+
+拠点（site）ラベルを付けたノードは、**同じ拠点の peer には LAN の密な
+timing、他の拠点の peer には WAN の疎な timing** を使う。全ノードを広域
+タイミング一択にすると拠点内の検出が 5s に鈍る（LAN なら 500ms で足りる）
+ため、拠点内と拠点間で時間定数を分ける。
+
+- **プロトコル v6**: `PeerHint.site: Option<String>` を追加。自分の hint
+  と gossip する全 peer の hint に site を載せる
+- **`SiteConfig`**:
+  `Node::start_sited(listen, bootstrap, SiteConfig { site, local_hb,
+  local_dead, remote_hb, remote_dead })`
+  - 例: 東京拠点 = `local_hb 100ms / local_dead 500ms`、
+    拠点間 = `remote_hb 500ms / remote_dead 5s`（LAN 既定と広域既定）
+  - site 未設定のノード（`start` / `start_wide_area`）は従来どおり単一 timing
+- **dead timeout の分岐**: `Membership::timeout_for` が peer の site を
+  見て `local_dead` / `remote_dead` を選ぶ。**site 不明（None）は拠点間
+  扱い**（誤検出しない安全側）。RTT フロア `4×RTT` は従来どおり上に乗る
+- **heartbeat 間隔の分岐**: ループは local 間隔で tick し、拠点間 peer へは
+  `remote_hb / local_hb` tick に 1 回だけ送る。拠点内 peer は毎 tick
+- **gossip**: site ラベルは `PeerHint` に載って伝播する。直接 heartbeat が
+  来ていない peer も gossip で site を学習でき、欠落（None）は後続の gossip
+  で補完するが、既存の値は上書きしない（直接観測が正）
+- **未実装**: cross-site の ghost 送信頻度（`sync_round` 呼び出し側依存）
+
 ## 5. 検証
 
 - `cargo test -p krapition-cluster wide_area`（広域パラメータでの mesh 形成と
@@ -97,4 +122,13 @@ Node::start_wide_area(listen, bootstrap)
     （設定値 200ms 超・4×RTT 未満）で promote しない
   - membership ユニット: EWMA の上下対称性、フロアが prune を遅らせるが
     止めないこと、サンプルが peer と同時に消えること
+- **拠点グルーピングのテスト**:
+  - `site_grouping_splits_local_and_remote_timeouts`（node）:
+    同じ site の peer は local_dead、他 site は remote_dead、site は
+    gossip で伝播（B が A 経由で C の site を学ぶ、C も A の site を学ぶ）
+  - `site_grouping_splits_local_and_remote_dead_timeouts`（membership）:
+    None（site 不明）は remote 扱い、RTT フロアが local より優先、gossip は
+    欠落を補完するが上書きしない
+  - `cross_site_heartbeats_are_sparser_than_local`: 拠点間 peer への
+    heartbeat が拠点内より明確に少ない（800ms で local ~40 / remote ~4）
 - 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題

@@ -77,6 +77,9 @@ pub struct HeartbeatPayload {
 pub struct PeerHint {
     pub id: [u8; 32],
     pub addr: String,
+    /// Site label (wide-area.md §4-2). `None` for nodes that do not group
+    /// by site; receivers treat unknown/None as cross-site (conservative).
+    pub site: Option<String>,
 }
 
 /// One gossiped ownership fact: `owner` holds `chunk` at `epoch`.
@@ -391,6 +394,7 @@ mod tests {
             known_peers: vec![PeerHint {
                 id: [1u8; 32],
                 addr: "127.0.0.1:9000".into(),
+                site: Some("tokyo".into()),
             }],
             owned: vec![OwnedHint {
                 chunk: 7,
@@ -401,6 +405,7 @@ mod tests {
         let bytes = postcard::to_allocvec(&hb).unwrap();
         let back: HeartbeatPayload = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.known_peers[0].addr, "127.0.0.1:9000");
+        assert_eq!(back.known_peers[0].site.as_deref(), Some("tokyo"));
         assert_eq!(back.owned[0].chunk, 7);
         assert_eq!(back.owned[0].epoch, 3);
 

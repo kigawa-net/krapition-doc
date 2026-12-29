@@ -10,7 +10,8 @@ pub const MAGIC: u32 = 0x4B50_544E;
 /// the connection on the unknown message type, so the version gate keeps
 /// mixed clusters from half-working.
 /// v5: `Viewpoint` / `ClientSnapshot` client delivery (v0.2 §10, MMO).
-pub const PROTOCOL_VERSION: u16 = 5;
+/// v6: `PeerHint.site` for site grouping (wide-area.md §4-2).
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const HEADER_LEN: usize = 64;
 /// Bit 0: TLS required (Phase 2 sends cleartext and rejects the bit).
 pub const FLAG_TLS_REQUIRED: u16 = 0x0001;
