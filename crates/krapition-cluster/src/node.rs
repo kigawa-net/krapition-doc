@@ -122,10 +122,32 @@ pub struct MergeReport {
     pub entities: usize,
 }
 
+/// Site grouping configuration (wide-area.md §4-2): peers advertising the
+/// same `site` label use the dense local timing; peers in other sites (or
+/// without a label) use the sparse remote timing.
+#[derive(Debug, Clone)]
+pub struct SiteConfig {
+    pub site: String,
+    /// Heartbeat interval toward same-site peers.
+    pub local_hb: Duration,
+    /// Dead timeout toward same-site peers.
+    pub local_dead: Duration,
+    /// Heartbeat interval toward other-site peers.
+    pub remote_hb: Duration,
+    /// Dead timeout toward other-site peers.
+    pub remote_dead: Duration,
+}
+
 pub struct Node {
     id: NodeId,
     advertise_addr: String,
+    /// Heartbeat interval: the local (same-site) cadence when site
+    /// grouping is on, the only cadence otherwise.
     hb_interval: Duration,
+    /// Cross-site heartbeat cadence (== `hb_interval` without grouping).
+    remote_hb: Duration,
+    /// My site label, gossiped in `PeerHint.site` (None = ungrouped).
+    site: Option<String>,
     membership: Mutex<Membership>,
     pub(crate) roles: Mutex<HashMap<ChunkId, Role>>,
     pub(crate) pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
@@ -212,7 +234,23 @@ impl Node {
         hb_interval: Duration,
         dead_timeout: Duration,
     ) -> Arc<Self> {
-        Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, None).await
+        Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, None, None).await
+    }
+
+    /// Start with site grouping (wide-area.md §4-2): same-site peers use
+    /// `cfg.local_hb` / `cfg.local_dead`; cross-site peers use
+    /// `cfg.remote_hb` / `cfg.remote_dead`. The site label is gossiped in
+    /// heartbeats (`PeerHint.site`, protocol v6).
+    pub async fn start_sited(listen: &str, bootstrap: Vec<String>, cfg: SiteConfig) -> Arc<Self> {
+        Self::start_inner(
+            listen,
+            bootstrap,
+            cfg.local_hb,
+            cfg.remote_dead,
+            Some(cfg),
+            None,
+        )
+        .await
     }
 
     /// Same as [`Node::start`] but wraps every connection in mutual TLS.
@@ -224,7 +262,7 @@ impl Node {
         tls: TlsConfig,
     ) -> Result<Arc<Self>, String> {
         let state = TlsState::new(&tls).map_err(|e| format!("tls: {e:?}"))?;
-        Ok(Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, Some(state)).await)
+        Ok(Self::start_inner(listen, bootstrap, hb_interval, dead_timeout, None, Some(state)).await)
     }
 
     async fn start_inner(
@@ -232,17 +270,24 @@ impl Node {
         bootstrap: Vec<String>,
         hb_interval: Duration,
         dead_timeout: Duration,
+        site: Option<SiteConfig>,
         tls: Option<TlsState>,
     ) -> Arc<Self> {
         let listener = TcpListener::bind(listen).await.expect("bind");
         let advertise_addr = listener.local_addr().expect("local addr").to_string();
         let id = NodeId::random();
         let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(NodeId, Message)>();
+        let mut membership = Membership::new(id, dead_timeout);
+        if let Some(c) = &site {
+            membership.configure_site(c.site.clone(), c.local_dead);
+        }
         let node = Arc::new(Self {
             id,
             advertise_addr,
             hb_interval,
-            membership: Mutex::new(Membership::new(id, dead_timeout)),
+            remote_hb: site.as_ref().map(|c| c.remote_hb).unwrap_or(hb_interval),
+            site: site.as_ref().map(|c| c.site.clone()),
+            membership: Mutex::new(membership),
             roles: Mutex::new(HashMap::new()),
             pending_snaps: Mutex::new(HashMap::new()),
             peers_tx: Mutex::new(HashMap::new()),
@@ -305,7 +350,8 @@ impl Node {
             });
             node.tasks.lock().await.push(h);
         }
-        // Heartbeat loop.
+        // Heartbeat loop. Ticks at the local cadence; cross-site peers
+        // are only included every `remote_every` tick (wide-area.md §4-2).
         {
             let me = node.clone();
             let h = tokio::spawn(async move {
@@ -313,12 +359,17 @@ impl Node {
                     tokio::time::Instant::now() + me.hb_interval,
                     me.hb_interval,
                 );
+                let remote_every = (me.remote_hb.as_nanos() / me.hb_interval.as_nanos().max(1))
+                    .max(1) as u64;
+                let mut n: u64 = 0;
                 loop {
                     if me.is_shut_down() {
                         break;
                     }
                     tick.tick().await;
-                    me.clone().heartbeat_round().await;
+                    n = n.wrapping_add(1);
+                    let include_remote = me.site.is_none() || n.is_multiple_of(remote_every);
+                    me.clone().heartbeat_round(include_remote).await;
                 }
             });
             node.tasks.lock().await.push(h);
@@ -1198,10 +1249,20 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         self.membership.lock().await.rtt(&peer)
     }
 
-    /// Effective dead timeout for `peer`: the configured one, raised to
-    /// `RTT_DEAD_MULT` round trips on a slow link.
+    /// Effective dead timeout for `peer`: the site-scoped timeout (local
+    /// vs remote), raised to `RTT_DEAD_MULT` round trips on a slow link.
     pub async fn dead_timeout_for(&self, peer: NodeId) -> Duration {
         self.membership.lock().await.timeout_for(&peer)
+    }
+
+    /// Site label advertised by `peer` (gossip or direct heartbeat).
+    pub async fn site_of(&self, peer: NodeId) -> Option<String> {
+        self.membership.lock().await.site_of(&peer)
+    }
+
+    /// True when `peer` advertises the same site label as this node.
+    pub async fn is_local_site(&self, peer: NodeId) -> bool {
+        self.membership.lock().await.is_local_site(&peer)
     }
 
     /// Send one Ping to every connected peer and age out lost probes.
@@ -1239,13 +1300,18 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
             .membership
             .lock()
             .await
-            .known_peers()
+            .known_peers_with_site()
             .into_iter()
-            .map(|(id, addr)| PeerHint { id: id.0, addr })
+            .map(|(id, addr, site)| PeerHint {
+                id: id.0,
+                addr,
+                site,
+            })
             .collect();
         known.push(PeerHint {
             id: self.id.0,
             addr: self.advertise_addr.clone(),
+            site: self.site.clone(),
         });
         // Ownership gossip (uri-routing-v0.2 §5-1): my Active chunks with
         // epochs. Content changes only on ownership transitions.
@@ -1294,13 +1360,42 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         }
     }
 
-    async fn heartbeat_round(self: Arc<Self>) {
+    async fn heartbeat_round(self: Arc<Self>, include_remote: bool) {
         let payload = self.heartbeat_payload().await;
         let msg = Message::Heartbeat {
             source: self.id.0,
             payload,
         };
-        self.broadcast(0, 0, &msg).await;
+        if include_remote || self.site.is_none() {
+            self.broadcast(0, 0, &msg).await;
+        } else {
+            // Local tick: same-site peers only (cross-site ones wait for
+            // the remote cadence).
+            let frame = match krapition_protocol::encode_frame(self.id.0, 0, 0, &msg) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let senders: Vec<(NodeId, mpsc::UnboundedSender<Vec<u8>>)> = self
+                .peers_tx
+                .lock()
+                .await
+                .iter()
+                .map(|(id, tx)| (*id, tx.clone()))
+                .collect();
+            let local_ids: HashSet<NodeId> = {
+                let m = self.membership.lock().await;
+                senders
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .filter(|id| m.is_local_site(id))
+                    .collect()
+            };
+            for (id, tx) in senders {
+                if local_ids.contains(&id) {
+                    let _ = tx.send(frame.clone());
+                }
+            }
+        }
         // Re-dial gossip-learned peers (higher id dials: one dialer/pair).
         let connected: Vec<NodeId> = self.peers_tx.lock().await.keys().copied().collect();
         let me = self.id;
@@ -1577,26 +1672,26 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
         match msg {
             Message::Heartbeat { source, payload } => {
                 let peer = NodeId(source);
-                let Some(addr) = payload
-                    .known_peers
-                    .iter()
-                    .find(|h| h.id == source)
-                    .map(|h| h.addr.clone())
+                let Some(sender_hint) = payload.known_peers.iter().find(|h| h.id == source)
                 else {
                     return;
                 };
+                let addr = sender_hint.addr.clone();
+                let from_site = sender_hint.site.clone();
                 let connected: Vec<NodeId> =
                     self.peers_tx.lock().await.keys().copied().collect();
-                let known: Vec<(NodeId, String)> = payload
+                let known: Vec<(NodeId, String, Option<String>)> = payload
                     .known_peers
                     .iter()
-                    .map(|h| (NodeId(h.id), h.addr.clone()))
+                    .map(|h| (NodeId(h.id), h.addr.clone(), h.site.clone()))
                     .collect();
-                let dials = self
-                    .membership
-                    .lock()
-                    .await
-                    .heartbeat_from(peer, &addr, &known, &connected);
+                let dials = self.membership.lock().await.heartbeat_from(
+                    peer,
+                    &addr,
+                    from_site.as_deref(),
+                    &known,
+                    &connected,
+                );
                 for (id, dial_addr) in dials {
                     // Only the higher id dials: exactly one dialer per pair.
                     if id > self.id {
@@ -3083,6 +3178,143 @@ mod tests {
         assert_eq!(b.role_event_stats().await.failover_promotions, 0);
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    fn site_cfg(site: &str, local_hb: Duration, local_dead: Duration, remote_hb: Duration, remote_dead: Duration) -> SiteConfig {
+        SiteConfig {
+            site: site.to_string(),
+            local_hb,
+            local_dead,
+            remote_hb,
+            remote_dead,
+        }
+    }
+
+    /// Site grouping (wide-area.md §4-2): peers advertising the same site
+    /// get the dense local dead timeout, others the sparse remote one.
+    /// Site labels propagate by gossip, so B (tokyo) learns C (osaka)'s
+    /// label from A even before a direct heartbeat arrives.
+    #[tokio::test]
+    async fn site_grouping_splits_local_and_remote_timeouts() {
+        let local_hb = Duration::from_millis(20);
+        let remote_hb = Duration::from_millis(100);
+        let a = Node::start_sited(
+            "127.0.0.1:0",
+            vec![],
+            site_cfg("tokyo", local_hb, Duration::from_millis(200), remote_hb, Duration::from_millis(1000)),
+        )
+        .await;
+        let b = Node::start_sited(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            site_cfg("tokyo", local_hb, Duration::from_millis(200), remote_hb, Duration::from_millis(1000)),
+        )
+        .await;
+        let c = Node::start_sited(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            site_cfg("osaka", local_hb, Duration::from_millis(200), remote_hb, Duration::from_millis(1000)),
+        )
+        .await;
+
+        wait_for(
+            || async { a.alive_peers().await.len() >= 2 },
+            8000,
+            "a sees both",
+        )
+        .await;
+        wait_for(
+            || async { a.site_of(c.my_id()).await.as_deref() == Some("osaka") },
+            8000,
+            "a knows c's site",
+        )
+        .await;
+
+        // Same site -> dense local timeout; other site -> sparse remote one.
+        assert!(a.is_local_site(b.my_id()).await);
+        assert!(!a.is_local_site(c.my_id()).await);
+        assert_eq!(a.dead_timeout_for(b.my_id()).await, Duration::from_millis(200));
+        assert_eq!(a.dead_timeout_for(c.my_id()).await, Duration::from_millis(1000));
+
+        // Site labels travel by gossip: B learns C's label (and vice versa).
+        wait_for(
+            || async { b.site_of(c.my_id()).await.as_deref() == Some("osaka") },
+            8000,
+            "b learns c's site by gossip",
+        )
+        .await;
+        assert!(!b.is_local_site(c.my_id()).await);
+        assert_eq!(b.dead_timeout_for(c.my_id()).await, Duration::from_millis(1000));
+        // C learns A's label the same way (a's heartbeat reaches c at the
+        // remote cadence, so wait for it instead of asserting immediately).
+        wait_for(
+            || async { c.site_of(a.my_id()).await.as_deref() == Some("tokyo") },
+            8000,
+            "c learns a's site",
+        )
+        .await;
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Cross-site heartbeats are sent at the sparse remote cadence, so a
+    /// remote peer receives markedly fewer heartbeats than a same-site one
+    /// (wide-area.md §4-2: dense inside a site, sparse across sites).
+    #[tokio::test]
+    async fn cross_site_heartbeats_are_sparser_than_local() {
+        use krapition_protocol::MsgType;
+        let hb_idx = MsgType::Heartbeat.index();
+        let local_hb = Duration::from_millis(20);
+        let remote_hb = Duration::from_millis(200);
+        let a = Node::start_sited(
+            "127.0.0.1:0",
+            vec![],
+            site_cfg("tokyo", local_hb, Duration::from_millis(300), remote_hb, Duration::from_millis(2000)),
+        )
+        .await;
+        let b = Node::start_sited(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            site_cfg("tokyo", local_hb, Duration::from_millis(300), remote_hb, Duration::from_millis(2000)),
+        )
+        .await;
+        let c = Node::start_sited(
+            "127.0.0.1:0",
+            vec![a.addr().to_string()],
+            site_cfg("osaka", local_hb, Duration::from_millis(300), remote_hb, Duration::from_millis(2000)),
+        )
+        .await;
+        wait_for(
+            || async { a.alive_peers().await.len() >= 2 },
+            8000,
+            "a sees both",
+        )
+        .await;
+        // c must be recognized as cross-site before measuring.
+        wait_for(
+            || async { a.site_of(c.my_id()).await.as_deref() == Some("osaka") },
+            8000,
+            "a knows c's site",
+        )
+        .await;
+
+        let b0 = b.message_stats().await.1[hb_idx];
+        let c0 = c.message_stats().await.1[hb_idx];
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let b_delta = b.message_stats().await.1[hb_idx] - b0;
+        let c_delta = c.message_stats().await.1[hb_idx] - c0;
+        // Local peer: ~40 in 800ms. Remote peer: ~4.
+        assert!(
+            b_delta > c_delta * 2,
+            "local hb {b_delta} should clearly exceed remote hb {c_delta}"
+        );
+        assert!(c_delta >= 1, "remote peer must still hear from a");
+
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
     }
 
     /// RTT probes (wide-area.md §4-1): a one-way delay of 100ms must show

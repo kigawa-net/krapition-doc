@@ -298,6 +298,7 @@ mod tests {
         let _ = PeerHint {
             id: [0u8; 32],
             addr: String::new(),
+            site: None,
         };
     }
 }
