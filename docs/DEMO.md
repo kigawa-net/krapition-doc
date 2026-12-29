@@ -95,6 +95,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_SANDBOX_AUTOTEST=1` | サンドボックスの操作を自動再生（回帰用） |
 | `KRAPITION_BALANCE=1` | 負荷均衡デモ（3チャンク/2ノード・撮影専用） |
 | `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
+| `KRAPITION_MMO=1` | MMO クライアント配信デモ（near/mid/far 間引き・実クライアント接続・撮影専用） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -145,6 +146,25 @@ KRAPITION_RESIZE=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
 - 負荷は指数移動平均でならしてから判定する（単一区間のノイズ対策）。処理順は tick ごとに
   回して、先頭チャンクだけが余計に時間を払う偏りを消す
 - HUD: チャンクごとの幅・実測負荷バー・不均衡度・状態・直近の操作・累計（分割/統合/移譲）
+
+### MMO クライアント配信デモ（視点フィードバックと near/mid/far 間引きの映像）
+
+2 ノード TCP メッシュ上の 3 チャンク（A=C1,C2 / B=C3）に実 TCP クライアントが
+視点 `[45,30,30]` を送り、受信した `ClientSnapshot` だけで描画する（撮影専用）。
+クライアントの視点から C1=0m（near・毎回）/ C2=45m（mid・1/3）/
+C3=135m（far・1/10）となるため、緑=near は滑らか、黄=mid と赤=far の点は
+間引かれて粗く動く。HUD にチャンクごとの距離・更新ラウンド・受信回数と、
+帯域ごとの送信数・間引き数・累積バイトを表示する。
+
+```bash
+KRAPITION_MMO=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=480 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+```
+
+- 16 秒（30fps・480 フレーム）で near 約 247 バッチ・mid 約 82・far 約 25
+- 描画はサーバ側ワールドではなくクライアントが受信した最新スナップショットを使う
+  （更新されない間のフレームは前回の位置のまま＝間引きの見た目）
+- エンコードは resize デモと同じ（1440p 撮影 → lanczos で 720p、bt709・tv）
 
 ## 3. テスト・計測
 

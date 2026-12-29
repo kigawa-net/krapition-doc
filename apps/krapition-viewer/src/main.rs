@@ -26,6 +26,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 mod balance;
+mod mmo;
 mod resize;
 mod weapon;
 
@@ -1313,6 +1314,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var("KRAPITION_RESIZE").map(|v| v == "1").unwrap_or(false) {
         return resize::run_capture_resize(&dir, frames);
+    }
+    if std::env::var("KRAPITION_MMO").map(|v| v == "1").unwrap_or(false) {
+        return mmo::run_capture_mmo(&dir, frames);
     }
     let cluster = std::env::var("KRAPITION_NODES").map(|v| v == "2").unwrap_or(false);
     let glow = std::env::var("KRAPITION_GLOW").map(|v| v == "1").unwrap_or(false);

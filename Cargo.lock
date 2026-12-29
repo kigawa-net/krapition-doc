@@ -1434,6 +1434,7 @@ dependencies = [
  "krapition-generator",
  "krapition-metrics",
  "krapition-physics",
+ "krapition-protocol",
  "krapition-region",
  "krapition-renderer",
  "pollster",
