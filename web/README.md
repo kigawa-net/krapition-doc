@@ -60,6 +60,18 @@ URL パラメータ:
 - `meshes.bin`: 全メッシュの頂点（1 頂点 = pos3 + normal3 + color4 の f32 × 10）
 - `world.json`: メッシュ頂点数・チャンク定義・静的エンティティ・歩く人物・周囲の植生・雲・ツアー経路・フォグ設定
 
+## k8s デプロイ用のコンテナイメージ
+
+`web/Dockerfile` は `nginx:alpine` に静的ファイルを焼き込むだけのイメージです:
+
+```bash
+docker build -t harbor.kigawa.net/private/krapition-web:main-<sha> -f web/Dockerfile web
+docker push harbor.kigawa.net/private/krapition-web:main-<sha>
+```
+
+このイメージは kigawa-net-k8s の `krapition/main/` で
+`https://krapition.kigawa.net/` としてデプロイする。
+
 ## アセットの再生成
 
 `mmo_real.rs` の世界やモデルを変更したら、Rust 版で書き出し直します:
