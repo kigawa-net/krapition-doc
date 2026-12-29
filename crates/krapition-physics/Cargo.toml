@@ -10,3 +10,4 @@ name = "krapition_physics"
 krapition-ecs = { path = "../krapition-ecs" }
 krapition-collision = { path = "../krapition-collision" }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11.3"

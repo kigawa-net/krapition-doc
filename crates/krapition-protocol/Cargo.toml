@@ -10,3 +10,4 @@ name = "krapition_protocol"
 krapition-physics = { path = "../krapition-physics" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
+sha2 = "0.11.3"

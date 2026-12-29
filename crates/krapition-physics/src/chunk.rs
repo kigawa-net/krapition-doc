@@ -29,6 +29,10 @@ pub struct Snapshot {
     pub world: World,
     /// Gravity is part of the chunk config so migration restores it.
     pub gravity: [f64; 3],
+    /// Hash chain over applied events up to `seq` (trustless delivery,
+    /// docs/verifiable-delivery.md). Carried by snapshots so replicas and
+    /// migrated chunks share the same history commitment.
+    pub history_hash: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -42,6 +46,9 @@ pub struct Chunk {
     /// seq of the newest compacted-away entry (0 = nothing compacted).
     /// `log[i].seq == log_base + i + 1` always holds.
     log_base: u64,
+    /// Deterministic hash chain over every applied event (plus genesis and
+    /// split markers). See `commit.rs`.
+    history_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +70,7 @@ impl std::error::Error for StepError {}
 
 impl Chunk {
     pub fn new(world: World, gravity: [f64; 3]) -> Self {
+        let history_hash = crate::commit::genesis_history_hash(&world, gravity);
         Self {
             world,
             queue: EventQueue::new(),
@@ -71,12 +79,20 @@ impl Chunk {
             gravity,
             log: Vec::new(),
             log_base: 0,
+            history_hash,
         }
     }
 
     /// 分割で子チャンクを作る: world と重力を引き継ぎ、時計（time）を元チャンクに揃える。
     /// seq / log は 0 から始まる（新しいチャンクのログは独立）。
     pub fn new_split(parent: &Chunk, world: World) -> Self {
+        let history_hash = crate::commit::split_history_hash(
+            parent.history_hash,
+            parent.seq,
+            &world,
+            parent.time,
+            parent.gravity,
+        );
         Self {
             world,
             queue: EventQueue::new(),
@@ -85,6 +101,7 @@ impl Chunk {
             gravity: parent.gravity,
             log: Vec::new(),
             log_base: 0,
+            history_hash,
         }
     }
 
@@ -111,6 +128,16 @@ impl Chunk {
     /// (0 when the log still starts at seq 1).
     pub fn log_base(&self) -> u64 {
         self.log_base
+    }
+
+    /// Hash chain over applied events (see `commit.rs`).
+    pub fn history_hash(&self) -> [u8; 32] {
+        self.history_hash
+    }
+
+    /// Canonical commitment to this chunk's full state (see `commit.rs`).
+    pub fn state_hash(&self) -> [u8; 32] {
+        crate::commit::state_hash(&self.world, self.time, self.seq, self.gravity)
     }
 
     /// Drop oldest log entries, keeping the newest `keep`. Records
@@ -148,7 +175,8 @@ impl Chunk {
         Ok(())
     }
 
-    fn apply(&mut self, event: Event) {
+    /// Apply one already-ordered event (also used by replay verification).
+    pub(crate) fn apply_event(&mut self, event: Event) {
         let id = event.id.0;
         match &event.kind {
             EventKind::Force { entity, impulse } => {
@@ -159,6 +187,13 @@ impl Chunk {
             EventKind::Nop => {}
         }
         self.seq += 1;
+        self.history_hash = crate::commit::next_history_hash(
+            self.history_hash,
+            self.seq,
+            event.time,
+            id,
+            &event.kind,
+        );
         self.log.push(AppliedEvent {
             seq: self.seq,
             time: event.time,
@@ -175,7 +210,7 @@ impl Chunk {
             }
             let ev = self.queue.pop().expect("peeked event vanished");
             self.advance_to(ev.time)?;
-            self.apply(ev);
+            self.apply_event(ev);
         }
         self.advance_to(t)
     }
@@ -186,6 +221,7 @@ impl Chunk {
             seq: self.seq,
             world: self.world.clone(),
             gravity: self.gravity,
+            history_hash: self.history_hash,
         }
     }
 
@@ -199,6 +235,7 @@ impl Chunk {
         self.seq = snap.seq;
         self.world = snap.world.clone();
         self.gravity = snap.gravity;
+        self.history_hash = snap.history_hash;
         // Log indexes shift under compaction: log[i].seq == log_base + i + 1.
         let keep = snap.seq.saturating_sub(self.log_base) as usize;
         self.log.truncate(keep.min(self.log.len()));

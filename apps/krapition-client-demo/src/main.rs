@@ -145,6 +145,7 @@ async fn main() {
         let sent_b = b.deliver_client_snapshots(round).await;
         for _ in 0..sent_a {
             let snap = recv_snapshot(&mut stream_a).await;
+            assert!(snap.verify_commit(), "snapshot content commit must verify");
             let tier = DeliveryTier::from_u8(snap.tier).expect("valid tier");
             assert_eq!(snap.entities.len(), ENTITIES, "chunk {}", snap.chunk);
             assert_eq!(snap.round, round);
@@ -160,6 +161,7 @@ async fn main() {
         }
         for _ in 0..sent_b {
             let snap = recv_snapshot(&mut stream_b).await;
+            assert!(snap.verify_commit(), "snapshot content commit must verify");
             assert_eq!(snap.chunk, 3);
             assert_eq!(snap.tier, DeliveryTier::Far as u8);
             assert_eq!(snap.entities.len(), ENTITIES);
@@ -184,6 +186,7 @@ async fn main() {
 
     println!("rounds: {ROUNDS}, viewpoint: {VIEWPOINT:?}");
     println!("received: near={} mid={} far={} (total={received})", got[0].len(), got[1].len(), got[2].len());
+    println!("verified snapshots (SHA-256 content commit): {received}");
     println!("near rounds: {:?}", got[0]);
     println!("mid  rounds: {:?}", got[1]);
     println!("far  rounds: {:?}", got[2]);

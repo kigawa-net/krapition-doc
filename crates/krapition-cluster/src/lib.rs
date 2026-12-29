@@ -38,6 +38,7 @@ pub mod tls;
 pub mod topology;
 pub mod transport;
 pub mod uri;
+pub mod verification;
 
 pub use boundary::Neighbor;
 pub use membership::Membership;
@@ -46,4 +47,8 @@ pub use delivery::{DeliveryStats, DeliveryTier};
 pub use node::{Node, RoleEvents, TlsFailures};
 pub use topology::Topology;
 pub use uri::{EntityUri, NodeHint, ParseError, ResolveOutcome, choose_next, resolve_loop};
+pub use verification::{
+    Agreement, CommitGroup, NodeCommitment, SnapshotVerifyError, check_commitments,
+    verify_client_snapshot, verify_proof,
+};
 pub use node_id::NodeId;

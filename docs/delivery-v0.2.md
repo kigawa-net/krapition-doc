@@ -79,6 +79,10 @@ cm 精度が要るのは near のみ、という切り分けが tier の本質�
 - クライアントは TCP 接続して `Message::Viewpoint { position }` を送るだけ
   （位置のみ。距離判定はチャンク所有ノードが行う）。接続先ノードは
   `viewpoints` に保持し、切断時に掃除する
+- protocol v7 以降、`ClientSnapshot` は `epoch`/`seq`/`state_hash`/
+  `history_hash`/`commit`（SHA-256 内容コミット）も運ぶ。クライアントは
+  単一サーバーを信頼せずに内容・独立ノード照合・決定論リプレイで検証できる
+  （[`docs/verifiable-delivery.md`](./verifiable-delivery.md)）
 - `Node::deliver_client_snapshots(round)` が所有 Active チャンクについて
   `Message::ClientSnapshot { chunk, round, tier, time, entities }` を送る。
   `entities` は境界 ghost と同じ `GhostEntity` 射影（ID 昇順・full-state）
