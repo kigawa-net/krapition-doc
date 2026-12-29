@@ -96,7 +96,7 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_BALANCE=1` | 負荷均衡デモ（3チャンク/2ノード・撮影専用） |
 | `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
 | `KRAPITION_MMO=1` | MMO クライアント配信デモ（near/mid/far 間引き・実クライアント接続・撮影専用） |
-| `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用） |
+| `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用。`KRAPITION_CAPTURE` なしならウィンドウで操作可） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -185,6 +185,23 @@ KRAPITION_MMO_WORLD=1 KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=480 \
 - 16 秒（30fps）で near 約 247 / mid 約 82 / far 約 25 バッチ
 - HUD にチャンク別の距離・tier・最終更新・受信回数と帯域別の送信数・
   間引き数・KB を表示、地面手前に C1/C2/C3 の tier ラベル
+
+#### ウィンドウで操作する（撮影なし）
+
+`KRAPITION_CAPTURE` を付けずに `KRAPITION_MMO_WORLD=1` で起動すると、
+同じ 2 ノード TCP メッシュ + 実 TCP クライアントで世界が動き、カメラを
+操作して探索できる。
+
+```bash
+KRAPITION_MMO_WORLD=1 cargo run --release -p krapition-viewer
+```
+
+- 左ドラッグ: 注視点の周りを回転（yaw/pitch）
+- ホイール: ズーム（距離 15〜450m）
+- W/A/S/D: 注視点を前後左右へ移動、Q/E: 下/上へ移動
+- シミュレーションは表示 1 フレームにつき 1 ステップだけ進む（処理落ちで溜めない）
+- 描画は撮影と同じくクライアントが受信した最新 `ClientSnapshot` から組み立てる
+  （HUD に注視点・距離・カメラ高さを表示）
 
 ## 3. テスト・計測
 

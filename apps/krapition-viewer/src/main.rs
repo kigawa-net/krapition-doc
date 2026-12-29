@@ -4,7 +4,9 @@
 //! Requires a GPU + display to run. Headless CI only compile-checks this
 //! binary (`cargo check -p krapition-viewer`).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use glam::{Vec3, Vec4};
@@ -208,10 +210,35 @@ struct App {
     weapon_dir: [f64; 3],
     /// AUTOTEST の発火済みビット（pulse を一度だけにする）
     sb_at_fired: u32,
+    /// MMO ワールドのモデル表示（KRAPITION_MMO_WORLD=1、ウィンドウで操作）
+    mmo_world: bool,
+    mmo_snap: Option<Arc<RwLock<mmo_world::MmoWorldSnap>>>,
+    mmo_tick: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    mmo_stop: Option<Arc<AtomicBool>>,
+    mmo_handle: Option<JoinHandle<()>>,
+    /// カメラの注視点・向き（yaw=0 で +z から -z を見る）・距離
+    mmo_target: Vec3,
+    mmo_yaw: f32,
+    mmo_pitch: f32,
+    mmo_dist: f32,
+    mmo_dragging: bool,
+    mmo_last_cursor: Option<(f32, f32)>,
+    /// W/S/A/D/Q/E の押下状態
+    mmo_keys: [bool; 6],
+    /// シミュレーションに要求済みの step（1 フレームに 1 ステップに抑える）
+    mmo_ticked_step: usize,
 }
 
 impl App {
     fn new() -> Self {
+        let mmo_world = std::env::var("KRAPITION_MMO_WORLD")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let mesh_set = if mmo_world {
+            mmo_world::mesh_set()
+        } else {
+            weapon::mesh_set()
+        };
         Self {
             window: None,
             renderer: None,
@@ -247,9 +274,22 @@ impl App {
             weapon_state: None,
             objects: Vec::new(),
             sb_weapon_seed: 0,
-            mesh_set: weapon::mesh_set(),
+            mesh_set,
             weapon_dir: [0.0, 1.0, 0.0],
             sb_at_fired: 0,
+            mmo_world,
+            mmo_snap: None,
+            mmo_tick: None,
+            mmo_stop: None,
+            mmo_handle: None,
+            mmo_target: Vec3::new(90.0, 6.0, 32.0),
+            mmo_yaw: 0.0,
+            mmo_pitch: 0.343,
+            mmo_dist: 150.0,
+            mmo_dragging: false,
+            mmo_last_cursor: None,
+            mmo_keys: [false; 6],
+            mmo_ticked_step: 0,
             room: std::env::var("KRAPITION_ROOM").map(|v| v == "1").unwrap_or(false),
             sb_point_px: None,
             sb_lmb: false,
@@ -278,6 +318,10 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        if self.mmo_world {
+            self.redraw_mmo_world();
+            return;
+        }
         let (Some(window), Some(renderer), Some(chunk)) =
             (&self.window, &mut self.renderer, &mut self.chunk)
         else {
@@ -878,6 +922,157 @@ impl App {
     }
 }
 
+impl App {
+    /// MMO ワールド（KRAPITION_MMO_WORLD=1）のウィンドウ描画。
+    /// シミュレーションは実 TCP 2 ノード + クライアントの別スレッドで動き、
+    /// ここでは最新スナップショットのエンティティからモデルを組み立てて描く。
+    fn redraw_mmo_world(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let Some(snap_arc) = self.mmo_snap.clone() else {
+            return;
+        };
+        // シミュレーションは 1 フレームに 1 ステップだけ進める（処理落ちで溜めない）
+        {
+            let step = snap_arc.read().unwrap().step;
+            if step >= self.mmo_ticked_step {
+                if let Some(tx) = &self.mmo_tick {
+                    let _ = tx.send(());
+                }
+                self.mmo_ticked_step = step + 1;
+            }
+        }
+        // カメラ操作: W/A/S/D 移動、Q/E 上下、ドラッグ回転、ホイールズーム
+        let dt = 1.0 / 60.0_f32;
+        let speed = (self.mmo_dist * 0.45).max(20.0) * dt;
+        let (sy, cy) = (self.mmo_yaw.sin(), self.mmo_yaw.cos());
+        let fwd_flat = Vec3::new(-sy, 0.0, -cy);
+        let right_flat = Vec3::new(cy, 0.0, -sy);
+        if self.mmo_keys[0] {
+            self.mmo_target += fwd_flat * speed;
+        }
+        if self.mmo_keys[1] {
+            self.mmo_target -= fwd_flat * speed;
+        }
+        if self.mmo_keys[2] {
+            self.mmo_target -= right_flat * speed;
+        }
+        if self.mmo_keys[3] {
+            self.mmo_target += right_flat * speed;
+        }
+        if self.mmo_keys[4] {
+            self.mmo_target.y -= speed;
+        }
+        if self.mmo_keys[5] {
+            self.mmo_target.y += speed;
+        }
+        self.mmo_target.x = self.mmo_target.x.clamp(-20.0, 200.0);
+        self.mmo_target.y = self.mmo_target.y.clamp(0.0, 60.0);
+        self.mmo_target.z = self.mmo_target.z.clamp(-20.0, 80.0);
+
+        let size = window.inner_size();
+        let cw = size.width.max(1);
+        let ch = size.height.max(1);
+        let ppp = window.scale_factor() as f32;
+        let cp = self.mmo_pitch.cos();
+        let eye = self.mmo_target
+            + Vec3::new(
+                cp * self.mmo_yaw.sin(),
+                self.mmo_pitch.sin(),
+                cp * self.mmo_yaw.cos(),
+            ) * self.mmo_dist;
+        let camera = Camera {
+            eye,
+            target: self.mmo_target,
+            up: Vec3::Y,
+            fov_y_rad: 0.88,
+            aspect: cw as f32 / ch as f32,
+            near: 0.1,
+            far: 1200.0,
+        };
+        let s = snap_arc.read().unwrap().clone();
+        let vp = camera.view_proj();
+        let frustum = Frustum::from_view_proj(vp);
+        let by_mesh = mmo_world::build_by_mesh(self.mesh_set.len(), &s.entities, &frustum);
+        let fwd = (camera.target - camera.eye).normalize();
+        let right = fwd.cross(camera.up).normalize();
+        let up = right.cross(fwd).normalize();
+        let cols = vp.to_cols_array_2d();
+
+        let cam_info = format!(
+            "カメラ 注視点 ({:.0}, {:.0}, {:.0}) / 距離 {:.0}m / 高さ {:.0}",
+            self.mmo_target.x,
+            self.mmo_target.y,
+            self.mmo_target.z,
+            self.mmo_dist,
+            eye.y
+        );
+        let egui_state = self.egui_state.as_mut().unwrap();
+        let raw_input = egui_state.take_egui_input(window.as_ref());
+        let gpu_v = "wgpu（ウィンドウ）".to_string();
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            mmo_world::draw_overlay(
+                ctx,
+                cw,
+                ch,
+                ppp,
+                &vp,
+                &s,
+                s.step as f64 / 60.0,
+                &gpu_v,
+                true,
+                Some(&cam_info),
+            );
+        });
+        egui_state.handle_platform_output(window.as_ref(), full_output.platform_output);
+        let paint_jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [cw, ch],
+            pixels_per_point: ppp,
+        };
+        let frame = EguiFrame {
+            jobs: &paint_jobs,
+            textures_delta: &full_output.textures_delta,
+            screen,
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if renderer
+            .render(cols, right.to_array(), up.to_array(), &[], &by_mesh, Some(frame))
+            .is_err()
+        {
+            return;
+        }
+        self.frames += 1;
+        let elapsed = self.last_frame.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            self.last_fps = self.frames as f64 / elapsed;
+            window.set_title(&format!(
+                "krapition MMO world | {} entities | {:.0} fps",
+                s.entities.len(),
+                self.last_fps
+            ));
+            self.frames = 0;
+            self.last_frame = Instant::now();
+        }
+        window.request_redraw();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.mmo_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.mmo_tick = None;
+        if let Some(h) = self.mmo_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -908,6 +1103,28 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
+
+        if self.mmo_world {
+            let snap = Arc::new(RwLock::new(mmo_world::MmoWorldSnap::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tick_tx, tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let handle = mmo_world::spawn_mmo_world_thread(tick_rx, snap.clone(), stop.clone());
+            self.mmo_snap = Some(snap);
+            self.mmo_tick = Some(tick_tx);
+            self.mmo_stop = Some(stop);
+            self.mmo_handle = Some(handle);
+            self.mmo_ticked_step = 0;
+            self.camera = Camera {
+                eye: Vec3::new(90.0, 56.0, 182.0),
+                target: Vec3::new(90.0, 6.0, 32.0),
+                up: Vec3::Y,
+                fov_y_rad: 0.88,
+                aspect: size.width as f32 / size.height.max(1) as f32,
+                near: 0.1,
+                far: 1200.0,
+            };
+            return;
+        }
 
         let mut world = krapition_ecs::World::new();
         if self.sandbox && self.room {
@@ -1007,12 +1224,34 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::CursorMoved { position, .. } => {
-                self.sb_point_px = Some((position.x as f32, position.y as f32));
+                let pos = (position.x as f32, position.y as f32);
+                if self.mmo_world {
+                    if self.mmo_dragging {
+                        if let Some((lx, ly)) = self.mmo_last_cursor {
+                            self.mmo_yaw -= (pos.0 - lx) * 0.005;
+                            self.mmo_pitch =
+                                (self.mmo_pitch - (pos.1 - ly) * 0.005).clamp(0.05, 1.45);
+                        }
+                    }
+                    self.mmo_last_cursor = Some(pos);
+                }
+                self.sb_point_px = Some(pos);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 match (button, state) {
-                    (MouseButton::Left, ElementState::Pressed) => self.sb_lmb = true,
-                    (MouseButton::Left, ElementState::Released) => self.sb_lmb = false,
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        self.sb_lmb = true;
+                        if self.mmo_world {
+                            self.mmo_dragging = true;
+                            self.mmo_last_cursor = self.sb_point_px;
+                        }
+                    }
+                    (MouseButton::Left, ElementState::Released) => {
+                        self.sb_lmb = false;
+                        if self.mmo_world {
+                            self.mmo_dragging = false;
+                        }
+                    }
                     (MouseButton::Right, ElementState::Pressed) => self.sb_rmb = true,
                     (MouseButton::Right, ElementState::Released) => self.sb_rmb = false,
                     _ => {}
@@ -1020,6 +1259,17 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
+                if self.mmo_world {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyW) => self.mmo_keys[0] = pressed,
+                        PhysicalKey::Code(KeyCode::KeyS) => self.mmo_keys[1] = pressed,
+                        PhysicalKey::Code(KeyCode::KeyA) => self.mmo_keys[2] = pressed,
+                        PhysicalKey::Code(KeyCode::KeyD) => self.mmo_keys[3] = pressed,
+                        PhysicalKey::Code(KeyCode::KeyQ) => self.mmo_keys[4] = pressed,
+                        PhysicalKey::Code(KeyCode::KeyE) => self.mmo_keys[5] = pressed,
+                        _ => {}
+                    }
+                }
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Space) => self.sb_pour_held = pressed,
                     PhysicalKey::Code(KeyCode::KeyE) => self.sb_erase = pressed,
@@ -1071,7 +1321,11 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                self.sb_zoom = (self.sb_zoom * (1.0 + dy * 0.12)).clamp(0.4, 3.0);
+                if self.mmo_world {
+                    self.mmo_dist = (self.mmo_dist * (1.0 - dy * 0.12)).clamp(15.0, 450.0);
+                } else {
+                    self.sb_zoom = (self.sb_zoom * (1.0 + dy * 0.12)).clamp(0.4, 3.0);
+                }
             }
             _ => {}
         }

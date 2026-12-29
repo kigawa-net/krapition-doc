@@ -171,7 +171,7 @@ fn octa_obj() -> String {
     obj_from(&v, &f)
 }
 
-fn mesh_set() -> MeshSet {
+pub fn mesh_set() -> MeshSet {
     let srcs = [
         cube_obj(),
         pyramid_obj(),
@@ -1205,7 +1205,7 @@ fn add_terrain(by_mesh: &mut [Vec<MeshInstance>]) {
     );
 }
 
-fn build_by_mesh(
+pub fn build_by_mesh(
     mesh_len: usize,
     entities: &[(u128, [f32; 3])],
     frustum: &Frustum,
@@ -1222,7 +1222,146 @@ fn build_by_mesh(
     by_mesh
 }
 
+/// クライアント HUD とワールド上のラベルを描く（撮影・ウィンドウ共通）。
+pub fn draw_overlay(
+    ctx: &egui::Context,
+    screen_w: u32,
+    screen_h: u32,
+    ppp: f32,
+    vp: &glam::Mat4,
+    snap: &MmoWorldSnap,
+    sim_time: f64,
+    gpu: &str,
+    interactive: bool,
+    cam_info: Option<&str>,
+) {
+    let logical_w = screen_w as f32 / ppp;
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("mmo_world_labels"),
+    ));
+    for c in &snap.chunks {
+        let tier = DeliveryTier::from_u8(c.tier).unwrap_or(DeliveryTier::Near);
+        let cx = ((c.min_x + c.max_x) / 2.0) as f32;
+        if let Some(q) = crate::room_project(
+            vp,
+            [cx, 0.0, 64.0],
+            screen_w as f32,
+            screen_h as f32,
+            ppp,
+        ) {
+            painter.text(
+                q,
+                egui::Align2::CENTER_TOP,
+                format!("C{} {}", c.id, tier.name()),
+                egui::FontId::proportional(19.0),
+                tier_color(tier),
+            );
+        }
+    }
+    if let Some(q) = crate::room_project(
+        vp,
+        [VIEWPOINT[0] as f32, 9.0, VIEWPOINT[2] as f32],
+        screen_w as f32,
+        screen_h as f32,
+        ppp,
+    ) {
+        let col = egui::Color32::from_rgb(255, 255, 255);
+        painter.circle_stroke(q, 11.0, egui::Stroke::new(2.0_f32, col));
+        painter.line_segment(
+            [q + egui::vec2(-16.0, 0.0), q + egui::vec2(16.0, 0.0)],
+            egui::Stroke::new(1.0_f32, col),
+        );
+        painter.line_segment(
+            [q + egui::vec2(0.0, -16.0), q + egui::vec2(0.0, 16.0)],
+            egui::Stroke::new(1.0_f32, col),
+        );
+        painter.text(
+            q + egui::vec2(15.0, -15.0),
+            egui::Align2::LEFT_BOTTOM,
+            "視点",
+            egui::FontId::proportional(16.0),
+            col,
+        );
+    }
+
+    let own = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("mmo_world_own"),
+    ));
+    own.text(
+        egui::pos2(logical_w - 8.0, 18.0),
+        egui::Align2::RIGHT_TOP,
+        "ノードA: C1, C2",
+        egui::FontId::proportional(17.0),
+        egui::Color32::from_rgb(255, 176, 92),
+    );
+    own.text(
+        egui::pos2(logical_w - 8.0, 42.0),
+        egui::Align2::RIGHT_TOP,
+        "ノードB: C3",
+        egui::FontId::proportional(17.0),
+        egui::Color32::from_rgb(120, 196, 255),
+    );
+
+    egui::Window::new("MMO world — モデル表示と near/mid/far クライアント配信")
+        .fixed_pos(egui::pos2(16.0, 16.0))
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "round {} / step {} / sim {:.2}s   視点 ({:.0}, {:.0}, {:.0})",
+                snap.round, snap.step, sim_time, VIEWPOINT[0], VIEWPOINT[1], VIEWPOINT[2]
+            ));
+            if let Some(cam) = cam_info {
+                ui.label(cam);
+            }
+            ui.separator();
+            for c in &snap.chunks {
+                let tier = DeliveryTier::from_u8(c.tier).unwrap_or(DeliveryTier::Near);
+                let owner = if c.owner == 0 { "A" } else { "B" };
+                ui.horizontal(|ui| {
+                    ui.colored_label(tier_color(tier), format!("C{} [{owner}]", c.id));
+                    ui.label(format!("距離 {:.0}m", c.distance));
+                    ui.colored_label(
+                        tier_color(tier),
+                        format!("{}（{}）", tier.name(), tier_rate(tier)),
+                    );
+                    ui.label(format!(
+                        "最終 R{} / 受信 {}回 / {} e",
+                        c.last_round, c.recv_count, c.entities
+                    ));
+                });
+            }
+            ui.separator();
+            for tier in [DeliveryTier::Near, DeliveryTier::Mid, DeliveryTier::Far] {
+                let i = tier.index();
+                ui.colored_label(
+                    tier_color(tier),
+                    format!(
+                        "{:<4} 送信 {:<4} 間引き {:<4} {:>7.1} KB",
+                        tier.name(),
+                        snap.sent[i],
+                        snap.skipped[i],
+                        snap.bytes[i] as f64 / 1000.0
+                    ),
+                );
+            }
+            ui.separator();
+            ui.label(format!("状態: {}", snap.phase));
+            if interactive {
+                ui.separator();
+                ui.label("カメラ: 左ドラッグ 回転 / ホイール ズーム");
+                ui.label("        W/A/S/D 移動 / Q 下へ / E 上へ");
+            } else {
+                ui.label("描画 = 実 TCP クライアントが受信した最新スナップショット（人物はサーバで歩行）");
+                ui.label("緑=near は滑らか / 黄=mid は 1/3 / 赤=far は 1/10 で人物の更新が粗い");
+                ui.label("モデル種別はエンティティ ID の下位 8bit（家/木/塔/水晶/人物など）");
+            }
+            ui.label(format!("GPU: {gpu}"));
+        });
+}
+
 // ===== 画面なし撮影 =====
+
 
 pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std::error::Error>> {
     let (cw, ch) = std::env::var("KRAPITION_CAPTURE_SIZE")
@@ -1274,22 +1413,10 @@ pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std
                 std::thread::sleep(Duration::from_millis(1));
             }
             sim_time = expect as f64 / 30.0;
-            let (entities, step, round, chunks, sent, skipped, bytes, phase) = {
-                let s = snap.read().unwrap();
-                (
-                    s.entities.clone(),
-                    s.step,
-                    s.round,
-                    s.chunks.clone(),
-                    s.sent,
-                    s.skipped,
-                    s.bytes,
-                    s.phase.clone(),
-                )
-            };
+            let s = snap.read().unwrap().clone();
             let camera = make_camera((sim_time * 0.55).sin() as f32 * 0.07);
             let frustum = Frustum::from_view_proj(camera.view_proj());
-            let by_mesh = build_by_mesh(mset.len(), &entities, &frustum);
+            let by_mesh = build_by_mesh(mset.len(), &s.entities, &frustum);
             let vp = camera.view_proj();
             let fwd = (camera.target - camera.eye).normalize();
             let right = fwd.cross(camera.up).normalize();
@@ -1299,122 +1426,24 @@ pub fn run_capture_mmo_world(dir: &str, frames: usize) -> Result<(), Box<dyn std
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
-                    egui::vec2(cw as f32, ch as f32),
+                    egui::vec2(cw as f32 / ppp, ch as f32 / ppp),
                 )),
                 time: Some(sim_time),
                 ..Default::default()
             };
             let full_output = egui_ctx.run(raw_input, |ctx| {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Background,
-                    egui::Id::new("mmo_world_labels"),
-                ));
-                for c in &chunks {
-                    let tier = DeliveryTier::from_u8(c.tier).unwrap_or(DeliveryTier::Near);
-                    let cx = ((c.min_x + c.max_x) / 2.0) as f32;
-                    if let Some(q) =
-                        crate::room_project(&vp, [cx, 0.0, 64.0], cw as f32, ch as f32, ppp)
-                    {
-                        painter.text(
-                            q,
-                            egui::Align2::CENTER_TOP,
-                            format!("C{} {}", c.id, tier.name()),
-                            egui::FontId::proportional(19.0),
-                            tier_color(tier),
-                        );
-                    }
-                }
-                if let Some(q) = crate::room_project(
-                    &vp,
-                    [VIEWPOINT[0] as f32, 9.0, VIEWPOINT[2] as f32],
-                    cw as f32,
-                    ch as f32,
+                draw_overlay(
+                    ctx,
+                    cw,
+                    ch,
                     ppp,
-                ) {
-                    let col = egui::Color32::from_rgb(255, 255, 255);
-                    painter.circle_stroke(q, 11.0, egui::Stroke::new(2.0_f32, col));
-                    painter.line_segment(
-                        [q + egui::vec2(-16.0, 0.0), q + egui::vec2(16.0, 0.0)],
-                        egui::Stroke::new(1.0_f32, col),
-                    );
-                    painter.line_segment(
-                        [q + egui::vec2(0.0, -16.0), q + egui::vec2(0.0, 16.0)],
-                        egui::Stroke::new(1.0_f32, col),
-                    );
-                    painter.text(
-                        q + egui::vec2(15.0, -15.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        "視点",
-                        egui::FontId::proportional(16.0),
-                        col,
-                    );
-                }
-
-                let own = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("mmo_world_own"),
-                ));
-                own.text(
-                    egui::pos2(1272.0, 18.0),
-                    egui::Align2::RIGHT_TOP,
-                    "ノードA: C1, C2",
-                    egui::FontId::proportional(17.0),
-                    egui::Color32::from_rgb(255, 176, 92),
+                    &vp,
+                    &s,
+                    sim_time,
+                    &gpu_v,
+                    false,
+                    None,
                 );
-                own.text(
-                    egui::pos2(1272.0, 42.0),
-                    egui::Align2::RIGHT_TOP,
-                    "ノードB: C3",
-                    egui::FontId::proportional(17.0),
-                    egui::Color32::from_rgb(120, 196, 255),
-                );
-
-                egui::Window::new("MMO world — モデル表示と near/mid/far クライアント配信")
-                    .fixed_pos(egui::pos2(16.0, 16.0))
-                    .show(ctx, |ui| {
-                        ui.label(format!(
-                            "round {round} / step {step} / sim {:.2}s   視点 ({:.0}, {:.0}, {:.0})",
-                            sim_time, VIEWPOINT[0], VIEWPOINT[1], VIEWPOINT[2]
-                        ));
-                        ui.separator();
-                        for c in &chunks {
-                            let tier =
-                                DeliveryTier::from_u8(c.tier).unwrap_or(DeliveryTier::Near);
-                            let owner = if c.owner == 0 { "A" } else { "B" };
-                            ui.horizontal(|ui| {
-                                ui.colored_label(tier_color(tier), format!("C{} [{owner}]", c.id));
-                                ui.label(format!("距離 {:.0}m", c.distance));
-                                ui.colored_label(
-                                    tier_color(tier),
-                                    format!("{}（{}）", tier.name(), tier_rate(tier)),
-                                );
-                                ui.label(format!(
-                                    "最終 R{} / 受信 {}回 / {} e",
-                                    c.last_round, c.recv_count, c.entities
-                                ));
-                            });
-                        }
-                        ui.separator();
-                        for tier in [DeliveryTier::Near, DeliveryTier::Mid, DeliveryTier::Far] {
-                            let i = tier.index();
-                            ui.colored_label(
-                                tier_color(tier),
-                                format!(
-                                    "{:<4} 送信 {:<4} 間引き {:<4} {:>7.1} KB",
-                                    tier.name(),
-                                    sent[i],
-                                    skipped[i],
-                                    bytes[i] as f64 / 1000.0
-                                ),
-                            );
-                        }
-                        ui.separator();
-                        ui.label(format!("状態: {phase}"));
-                        ui.label("描画 = 実 TCP クライアントが受信した最新スナップショット（人物はサーバで歩行）");
-                        ui.label("緑=near は滑らか / 黄=mid は 1/3 / 赤=far は 1/10 で人物の更新が粗い");
-                        ui.label("モデル種別はエンティティ ID の下位 8bit（家/木/塔/水晶/人物など）");
-                        ui.label(format!("GPU: {gpu_v}"));
-                    });
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
             let frame = EguiFrame {
