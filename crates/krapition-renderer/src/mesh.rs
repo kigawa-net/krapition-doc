@@ -9,12 +9,15 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// 頂点（位置 + 法線）。非インデックスの三角形リスト（フラット法線）。
+/// 頂点（位置 + 法線 + 頂点色）。非インデックスの三角形リスト。
+/// `color.a` は発光フラグ（1.0 = 通常のライティング、0.0 = 空・発光など
+/// ライティングとフォグを掛けない）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    pub color: [f32; 4],
 }
 
 /// 読み込んだメッシュ。`radius` は原点からの最遠距離（バウンディング用）。
@@ -79,10 +82,21 @@ impl Mesh {
                         vertices.push(MeshVertex {
                             position: p,
                             normal: n,
+                            color: [1.0, 1.0, 1.0, 1.0],
                         });
                     }
                 }
             }
+        }
+        Mesh { vertices, radius }
+    }
+
+    /// 直接生成した頂点リストからメッシュを作る（プロシージャル生成用）。
+    pub fn from_vertices(vertices: Vec<MeshVertex>) -> Mesh {
+        let mut radius = 0.0f32;
+        for v in &vertices {
+            let p = v.position;
+            radius = radius.max((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt());
         }
         Mesh { vertices, radius }
     }
@@ -99,15 +113,18 @@ pub struct MeshSet {
 
 impl MeshSet {
     pub fn from_sources(sources: &[&str]) -> MeshSet {
-        let mut meshes = Vec::with_capacity(sources.len());
-        let mut ranges = Vec::with_capacity(sources.len());
+        let meshes: Vec<Mesh> = sources.iter().map(|s| Mesh::from_obj(s)).collect();
+        MeshSet::from_meshes(meshes)
+    }
+
+    /// 直接生成したメッシュ群からセットを作る。
+    pub fn from_meshes(meshes: Vec<Mesh>) -> MeshSet {
+        let mut ranges = Vec::with_capacity(meshes.len());
         let mut offset = 0u32;
-        for src in sources {
-            let m = Mesh::from_obj(src);
+        for m in &meshes {
             let n = m.vertices.len() as u32;
             ranges.push((offset, n));
             offset += n;
-            meshes.push(m);
         }
         MeshSet { meshes, ranges }
     }
@@ -310,20 +327,26 @@ struct Uniforms {
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
     light: vec4<f32>,
+    // x=フォグ開始距離 y=終了距離 z=強さ w=リアル照明(0/1)
+    fog: vec4<f32>,
+    fog_col: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) ipos: vec3<f32>,
-    @location(3) iscale: vec3<f32>,
-    @location(4) irot: vec4<f32>,
-    @location(5) icol: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) ipos: vec3<f32>,
+    @location(4) iscale: vec3<f32>,
+    @location(5) irot: vec4<f32>,
+    @location(6) icol: vec4<f32>,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
+    @location(1) depth: f32,
+    @location(2) fog_enabled: f32,
 };
 
 fn qrot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -337,18 +360,32 @@ fn vs(in: VsIn) -> VsOut {
     let world = qrot(in.irot, local) + in.ipos;
     var out: VsOut;
     out.clip = u.vp * vec4<f32>(world, 1.0);
+    out.depth = out.clip.w;
     let n = normalize(qrot(in.irot, in.normal));
     let l = normalize(u.light.xyz);
     let diff = max(dot(n, l), 0.0);
-    // 環境光は上向きをやや明るく（下向きは暗い = 影のふり）
-    let amb = 0.40 + 0.12 * n.y;
-    out.color = in.icol.rgb * (amb + 0.62 * diff);
+    let base = in.color.rgb * in.icol.rgb;
+    // 頂点色の alpha は発光フラグ（0 でライティングなし = 空・灯り）
+    let unlit = clamp(1.0 - in.color.a * in.icol.a, 0.0, 1.0);
+    out.fog_enabled = 1.0 - unlit;
+    // 既存シーンと同じランバート
+    let amb_old = 0.40 + 0.12 * n.y;
+    let lit_old = amb_old + 0.62 * diff;
+    // リアル照明: 暖かい太陽 + 青い空の環境光
+    let sky = vec3<f32>(0.62, 0.74, 0.92);
+    let sun = vec3<f32>(1.04, 0.96, 0.84);
+    let lit_new = sky * (0.25 + 0.22 * max(n.y, 0.0)) + sun * (0.74 * diff) + vec3<f32>(0.02);
+    let shade = mix(vec3<f32>(lit_old), lit_new, u.fog.w);
+    out.color = mix(base * max(shade, vec3<f32>(0.0)), base, unlit);
     return out;
 }
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    let span = max(u.fog.y - u.fog.x, 1.0);
+    let fog_t = clamp((in.depth - u.fog.x) / span, 0.0, 1.0)
+        * u.fog.z * u.fog.w * in.fog_enabled;
+    return vec4<f32>(mix(in.color, u.fog_col.rgb, fog_t), 1.0);
 }
 "#;
 
@@ -364,6 +401,16 @@ mod tests {
         // 法線は +Z（反時計回り）
         assert!((m.vertices[0].normal[2] - 1.0).abs() < 1e-5);
         assert!(m.radius > 1.4 && m.radius < 1.5);
+    }
+
+    #[test]
+    fn obj_vertices_default_to_lit_white_and_from_meshes() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let m = Mesh::from_obj(src);
+        assert_eq!(m.vertices[0].color, [1.0, 1.0, 1.0, 1.0]);
+        let set = MeshSet::from_meshes(vec![m]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.ranges[0], (0, 3));
     }
 
     #[test]

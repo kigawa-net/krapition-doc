@@ -87,7 +87,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// 112 bytes: view-proj (64) + camera right (16) + camera up (16) + light (16)。
+/// 144 bytes: view-proj (64) + camera right/up/light (48) + fog/fog_col (32)。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Uniforms {
@@ -96,6 +96,34 @@ pub struct Uniforms {
     pub cam_up: [f32; 4],
     /// メッシュ照明のライト方向（xyz。球のシェーダは未使用）
     pub light: [f32; 4],
+    /// x=フォグ開始 y=終了 z=強さ w=リアル照明フラグ
+    pub fog: [f32; 4],
+    /// フォグ色（xyz）
+    pub fog_col: [f32; 4],
+}
+
+/// レンダラのリアルティック設定から Uniforms の fog/fog_col を作る。
+/// 距離は環境変数で調整できる。
+pub fn fog_uniforms(realistic: bool) -> ([f32; 4], [f32; 4]) {
+    if realistic {
+        let env_f = |k: &str, d: f32| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(d)
+        };
+        (
+            [
+                env_f("KRAPITION_FOG_START", 70.0),
+                env_f("KRAPITION_FOG_END", 470.0),
+                env_f("KRAPITION_FOG_STRENGTH", 0.78),
+                1.0,
+            ],
+            [0.68, 0.78, 0.89, 0.0],
+        )
+    } else {
+        ([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+    }
 }
 
 #[derive(Debug)]
@@ -155,16 +183,20 @@ impl MeshGpu {
                     wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<MeshVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x3,
+                            2 => Float32x4
+                        ],
                     },
                     wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<MeshInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![
-                            2 => Float32x3,
                             3 => Float32x3,
-                            4 => Float32x4,
-                            5 => Float32x4
+                            4 => Float32x3,
+                            5 => Float32x4,
+                            6 => Float32x4
                         ],
                     },
                 ],
@@ -294,6 +326,8 @@ pub struct Renderer {
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
     egui_renderer: egui_wgpu::Renderer,
+    /// リアル照明 + フォグ + 頂点色を使う（set_realistic）
+    realistic: bool,
 }
 
 /// Paint jobs for one egui frame, produced by the viewer.
@@ -386,7 +420,7 @@ impl Renderer {
             label: Some("camera-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -509,7 +543,13 @@ impl Renderer {
             instance_buf,
             instance_cap,
             egui_renderer,
+            realistic: false,
         })
+    }
+
+    /// リアル照明・フォグを有効にする（既定 false = 既存シーンの見た目を維持）。
+    pub fn set_realistic(&mut self, on: bool) {
+        self.realistic = on;
     }
 
     /// 3D メッシュ（OBJ セット）をアップロードする。呼ぶまでメッシュは描画されない。
@@ -544,11 +584,14 @@ impl Renderer {
                 mapped_at_creation: false,
             });
         }
+        let (fog, fog_col) = fog_uniforms(self.realistic);
         let uniforms = Uniforms {
             vp,
             cam_right: [cam_right[0], cam_right[1], cam_right[2], 0.0],
             cam_up: [cam_up[0], cam_up[1], cam_up[2], 0.0],
             light: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
+            fog,
+            fog_col,
         };
         self.queue.write_buffer(
             &self.uniform_buf,

@@ -97,7 +97,8 @@ KRAPITION_SANDBOX=1 cargo run --release -p krapition-viewer
 | `KRAPITION_RESIZE=1` | 動的リサイズデモ（分割・統合・2チャンク/2ノード・撮影専用） |
 | `KRAPITION_MMO=1` | MMO クライアント配信デモ（near/mid/far 間引き・実クライアント接続・撮影専用） |
 | `KRAPITION_MMO_WORLD=1` | MMO ワールドのモデル表示デモ（村・塔・木・水晶・人物・地形・撮影専用。`KRAPITION_CAPTURE` なしならウィンドウで操作可） |
-| `KRAPITION_MMO_TOUR=1` | `KRAPITION_MMO_WORLD=1` の撮影で自動カメラツアー（24秒）を使う |
+| `KRAPITION_MMO_TOUR=1` | `KRAPITION_MMO_WORLD=1` / `KRAPITION_MMO_REAL=1` の撮影で自動カメラツアー（24秒）を使う |
+| `KRAPITION_MMO_REAL=1` | MMO リアルワールド（高さフィールド地形・空・霧・詳細モデル・ウィンドウ操作可） |
 
 ### 負荷均衡デモ（担当変更の実演）
 
@@ -215,6 +216,41 @@ KRAPITION_MMO_WORLD=1 KRAPITION_MMO_TOUR=1 \
   KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
   KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
 ```
+
+### MMO リアルワールド（`KRAPITION_MMO_REAL=1`）
+
+地形・空・光・霧・詳細モデルで MMO の世界をリアルに描くシーン。
+3 チャンク / 2 ノード（A=C1 村 + C2 森/湖、B=C3 遺跡/山）で、クライアントは
+`KRAPITION_MMO_WORLD=1` と同じ実 TCP 配信経路・プロトコル v6 を使う。
+描画はクライアントが受信した `ClientSnapshot` の ID・位置・速度から生成する。
+
+- レンダラ: `MeshVertex.color`（RGB + 発光フラグ A）と `MeshSet::from_meshes` を追加。
+  `set_realistic(true)` で頂点色・暖色の太陽光 + 青い空の環境光・距離フォグ
+  （既定 start 70m / end 470m / strength 0.78、`KRAPITION_FOG_START/END/STRENGTH`
+  で上書き可）を有効にする。既定 false は従来シーンと同じ見た目
+- 地形: 高さフィールド（-120..300 × -160..200、3m グリッド）を滑らかな法線と
+  頂点色で描画。草原・道・村の広場・湖の浜/湖底・斜面の岩・雪・植生の接地影/AO
+- 空: グラデーションドーム + 太陽ディスク、雲のノイズ球クラスタ（ゆっくり流れる）
+- 湖: 波付きメッシュの水面（深い青→浅い青緑）、岸の砂と葦
+- モデル: 切妻屋根・木組み・発光窓・煙突付きの家 3 種、石塔、古代の尖塔、
+  遺跡の柱と崩れた壁、井戸、市場の店、桟橋、広葉樹 2 種・松 2 種、岩 3 種、
+  水晶 3 色、街灯、茂み、草、柵、人物 6 色（歩行キャラは進行方向を向く）
+- チャンク外の手前の草原・山裾・左右の丘にクライアント専用の植生を配置
+- 24 秒ツアー（4 秒区間の Catmull-Rom 補間）: 俯瞰 → 村 → 村周回 → 森/湖 → 遺跡/山 → 俯瞰
+
+```bash
+# 撮影（ツアー）
+KRAPITION_MMO_REAL=1 KRAPITION_MMO_TOUR=1 \
+  KRAPITION_CAPTURE=<dir> KRAPITION_CAPTURE_FRAMES=720 \
+  KRAPITION_CAPTURE_SIZE=2560x1440 cargo run --release -p krapition-viewer
+
+# ウィンドウで操作（撮影なし）
+KRAPITION_MMO_REAL=1 cargo run --release -p krapition-viewer
+# 左ドラッグ: 回転 / ホイール: ズーム / W/A/S/D: 移動 / Q/E: 上下
+```
+
+- HUD にチャンク別の距離・tier・最終更新・受信回数・エンティティ数、
+  帯域別の送信数・間引き数・KB、カメラ注視点・距離・高さを表示
 
 ## 3. テスト・計測
 

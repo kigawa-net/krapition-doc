@@ -236,7 +236,7 @@ fn tier_of(chunk: u64) -> DeliveryTier {
     tier_for_distance(distance_to_bounds(VIEWPOINT, &bounds_of(chunk)))
 }
 
-fn tier_color(tier: DeliveryTier) -> egui::Color32 {
+pub fn tier_color(tier: DeliveryTier) -> egui::Color32 {
     match tier {
         DeliveryTier::Near => egui::Color32::from_rgb(120, 255, 160),
         DeliveryTier::Mid => egui::Color32::from_rgb(255, 215, 90),
@@ -244,7 +244,7 @@ fn tier_color(tier: DeliveryTier) -> egui::Color32 {
     }
 }
 
-fn tier_rate(tier: DeliveryTier) -> &'static str {
+pub fn tier_rate(tier: DeliveryTier) -> &'static str {
     match tier {
         DeliveryTier::Near => "毎回",
         DeliveryTier::Mid => "1/3",
@@ -502,6 +502,7 @@ struct ReceivedChunk {
     round: u64,
     count: u64,
     entities: Vec<(u128, [f32; 3])>,
+    velocities: Vec<[f32; 3]>,
 }
 
 #[derive(Default)]
@@ -527,6 +528,8 @@ pub struct MmoWorldSnap {
     pub step: usize,
     pub round: u64,
     pub entities: Vec<(u128, [f32; 3])>,
+    /// entities と同じ長さ・順序の速度（キャラクターの向きに使う）
+    pub velocities: Vec<[f32; 3]>,
     pub chunks: Vec<ChunkHud>,
     pub sent: [u64; 3],
     pub skipped: [u64; 3],
@@ -552,6 +555,7 @@ fn apply_snapshot(recv: &Arc<RwLock<RecvState>>, payload: ClientSnapshotPayload)
             )
         })
         .collect();
+    let velocities: Vec<[f32; 3]> = payload.entities.iter().map(|e| e.velocity).collect();
     let mut st = recv.write().unwrap();
     let count = st
         .chunks
@@ -564,6 +568,7 @@ fn apply_snapshot(recv: &Arc<RwLock<RecvState>>, payload: ClientSnapshotPayload)
             round: payload.round,
             count,
             entities,
+            velocities,
         },
     );
 }
@@ -712,11 +717,13 @@ pub fn spawn_mmo_world_thread(
                     skipped[i] = sa.skipped[i] + sb.skipped[i];
                     bytes[i] = sa.bytes[i] + sb.bytes[i];
                 }
-                let (entities, chunks) = {
+                let (entities, velocities, chunks) = {
                     let st = recv.read().unwrap();
                     let mut all = Vec::new();
+                    let mut all_vel = Vec::new();
                     for r in st.chunks.values() {
                         all.extend_from_slice(&r.entities);
+                        all_vel.extend_from_slice(&r.velocities);
                     }
                     let chunks = CHUNKS
                         .iter()
@@ -738,12 +745,13 @@ pub fn spawn_mmo_world_thread(
                             }
                         })
                         .collect();
-                    (all, chunks)
+                    (all, all_vel, chunks)
                 };
                 *snap.write().unwrap() = MmoWorldSnap {
                     step,
                     round,
                     entities,
+                    velocities,
                     chunks,
                     sent,
                     skipped,

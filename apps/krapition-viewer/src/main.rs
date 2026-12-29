@@ -29,6 +29,7 @@ use winit::window::{Window, WindowId};
 
 mod balance;
 mod mmo;
+mod mmo_real;
 mod mmo_world;
 mod resize;
 mod weapon;
@@ -212,6 +213,8 @@ struct App {
     sb_at_fired: u32,
     /// MMO ワールドのモデル表示（KRAPITION_MMO_WORLD=1、ウィンドウで操作）
     mmo_world: bool,
+    /// MMO リアルワールド（KRAPITION_MMO_REAL=1、ウィンドウで操作）
+    mmo_real: bool,
     mmo_snap: Option<Arc<RwLock<mmo_world::MmoWorldSnap>>>,
     mmo_tick: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     mmo_stop: Option<Arc<AtomicBool>>,
@@ -231,10 +234,16 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let mmo_world = std::env::var("KRAPITION_MMO_WORLD")
+        let mmo_real = std::env::var("KRAPITION_MMO_REAL")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let mesh_set = if mmo_world {
+        let mmo_world = !mmo_real
+            && std::env::var("KRAPITION_MMO_WORLD")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+        let mesh_set = if mmo_real {
+            mmo_real::mesh_set_public()
+        } else if mmo_world {
             mmo_world::mesh_set()
         } else {
             weapon::mesh_set()
@@ -278,6 +287,7 @@ impl App {
             weapon_dir: [0.0, 1.0, 0.0],
             sb_at_fired: 0,
             mmo_world,
+            mmo_real,
             mmo_snap: None,
             mmo_tick: None,
             mmo_stop: None,
@@ -318,7 +328,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        if self.mmo_world {
+        if self.mmo_world || self.mmo_real {
             self.redraw_mmo_world();
             return;
         }
@@ -994,7 +1004,17 @@ impl App {
         let s = snap_arc.read().unwrap().clone();
         let vp = camera.view_proj();
         let frustum = Frustum::from_view_proj(vp);
-        let by_mesh = mmo_world::build_by_mesh(self.mesh_set.len(), &s.entities, &frustum);
+        let real = self.mmo_real;
+        let by_mesh = if real {
+            mmo_real::build_by_mesh(
+                self.mesh_set.len(),
+                &s,
+                &frustum,
+                s.step as f64 / 60.0,
+            )
+        } else {
+            mmo_world::build_by_mesh(self.mesh_set.len(), &s.entities, &frustum)
+        };
         let fwd = (camera.target - camera.eye).normalize();
         let right = fwd.cross(camera.up).normalize();
         let up = right.cross(fwd).normalize();
@@ -1012,18 +1032,33 @@ impl App {
         let raw_input = egui_state.take_egui_input(window.as_ref());
         let gpu_v = "wgpu（ウィンドウ）".to_string();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            mmo_world::draw_overlay(
-                ctx,
-                cw,
-                ch,
-                ppp,
-                &vp,
-                &s,
-                s.step as f64 / 60.0,
-                &gpu_v,
-                true,
-                Some(&cam_info),
-            );
+            if real {
+                mmo_real::draw_overlay(
+                    ctx,
+                    cw,
+                    ch,
+                    ppp,
+                    &vp,
+                    &s,
+                    s.step as f64 / 60.0,
+                    &gpu_v,
+                    true,
+                    Some(&cam_info),
+                );
+            } else {
+                mmo_world::draw_overlay(
+                    ctx,
+                    cw,
+                    ch,
+                    ppp,
+                    &vp,
+                    &s,
+                    s.step as f64 / 60.0,
+                    &gpu_v,
+                    true,
+                    Some(&cam_info),
+                );
+            }
         });
         egui_state.handle_platform_output(window.as_ref(), full_output.platform_output);
         let paint_jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
@@ -1050,7 +1085,8 @@ impl App {
         if elapsed >= 1.0 {
             self.last_fps = self.frames as f64 / elapsed;
             window.set_title(&format!(
-                "krapition MMO world | {} entities | {:.0} fps",
+                "krapition {} | {} entities | {:.0} fps",
+                if real { "MMO real world" } else { "MMO world" },
                 s.entities.len(),
                 self.last_fps
             ));
@@ -1091,6 +1127,9 @@ impl ApplicationHandler for App {
         self.camera.aspect = size.width as f32 / size.height.max(1) as f32;
         let mut renderer =
             pollster::block_on(Renderer::new(window.clone())).expect("gpu renderer");
+        if self.mmo_real {
+            renderer.set_realistic(true);
+        }
         renderer.upload_meshes(&self.mesh_set);
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
@@ -1104,24 +1143,35 @@ impl ApplicationHandler for App {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
-        if self.mmo_world {
+        if self.mmo_world || self.mmo_real {
             let snap = Arc::new(RwLock::new(mmo_world::MmoWorldSnap::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let (tick_tx, tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-            let handle = mmo_world::spawn_mmo_world_thread(tick_rx, snap.clone(), stop.clone());
+            let handle = if self.mmo_real {
+                self.mmo_target = Vec3::new(90.0, 7.0, 30.0);
+                self.mmo_pitch = 0.33;
+                self.mmo_dist = 150.0;
+                mmo_real::spawn_mmo_real_thread(tick_rx, snap.clone(), stop.clone())
+            } else {
+                mmo_world::spawn_mmo_world_thread(tick_rx, snap.clone(), stop.clone())
+            };
             self.mmo_snap = Some(snap);
             self.mmo_tick = Some(tick_tx);
             self.mmo_stop = Some(stop);
             self.mmo_handle = Some(handle);
             self.mmo_ticked_step = 0;
-            self.camera = Camera {
-                eye: Vec3::new(90.0, 56.0, 182.0),
-                target: Vec3::new(90.0, 6.0, 32.0),
-                up: Vec3::Y,
-                fov_y_rad: 0.88,
-                aspect: size.width as f32 / size.height.max(1) as f32,
-                near: 0.1,
-                far: 1200.0,
+            self.camera = if self.mmo_real {
+                mmo_real::default_camera(size.width as f32 / size.height.max(1) as f32)
+            } else {
+                Camera {
+                    eye: Vec3::new(90.0, 56.0, 182.0),
+                    target: Vec3::new(90.0, 6.0, 32.0),
+                    up: Vec3::Y,
+                    fov_y_rad: 0.88,
+                    aspect: size.width as f32 / size.height.max(1) as f32,
+                    near: 0.1,
+                    far: 1200.0,
+                }
             };
             return;
         }
@@ -1572,6 +1622,9 @@ fn run_capture() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var("KRAPITION_MMO").map(|v| v == "1").unwrap_or(false) {
         return mmo::run_capture_mmo(&dir, frames);
+    }
+    if std::env::var("KRAPITION_MMO_REAL").map(|v| v == "1").unwrap_or(false) {
+        return mmo_real::run_capture_mmo_real(&dir, frames);
     }
     if std::env::var("KRAPITION_MMO_WORLD").map(|v| v == "1").unwrap_or(false) {
         return mmo_world::run_capture_mmo_world(&dir, frames);

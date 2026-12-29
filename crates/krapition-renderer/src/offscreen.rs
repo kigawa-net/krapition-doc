@@ -7,7 +7,8 @@
 use wgpu::TextureView;
 
 use super::gpu::{
-    EguiFrame, GpuError, LIGHT_DIR, MeshGpu, SHADER, depth_enabled, depth_state, make_depth_view,
+    EguiFrame, GpuError, LIGHT_DIR, MeshGpu, SHADER, depth_enabled, depth_state, fog_uniforms,
+    make_depth_view,
 };
 use super::instances::Instance;
 use super::mesh::{MeshInstance, MeshSet};
@@ -28,6 +29,8 @@ pub struct OffscreenRenderer {
     height: u32,
     adapter_name: String,
     egui_renderer: egui_wgpu::Renderer,
+    /// リアル照明 + フォグ + 頂点色を使う（set_realistic）
+    realistic: bool,
 }
 
 impl OffscreenRenderer {
@@ -86,7 +89,7 @@ impl OffscreenRenderer {
             label: Some("camera-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -209,12 +212,18 @@ impl OffscreenRenderer {
             height,
             adapter_name,
             egui_renderer,
+            realistic: false,
         })
     }
 
     /// 使った GPU の名前（撮影オーバーレイ表示用）。
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// リアル照明・フォグを有効にする（既定 false = 既存シーンの見た目を維持）。
+    pub fn set_realistic(&mut self, on: bool) {
+        self.realistic = on;
     }
 
     /// 3D メッシュ（OBJ セット）をアップロードする。呼ぶまでメッシュは描画されない。
@@ -241,11 +250,14 @@ impl OffscreenRenderer {
                 mapped_at_creation: false,
             });
         }
+        let (fog, fog_col) = fog_uniforms(self.realistic);
         let uniforms = super::gpu::Uniforms {
             vp,
             cam_right: [cam_right[0], cam_right[1], cam_right[2], 0.0],
             cam_up: [cam_up[0], cam_up[1], cam_up[2], 0.0],
             light: [LIGHT_DIR[0], LIGHT_DIR[1], LIGHT_DIR[2], 0.0],
+            fog,
+            fog_col,
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         if !instances.is_empty() {
