@@ -136,6 +136,10 @@ pub struct SiteConfig {
     pub remote_hb: Duration,
     /// Dead timeout toward other-site peers.
     pub remote_dead: Duration,
+    /// Send border ghosts to cross-site neighbors every Nth sync round
+    /// (staggered by chunk id; 1 = every round). Handoffs are never
+    /// thinned. See `boundary.rs` / wide-area.md §4-3.
+    pub remote_ghost_every: u32,
 }
 
 pub struct Node {
@@ -147,7 +151,11 @@ pub struct Node {
     /// Cross-site heartbeat cadence (== `hb_interval` without grouping).
     remote_hb: Duration,
     /// My site label, gossiped in `PeerHint.site` (None = ungrouped).
-    site: Option<String>,
+    pub(crate) site: Option<String>,
+    /// Cross-site ghost cadence (1 = every sync round; no grouping).
+    pub(crate) remote_ghost_every: u32,
+    /// Per-chunk sync round counter (ghost cadence stagger, §4-3).
+    pub(crate) sync_rounds: std::sync::Mutex<HashMap<ChunkId, u64>>,
     membership: Mutex<Membership>,
     pub(crate) roles: Mutex<HashMap<ChunkId, Role>>,
     pub(crate) pending_snaps: Mutex<HashMap<ChunkId, Snapshot>>,
@@ -287,6 +295,11 @@ impl Node {
             hb_interval,
             remote_hb: site.as_ref().map(|c| c.remote_hb).unwrap_or(hb_interval),
             site: site.as_ref().map(|c| c.site.clone()),
+            remote_ghost_every: site
+                .as_ref()
+                .map(|c| c.remote_ghost_every.max(1))
+                .unwrap_or(1),
+            sync_rounds: std::sync::Mutex::new(HashMap::new()),
             membership: Mutex::new(membership),
             roles: Mutex::new(HashMap::new()),
             pending_snaps: Mutex::new(HashMap::new()),
@@ -3187,6 +3200,7 @@ mod tests {
             local_dead,
             remote_hb,
             remote_dead,
+            remote_ghost_every: 1,
         }
     }
 
