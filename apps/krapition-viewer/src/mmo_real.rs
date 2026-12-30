@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -2339,6 +2339,10 @@ fn build_chunk_world(chunk: u64) -> World {
 #[derive(Clone)]
 struct ReceivedChunk {
     round: u64,
+    /// このクライアントの視点に対する配信 tier（0=near, 1=mid, 2=far）。
+    tier: u8,
+    /// スナップショット時点のサーバシミュレーション時間（歩行ボブの位相）。
+    time: f64,
     count: u64,
     entities: Vec<(u128, [f32; 3])>,
     velocities: Vec<[f32; 3]>,
@@ -2378,6 +2382,8 @@ fn apply_snapshot(recv: &Arc<RwLock<RecvState>>, payload: ClientSnapshotPayload)
         payload.chunk,
         ReceivedChunk {
             round: payload.round,
+            tier: payload.tier,
+            time: payload.time,
             count,
             entities,
             velocities,
@@ -3361,4 +3367,349 @@ pub fn default_camera(aspect: f32) -> Camera {
 /// 撮影でも対話でも使うカメラ情報文字列。
 pub fn camera_info(camera: &Camera) -> String {
     cam_info(camera)
+}
+
+// ===== ブラウザ参加用 WebSocket ブリッジ（KRAPITION_WEB_BRIDGE=<port>） =====
+//
+// プロセス内に MMO リアルワールドの 2 ノードクラスタを建てて動かし、
+// WebSocket で接続してきたブラウザを「実クライアント」として参加させる。
+// - 接続ごとに固有のクライアント ID を払い出し、両ノードへ Viewpoint を送る。
+//   視点はブラウザから受信したカメラ注視点で、ノードはこれで near/mid/far を
+//   判定してスナップショットを間引く（ユーザーごとに配信が独立する）。
+// - ノードからの ClientSnapshot はエンティティ ID → モデルインスタンス
+//   （`export_web_assets` と同じ emit_one 写像）に変換して JSON で返す。
+//   静的エンティティはチャンクごとに初回 `full` で送り、以後は動いている
+//   エンティティ（速度 ≠ 0）だけを 15Hz の `tick` で送る。
+// - `/healthz` は k8s のプローブ用に 200 を返す。
+
+static BRIDGE_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn bridge_next_client() -> NodeId {
+    let n = BRIDGE_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0xCCu8; 32];
+    bytes[24..].copy_from_slice(&n.to_be_bytes());
+    NodeId(bytes)
+}
+
+fn bridge_find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+async fn bridge_send_viewpoint(
+    wa: &mut tokio::net::tcp::OwnedWriteHalf,
+    wb: &mut tokio::net::tcp::OwnedWriteHalf,
+    client: NodeId,
+    pos: [f64; 3],
+) {
+    let msg = Message::Viewpoint {
+        source: client.0,
+        payload: ViewpointPayload { position: pos },
+    };
+    let _ = krapition_cluster::transport::write_message(wa, client.0, 0, 0, &msg).await;
+    let _ = krapition_cluster::transport::write_message(wb, client.0, 0, 0, &msg).await;
+}
+
+async fn bridge_conn(
+    stream: tokio::net::TcpStream,
+    a: Arc<Node>,
+    b: Arc<Node>,
+    clients: Arc<AtomicUsize>,
+) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    // WebSocket Upgrade か /healthz かを peek で判別する（バイトは消費しない）
+    let mut probe = [0u8; 4096];
+    let mut seen = 0usize;
+    let head_end = loop {
+        let n = match stream.peek(&mut probe[seen..]).await {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == seen {
+            return; // EOF
+        }
+        seen = n;
+        if let Some(pos) = bridge_find_head_end(&probe[..seen]) {
+            break pos;
+        }
+        if seen == probe.len() {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&probe[..head_end]).to_ascii_lowercase();
+    if head.starts_with("get /healthz") {
+        let mut s = stream;
+        let _ = s
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+                  Connection: close\r\n\r\nok",
+            )
+            .await;
+        return;
+    }
+    if !head.contains("upgrade: websocket") {
+        return;
+    }
+    let ws = match tokio_tungstenite::accept_async(stream).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            println!("web bridge: handshake failed: {e}");
+            return;
+        }
+    };
+
+    let client = bridge_next_client();
+    let sa = match tokio::net::TcpStream::connect(a.addr()).await {
+        Ok(s) => s,
+        Err(e) => {
+            println!("web bridge: node A connect failed: {e}");
+            return;
+        }
+    };
+    let sb = match tokio::net::TcpStream::connect(b.addr()).await {
+        Ok(s) => s,
+        Err(e) => {
+            println!("web bridge: node B connect failed: {e}");
+            return;
+        }
+    };
+    let (ra, mut wa) = sa.into_split();
+    let (rb, mut wb) = sb.into_split();
+    bridge_send_viewpoint(&mut wa, &mut wb, client, VIEWPOINT).await;
+    // 両ノードに視点が登録されるまで待つ（viewer の spawn スレッドと同じ）
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ok = a.viewpoints().await.iter().any(|(id, _)| *id == client)
+            && b.viewpoints().await.iter().any(|(id, _)| *id == client);
+        if ok || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // ノード → このクライアントの受信状態（視点ごとに独立）
+    let recv: Arc<RwLock<RecvState>> = Arc::new(RwLock::new(RecvState::default()));
+    for mut half in [ra, rb] {
+        let recv = recv.clone();
+        tokio::spawn(async move {
+            loop {
+                match krapition_cluster::transport::read_message(&mut half).await {
+                    Ok(Message::ClientSnapshot { payload, .. }) => apply_snapshot(&recv, payload),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    clients.fetch_add(1, Ordering::Relaxed);
+    let (mut sink, mut src) = ws.split();
+    let hello = serde_json::json!({
+        "type": "hello",
+        "viewpoint": [VIEWPOINT[0], VIEWPOINT[1], VIEWPOINT[2]],
+        "clients": clients.load(Ordering::Relaxed),
+    });
+    if sink.send(WsMessage::Text(hello.to_string())).await.is_err() {
+        clients.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+    println!(
+        "web bridge: client joined ({} connected)",
+        clients.load(Ordering::Relaxed)
+    );
+
+    let mut tick = tokio::time::interval(Duration::from_millis(66));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut full_sent: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    loop {
+        tokio::select! {
+            maybe = src.next() => {
+                match maybe {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if v.get("type").and_then(|t| t.as_str()) == Some("vp") {
+                                let get = |i: usize| {
+                                    v.get("pos").and_then(|p| p.get(i)).and_then(|x| x.as_f64())
+                                };
+                                if let (Some(px), Some(py), Some(pz)) = (get(0), get(1), get(2)) {
+                                    bridge_send_viewpoint(&mut wa, &mut wb, client, [px, py, pz])
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = sink.send(WsMessage::Pong(p)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+            _ = tick.tick() => {
+                // 初回 full: チャンクの静的エンティティ（速度 0）を全部送る
+                let to_full: Vec<u64> = {
+                    let st = recv.read().unwrap();
+                    st.chunks
+                        .keys()
+                        .copied()
+                        .filter(|c| !full_sent.contains(c))
+                        .collect()
+                };
+                let mut broke = false;
+                for chunk in to_full {
+                    let msg = {
+                        let st = recv.read().unwrap();
+                        let Some(c) = st.chunks.get(&chunk) else {
+                            continue;
+                        };
+                        let entities: Vec<serde_json::Value> = c
+                            .entities
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &(id, pos))| {
+                                let vel = c.velocities[i];
+                                if vel.iter().any(|&v| v.abs() > 1e-6) {
+                                    return None; // 動くものは tick で送るので full には入れない
+                                }
+                                let (mesh, inst) = emit_one(id, pos, vel, c.time);
+                                Some(inst_json(mesh, &inst))
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "type": "full",
+                            "chunk": chunk,
+                            "round": c.round,
+                            "tier": c.tier,
+                            "count": c.entities.len(),
+                            "entities": entities,
+                        })
+                    };
+                    full_sent.insert(chunk);
+                    if sink.send(WsMessage::Text(msg.to_string())).await.is_err() {
+                        broke = true;
+                        break;
+                    }
+                }
+                if broke {
+                    break;
+                }
+                // 定期 tick: 動いているエンティティだけ（静的は full 済み）
+                let msg = {
+                    let st = recv.read().unwrap();
+                    let mut chunks = serde_json::Map::new();
+                    let mut max_round = 0u64;
+                    let mut max_time = 0.0f64;
+                    for (chunk, c) in st.chunks.iter() {
+                        max_round = max_round.max(c.round);
+                        max_time = max_time.max(c.time);
+                        let mut moving = Vec::new();
+                        for (i, &(id, pos)) in c.entities.iter().enumerate() {
+                            let vel = c.velocities[i];
+                            if !vel.iter().any(|&v| v.abs() > 1e-6) {
+                                continue;
+                            }
+                            let (mesh, inst) = emit_one(id, pos, vel, c.time);
+                            moving.push(inst_json(mesh, &inst));
+                        }
+                        chunks.insert(
+                            chunk.to_string(),
+                            serde_json::json!({
+                                "round": c.round,
+                                "tier": c.tier,
+                                "recv": c.count,
+                                "count": c.entities.len(),
+                                "moving": moving,
+                            }),
+                        );
+                    }
+                    serde_json::json!({
+                        "type": "tick",
+                        "round": max_round,
+                        "time": max_time,
+                        "clients": clients.load(Ordering::Relaxed),
+                        "chunks": chunks,
+                    })
+                };
+                if sink.send(WsMessage::Text(msg.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    clients.fetch_sub(1, Ordering::Relaxed);
+    println!(
+        "web bridge: client left ({} connected)",
+        clients.load(Ordering::Relaxed)
+    );
+}
+
+/// ブラウザ参加用ブリッジを起動する。戻らない（プロセスがサーバになる）。
+pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let hb = Duration::from_millis(20);
+    let dead = Duration::from_millis(500);
+    let a = Node::start("127.0.0.1:0", vec![], hb, dead).await;
+    let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], hb, dead).await;
+    let start = Instant::now();
+    loop {
+        if a.alive_peers().await.contains(&b.my_id())
+            && b.alive_peers().await.contains(&a.my_id())
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "mesh timeout");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for chunk in CHUNKS {
+        let node = if owner_is_a(chunk) { &a } else { &b };
+        let w = build_chunk_world(chunk);
+        node.add_active_chunk(chunk, Chunk::new(w, [0.0; 3]), 1).await;
+        node.set_bounds(chunk, bounds_of(chunk)).await;
+    }
+    // 表示前のウォームアップ配信（ラウンド 0..=3。viewer と同じ）
+    for round in 0..=3u64 {
+        let _ = a.deliver_client_snapshots(round).await;
+        let _ = b.deliver_client_snapshots(round).await;
+    }
+
+    // 共有ステッピングループ（60Hz・回転順で 3 チャンクをステップ → 配信）
+    let a2 = a.clone();
+    let b2 = b.clone();
+    tokio::spawn(async move {
+        let mut wall = tokio::time::interval(Duration::from_millis(16));
+        wall.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut t = 0.0f64;
+        let mut step = 0usize;
+        let mut round = 3u64;
+        loop {
+            wall.tick().await;
+            t += DT;
+            step += 1;
+            round += 1;
+            let n = CHUNKS.len();
+            let off = step % n;
+            for k in 0..n {
+                let c = CHUNKS[(off + k) % n];
+                let node = if owner_is_a(c) { &a2 } else { &b2 };
+                let _ = node.step_chunk_until(c, t).await;
+                let ib = inner_bounds(c);
+                let _ = node
+                    .with_world_mut(c, move |w| {
+                        w.confine_box(ib.min, ib.max, 0.95, 0.0);
+                    })
+                    .await;
+            }
+            let _ = a2.deliver_client_snapshots(round).await;
+            let _ = b2.deliver_client_snapshots(round).await;
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    println!("web bridge: listening on 0.0.0.0:{port} (ws://<host>:{port}/ws, /healthz)");
+    let clients = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        tokio::spawn(bridge_conn(stream, a.clone(), b.clone(), clients.clone()));
+    }
 }

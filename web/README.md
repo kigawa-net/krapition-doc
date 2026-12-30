@@ -60,6 +60,40 @@ URL パラメータ:
 - `meshes.bin`: 全メッシュの頂点（1 頂点 = pos3 + normal3 + color4 の f32 × 10）
 - `world.json`: メッシュ頂点数・チャンク定義・静的エンティティ・歩く人物・周囲の植生・雲・ツアー経路・フォグ設定
 
+## ユーザーとして参加する（実クラスタ接続）
+
+ページを開くと、既定で実クラスタ（WebSocket ブリッジ）への参加を試みます。
+
+- 参加できると HUD の1行目が「**実クラスタ接続済み — ユーザー N人が参加中**」になり、
+  ブラウザは実クライアントとして動きます: カメラ注視点（=あなたの視点）をサーバへ
+  送り、サーバが near/mid/far を判定して間引いた `ClientSnapshot` だけを受け取って
+  描画します。WASD で視点を動かすと、サーバ側の判定が変わり配信レートが変わります。
+- 未接続・接続失敗時は、ブラウザ内のローカルシミュレーションにフォールバックします
+  （同じ世界・同じ間引きルールの再現。実配信ではありません）。
+
+URL パラメータ:
+
+- `?server=0`: 実クラスタ接続を無効化（ローカルのみ）
+- `?ws=<url>`: ブリッジ URL を上書き（既定は
+  `wss://krapition-ws.kigawa.net/ws`、localhost では `ws://localhost:8090/ws`）
+
+### ブリッジをローカルで起動する
+
+ブリッジはプロセス内に 2 ノードの MMO リアルワールドクラスタを建てて動かし、
+WebSocket で接続したブラウザを実クライアントとして参加させます（GPU 不要）:
+
+```bash
+KRAPITION_WEB_BRIDGE=8090 cargo run --release -p krapition-viewer
+# ws://localhost:8090/ws で待受、GET /healthz は 200 を返す
+```
+
+ブラウザで `http://localhost:8080/` を開くと自動で `ws://localhost:8090/ws` に参加します。
+
+### 本番（k8s）でのブリッジ
+
+k8s では同じイメージが `krapition-bridge` Deployment として動き、
+`wss://krapition-ws.kigawa.net/ws` で公開されます（TLS は Ingress が終端）。
+
 ## k8s デプロイ用のコンテナイメージ
 
 `web/Dockerfile` は `nginx:alpine` に静的ファイルを焼き込むだけのイメージです:

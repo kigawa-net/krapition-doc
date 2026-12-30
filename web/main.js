@@ -180,6 +180,116 @@ let dragY = 0;
 
 const tour = { active: false, t: 0 };
 
+// ===== 実クラスタ接続（WebSocket ブリッジ） =====
+// 接続できればブラウザは「実クライアント」として参加する: 視点（カメラ注視点）
+// をサーバへ送り、サーバが near/mid/far を判定して間引いた ClientSnapshot
+// のみを描画する。接続できない場合は従来どおりローカルシミュレーションで再現。
+const server = {
+  ws: null,
+  status: 'closed', // closed | connecting | open | error | disabled
+  round: 0,
+  time: 0,
+  clients: 0,
+  chunks: {}, // id -> {round, tier, recv, count, statics: [{mesh, flat}], moving: [{mesh, flat}]}
+  lastVpSent: 0,
+  reconnectAt: 0,
+};
+
+function serverWsUrl() {
+  const q = new URLSearchParams(location.search);
+  if (q.has('ws')) return q.get('ws');
+  if (q.get('server') === '0') return null;
+  const h = location.hostname;
+  if (h === 'localhost' || h === '127.0.0.1') return `ws://${h}:8090/ws`;
+  return 'wss://krapition-ws.kigawa.net/ws';
+}
+
+function instToFlat(o) {
+  return [
+    o.pos[0], o.pos[1], o.pos[2],
+    o.scale[0], o.scale[1], o.scale[2],
+    o.rot[0], o.rot[1], o.rot[2], o.rot[3],
+    o.color[0], o.color[1], o.color[2], o.color[3],
+  ];
+}
+
+function handleServerMsg(msg) {
+  if (msg.type === 'hello') {
+    server.clients = msg.clients || 1;
+    return;
+  }
+  if (msg.type === 'full') {
+    const rec = server.chunks[msg.chunk] || (server.chunks[msg.chunk] = {});
+    rec.statics = (msg.entities || []).map((o) => ({ mesh: o.mesh, flat: instToFlat(o) }));
+    rec.round = msg.round;
+    rec.tier = msg.tier;
+    rec.count = msg.count || rec.statics.length;
+    return;
+  }
+  if (msg.type === 'tick') {
+    server.round = msg.round;
+    server.time = msg.time;
+    server.clients = msg.clients;
+    for (const [id, c] of Object.entries(msg.chunks || {})) {
+      const rec = server.chunks[id] || (server.chunks[id] = {});
+      rec.moving = (c.moving || []).map((o) => ({ mesh: o.mesh, flat: instToFlat(o) }));
+      rec.round = c.round;
+      rec.tier = c.tier;
+      rec.recv = c.recv;
+      rec.count = c.count;
+    }
+  }
+}
+
+function connectServer() {
+  const url = serverWsUrl();
+  if (!url) {
+    server.status = 'disabled';
+    return;
+  }
+  if (server.ws && (server.ws.readyState === 0 || server.ws.readyState === 1)) return;
+  server.status = 'connecting';
+  try {
+    server.ws = new WebSocket(url);
+  } catch (_) {
+    server.status = 'error';
+    server.reconnectAt = performance.now() + 5000;
+    return;
+  }
+  server.ws.onopen = () => {
+    server.status = 'open';
+  };
+  server.ws.onmessage = (ev) => {
+    try {
+      handleServerMsg(JSON.parse(ev.data));
+    } catch (_) {
+      // malformed frame は無視
+    }
+  };
+  server.ws.onclose = () => {
+    if (server.status === 'open') server.status = 'closed';
+    server.chunks = {};
+    server.reconnectAt = performance.now() + 5000;
+  };
+  server.ws.onerror = () => {
+    server.status = 'error';
+  };
+}
+
+function sendServerViewpoint(now) {
+  if (server.status !== 'open' || !server.ws) return;
+  if (now - server.lastVpSent < 120) return;
+  server.lastVpSent = now;
+  try {
+    server.ws.send(JSON.stringify({
+      type: 'vp',
+      pos: [cam.target[0], 0, cam.target[2]],
+    }));
+  } catch (_) {
+    // 切断中は無視（onclose でフォールバック）
+  }
+}
+
 // ===== ツアーカメラ =====
 
 function catmull(p0, p1, p2, p3, u) {
@@ -579,32 +689,50 @@ function renderFrame(time, dt) {
     }
   }
   // クライアントが受信したスナップショットのエンティティ
-  for (const ch of world.chunks) {
-    const rec = sim.received.get(ch.id);
-    if (!rec) continue;
-    for (let mi = 0; mi < meshCount; mi++) {
-      const src = rec.staticByMesh[mi];
-      if (src) pushArr(mi, src);
+  // 実クラスタ接続中はサーバが間引いた ClientSnapshot のインスタンスを
+  // そのまま描き、未接続時はローカルシミュレーションで再現する。
+  const serverLive = server.status === 'open' && Object.keys(server.chunks).length > 0;
+  const pushOne = (mi, flat) => {
+    let dst = lists[mi];
+    if (!dst) {
+      dst = [];
+      lists[mi] = dst;
     }
-    for (const m of rec.moving) {
-      const speed = Math.hypot(m.vx, m.vz);
-      const yaw = speed > 0.15 ? Math.atan2(m.vx, m.vz) : 0;
-      const bob = speed > 0.15
-        ? 0.05 * Math.abs(Math.sin(time * 7.5 + m.x * 0.7 + m.z * 0.5))
-        : 0;
-      const qy = Math.sin(yaw * 0.5);
-      const qw = Math.cos(yaw * 0.5);
-      let dst = lists[m.mesh];
-      if (!dst) {
-        dst = [];
-        lists[m.mesh] = dst;
+    for (let i = 0; i < flat.length; i++) dst.push(flat[i]);
+  };
+  if (serverLive) {
+    for (const rec of Object.values(server.chunks)) {
+      for (const s of rec.statics || []) pushOne(s.mesh, s.flat);
+      for (const m of rec.moving || []) pushOne(m.mesh, m.flat);
+    }
+  } else {
+    for (const ch of world.chunks) {
+      const rec = sim.received.get(ch.id);
+      if (!rec) continue;
+      for (let mi = 0; mi < meshCount; mi++) {
+        const src = rec.staticByMesh[mi];
+        if (src) pushArr(mi, src);
       }
-      dst.push(
-        m.x, m.baseY + bob, m.z,
-        m.scale[0], m.scale[1], m.scale[2],
-        0, qy, 0, qw,
-        m.color[0], m.color[1], m.color[2], m.color[3],
-      );
+      for (const m of rec.moving) {
+        const speed = Math.hypot(m.vx, m.vz);
+        const yaw = speed > 0.15 ? Math.atan2(m.vx, m.vz) : 0;
+        const bob = speed > 0.15
+          ? 0.05 * Math.abs(Math.sin(time * 7.5 + m.x * 0.7 + m.z * 0.5))
+          : 0;
+        const qy = Math.sin(yaw * 0.5);
+        const qw = Math.cos(yaw * 0.5);
+        let dst = lists[m.mesh];
+        if (!dst) {
+          dst = [];
+          lists[m.mesh] = dst;
+        }
+        dst.push(
+          m.x, m.baseY + bob, m.z,
+          m.scale[0], m.scale[1], m.scale[2],
+          0, qy, 0, qw,
+          m.color[0], m.color[1], m.color[2], m.color[3],
+        );
+      }
     }
   }
 
@@ -652,6 +780,12 @@ function initLabels() {
   labelsRoot.appendChild(vpMarker);
 }
 
+function chunkTierName(ch) {
+  const rec = server.status === 'open' ? server.chunks[ch.id] : null;
+  if (rec && Number.isInteger(rec.tier)) return TIERS[rec.tier];
+  return TIERS[ch.tier];
+}
+
 function updateLabels(vp) {
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
@@ -664,11 +798,13 @@ function updateLabels(vp) {
       el.style.display = 'block';
       el.style.left = `${p[0]}px`;
       el.style.top = `${p[1]}px`;
-      el.textContent = `C${ch.id} ${TIERS[ch.tier]}`;
-      el.className = `world-label ${TIERS[ch.tier]}`;
+      const t = chunkTierName(ch);
+      el.textContent = `C${ch.id} ${t}`;
+      el.className = `world-label ${t}`;
     }
   }
-  const vpPos = world.viewpoint;
+  // 視点マーカーはこのユーザーの視点（= サーバへ送る注視点）に追従する
+  const vpPos = cam.target;
   const q = projectPoint(vp, [vpPos[0], 0.6, vpPos[2]], w, h);
   if (!q || q[0] < -40 || q[0] > w + 40 || q[1] < -40 || q[1] > h + 40) {
     vpMarker.style.display = 'none';
@@ -681,23 +817,50 @@ function updateLabels(vp) {
 
 function buildHudHtml(pose, time) {
   const n0 = (x) => Math.round(x);
+  const serverLive = server.status === 'open' && Object.keys(server.chunks).length > 0;
+  let conn;
+  if (server.status === 'open') {
+    conn = `実クラスタ接続済み — ユーザー ${server.clients}人が参加中`;
+  } else if (server.status === 'connecting') {
+    conn = '実クラスタに接続中…（失敗時はローカル再現にフォールバック）';
+  } else if (server.status === 'disabled') {
+    conn = '実クラスタ接続: 無効（?server=0）— ローカルシミュレーション';
+  } else {
+    conn = '実クラスタ未接続 — ローカルシミュレーションで再現中';
+  }
+  const roundShown = serverLive ? server.round : sim.round;
   let html = '';
-  html += `<div class="row">round ${sim.round} / step ${sim.step} / sim ${time.toFixed(2)}s   視点 (${n0(world.viewpoint[0])}, ${n0(world.viewpoint[1])}, ${n0(world.viewpoint[2])})</div>`;
+  html += `<div class="row">${conn}</div>`;
+  html += `<div class="row">round ${roundShown} / step ${sim.step} / sim ${time.toFixed(2)}s   ユーザー視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])})</div>`;
   html += `<div class="row">カメラ 注視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])}) / 距離 ${n0(pose.dist)}m / 高さ ${n0(pose.eyeY)}</div>`;
   html += '<div class="sep"></div>';
   for (const ch of world.chunks) {
-    const tn = TIERS[ch.tier];
+    const rec = serverLive ? server.chunks[ch.id] : null;
+    const tn = chunkTierName(ch);
     const owner = ch.owner === 0 ? 'A' : 'B';
-    const count = sim.staticCount.get(ch.id) + sim.serverMoving.get(ch.id).length;
-    html += `<div class="row"><span class="${tn}">C${ch.id} [${owner}]</span> 距離 ${n0(ch.distance)}m <span class="${tn}">${tn}（${RATE[ch.tier]}）</span> 最終 R${sim.lastRound.get(ch.id)} / 受信 ${sim.recvCount.get(ch.id)}回 / ${count} e</div>`;
+    const count = rec ? rec.count : sim.staticCount.get(ch.id) + sim.serverMoving.get(ch.id).length;
+    const lastRound = rec ? rec.round : sim.lastRound.get(ch.id);
+    const recvN = rec ? (rec.recv || 0) : sim.recvCount.get(ch.id);
+    // 視点（カメラ注視点）からチャンク境界までの距離（サーバと同じ定義）
+    const dx = Math.max(ch.min[0] - pose.target[0], 0, pose.target[0] - ch.max[0]);
+    const dy = Math.max(ch.min[1] - pose.target[1], 0, pose.target[1] - ch.max[1]);
+    const dz = Math.max(ch.min[2] - pose.target[2], 0, pose.target[2] - ch.max[2]);
+    const dist = Math.hypot(dx, dy, dz);
+    html += `<div class="row"><span class="${tn}">C${ch.id} [${owner}]</span> 距離 ${n0(dist)}m <span class="${tn}">${tn}（${RATE[rec ? rec.tier : ch.tier]}）</span> 最終 R${lastRound} / 受信 ${recvN}回 / ${count} e</div>`;
   }
   html += '<div class="sep"></div>';
-  for (let i = 0; i < 3; i++) {
-    html += `<div class="row ${TIERS[i]}"><span style="display:inline-block;min-width:4ch">${TIERS[i]}</span> 送信 <span class="num">${sim.sent[i]}</span> 間引き <span class="num">${sim.skipped[i]}</span> <span class="kb">${(sim.bytes[i] / 1000).toFixed(1)}</span> KB</div>`;
+  if (serverLive) {
+    html += '<div class="row muted">配信 = 実クラスタ（このユーザーの視点でサーバが near/mid/far を判定・間引き）</div>';
+  } else {
+    for (let i = 0; i < 3; i++) {
+      html += `<div class="row ${TIERS[i]}"><span style="display:inline-block;min-width:4ch">${TIERS[i]}</span> 送信 <span class="num">${sim.sent[i]}</span> 間引き <span class="num">${sim.skipped[i]}</span> <span class="kb">${(sim.bytes[i] / 1000).toFixed(1)}</span> KB</div>`;
+    }
   }
   html += '<div class="sep"></div>';
   html += '<div class="row">状態: 視点 [15,12,30] — 近傍は滑らか、遠方はモデルも間引かれる</div>';
-  html += '<div class="row muted">描画 = 受信した最新スナップショット（ブラウザ内で near/mid/far 間引きを再現）</div>';
+  html += serverLive
+    ? '<div class="row muted">描画 = 実クラスタから受信した最新スナップショット（WASD で視点を動かすと配信レートが変わる）</div>'
+    : '<div class="row muted">描画 = 受信した最新スナップショット（ブラウザ内で near/mid/far 間引きを再現）</div>';
   html += '<div class="row muted">地形=高さフィールド/滑らかな法線/頂点色、空=グラデーションドーム、霧、暖色の太陽光</div>';
   html += '<div class="row muted">モデル=切妻屋根の家・石塔・遺跡・広葉樹/松・岩・水晶・詳細な人物</div>';
   html += `<div class="row">GPU: ${gpuName}</div>`;
@@ -795,6 +958,15 @@ function initInput() {
 function frame(now) {
   const dt = clamp((now - lastNow) / 1000, 0, 0.1);
   lastNow = now;
+  // 実クラスタへの（再）接続と視点送信（失敗時はローカルシミュレーションが続く）
+  if (server.status !== 'open' && server.status !== 'disabled'
+      && server.status !== 'connecting' && now >= server.reconnectAt) {
+    connectServer();
+  }
+  if (server.status === 'connecting' && server.ws && server.ws.readyState > 1) {
+    server.status = server.ws.readyState === 1 ? 'open' : 'closed';
+  }
+  sendServerViewpoint(now);
   sim.advance(dt);
   if (tour.active) tour.t = (tour.t + dt) % TOUR_LEN;
   const time = sim.time();
@@ -829,6 +1001,7 @@ async function main() {
       const t0 = parseFloat(params.get('t') || '0');
       startTour(Number.isFinite(t0) ? t0 : 0);
     }
+    connectServer();
 
     window.__krapition = {
       world,
@@ -836,13 +1009,25 @@ async function main() {
       cam,
       tour,
       keys,
+      server,
+      connectServer,
       startTour,
       stopTour,
       tourPose,
       get state() {
+        const serverLive = server.status === 'open' && Object.keys(server.chunks).length > 0;
         return {
           step: sim.step,
-          round: sim.round,
+          round: serverLive ? server.round : sim.round,
+          server: { status: server.status, clients: server.clients, chunks: serverLive
+            ? Object.fromEntries(Object.entries(server.chunks).map(([id, r]) => [id, {
+              round: r.round,
+              tier: r.tier,
+              recv: r.recv || 0,
+              count: r.count || 0,
+              statics: (r.statics || []).length,
+              moving: (r.moving || []).length,
+            }])) : null },
           received: [...sim.received.entries()].map(([id, r]) => ({
             id,
             round: r.round,

@@ -1,0 +1,18 @@
+# ブラウザ参加用 WebSocket ブリッジ（KRAPITION_WEB_BRIDGE=<port>）の実行イメージ。
+#
+# ビルド（ホストで cargo build --release -p krapition-viewer を済ませてから）:
+#   mkdir -p /tmp/bridge-ctx
+#   cp target-main/release/krapition-viewer /tmp/bridge-ctx/
+#   cp Dockerfile.bridge /tmp/bridge-ctx/Dockerfile
+#   docker build -t harbor.kigawa.net/private/krapition-bridge:<tag> /tmp/bridge-ctx
+#
+# バイナリは Debian bookworm glibc 2.36 向け（ldd = libgcc/libm/libc のみ）で、
+# ランタイムは bookworm-slim のみで動く。GPU 不要（ブリッジモードは描画しない）。
+# エンドポイント: ws://<host>:8080/ws（参加）、GET /healthz（プローブ）。
+FROM debian:bookworm-slim
+
+COPY krapition-viewer /usr/local/bin/krapition-viewer
+
+ENV KRAPITION_WEB_BRIDGE=8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/krapition-viewer"]

@@ -1414,6 +1414,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+    // KRAPITION_WEB_BRIDGE=<port> でブラウザ参加用の WebSocket ブリッジを起動
+    // （GPU 不要）。プロセス内に 2 ノードの MMO リアルワールドクラスタを建てて
+    // 動かし、WebSocket で接続したブラウザを実クライアントとして参加させる。
+    if let Ok(port) = std::env::var("KRAPITION_WEB_BRIDGE") {
+        if let Ok(port) = port.parse::<u16>() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return rt.block_on(mmo_real::run_web_bridge(port));
+        }
+    }
     // KRAPITION_CAPTURE=<dir> で画面なしの撮影モード（GPU があれば GPU で描画する）
     if std::env::var("KRAPITION_CAPTURE").map(|v| !v.is_empty()).unwrap_or(false) {
         return run_capture();

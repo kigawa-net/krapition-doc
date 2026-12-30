@@ -267,6 +267,16 @@ python3 -m http.server 8080 --directory web
 - 右下ボタン: 「▶ 自動ツアー」（24 秒、`KRAPITION_MMO_TOUR=1` と同じ経路）、
   「↺ 視点リセット」。ツアー中に操作すると停止
 - URL: `?tour=1`（自動ツアー開始）、`&t=8`（開始時刻）、`?hud=0`（UI 非表示）
+- **ユーザーとして参加**: 既定で実クラスタ（WebSocket ブリッジ）に接続し、
+  ブラウザは実クライアントとして動く。視点（カメラ注視点）をサーバへ送り、
+  その視点でサーバが near/mid/far を判定して間引った `ClientSnapshot` だけを
+  描画する。接続できれば HUD に「実クラスタ接続済み — ユーザー N人が参加中」、
+  失敗時はローカルシミュレーションにフォールバック。`?server=0` で無効化、
+  `?ws=<url>` でブリッジ URL を上書き
+  - ブリッジの起動: `KRAPITION_WEB_BRIDGE=8090 cargo run --release -p krapition-viewer`
+    （プロセス内に 2 ノードクラスタを建てて動かし、`ws://localhost:8090/ws` で待受。
+    `/healthz` はプローブ用。本番は `wss://krapition-ws.kigawa.net/ws`、
+    k8s の `krapition-bridge` Deployment。イメージは `Dockerfile.bridge`）
 - メッシュ・配置は Rust 版 `mmo_real.rs` から書き出す:
   `KRAPITION_WEB_EXPORT="$PWD/web" cargo run --release -p krapition-viewer`
   → `web/meshes.bin`（頂点 pos3+normal3+color4）と `web/world.json`
