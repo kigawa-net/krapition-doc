@@ -219,6 +219,14 @@ pub struct Node {
     /// (verifiable delivery, docs/verifiable-delivery.md). Updated with the
     /// previous periodic snapshot whenever the log is compacted.
     proof_bases: Mutex<HashMap<ChunkId, Snapshot>>,
+    /// Peers hosting a Standby replica of each chunk I serve as Active
+    /// (auto standby re-replication, docs/wide-area.md §4-4). Recorded on
+    /// snapshot sends; cleaned when a host dies.
+    standby_hosts: Mutex<HashMap<ChunkId, HashSet<NodeId>>>,
+    /// When enabled, Active chunks that lost all standby hosts (owner
+    /// promotion, standby failure, expulsion) automatically place a new
+    /// standby on a best candidate peer (`docs/wide-area.md` §4-4).
+    auto_standby: std::sync::atomic::AtomicBool,
     /// Gossiped ownership facts (uri-routing-v0.2 §5-1): highest epoch seen
     /// per chunk, minus chunks I manage myself (my roles win).
     ownership: Mutex<HashMap<ChunkId, (NodeId, u64)>>,
@@ -363,6 +371,8 @@ impl Node {
             pending_handoffs: Mutex::new(HashMap::new()),
             snap_cache: Mutex::new(HashMap::new()),
             proof_bases: Mutex::new(HashMap::new()),
+            standby_hosts: Mutex::new(HashMap::new()),
+            auto_standby: std::sync::atomic::AtomicBool::new(false),
             ownership: Mutex::new(HashMap::new()),
             msg_sent: Mutex::new([0; MsgType::COUNT]),
             msg_recv: Mutex::new([0; MsgType::COUNT]),
@@ -523,6 +533,141 @@ impl Node {
             ),
             history_hash: snapshot.history_hash,
         })
+    }
+
+    /// Enable/disable automatic standby re-replication (docs/wide-area.md
+    /// §4-4): Active chunks that lose all standby hosts (owner promotion,
+    /// standby failure, Byzantine expulsion, claim takeover) place a new
+    /// standby on the best candidate peer. Default: disabled.
+    pub fn set_auto_standby(&self, enabled: bool) {
+        self.auto_standby
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn auto_standby_enabled(&self) -> bool {
+        self.auto_standby
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Peers currently recorded as hosting a Standby replica of `chunk`
+    /// (sorted). Recorded when this node sends them a chunk snapshot.
+    pub async fn standby_hosts_of(&self, chunk_id: ChunkId) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self
+            .standby_hosts
+            .lock()
+            .await
+            .get(&chunk_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Owner recorded on my Standby replica of `chunk`, if any.
+    pub async fn standby_owner(&self, chunk_id: ChunkId) -> Option<NodeId> {
+        match self.roles.lock().await.get(&chunk_id) {
+            Some(Role::Standby { owner, .. }) => Some(*owner),
+            _ => None,
+        }
+    }
+
+    /// Replicate an Active chunk's snapshot to `peer`, staging a Standby
+    /// replica there (the receiver stages on `SnapshotData` when it has no
+    /// role). Returns the snapshot seq. Records `peer` as a standby host.
+    pub async fn replicate_standby_to(
+        &self,
+        chunk_id: ChunkId,
+        peer: NodeId,
+    ) -> Result<u64, NodeError> {
+        let (snapshot, epoch) = {
+            let roles = self.roles.lock().await;
+            match roles.get(&chunk_id) {
+                Some(Role::Active { chunk, epoch }) => (chunk.snapshot(), *epoch),
+                _ => return Err(NodeError::NotActive(chunk_id)),
+            }
+        };
+        let seq = snapshot.seq;
+        self.send_standby_snapshot(chunk_id, epoch, &snapshot, peer)
+            .await?;
+        Ok(seq)
+    }
+
+    /// Pick the best alive peer without a standby host record for this
+    /// chunk (site failure-domain rules via [`Node::standby_candidates`])
+    /// and stage a Standby replica there. `Ok(None)` when no candidate or
+    /// the chunk is not Active here.
+    pub async fn ensure_standby(&self, chunk_id: ChunkId) -> Result<Option<NodeId>, NodeError> {
+        let (snapshot, epoch) = {
+            let roles = self.roles.lock().await;
+            match roles.get(&chunk_id) {
+                Some(Role::Active { chunk, epoch }) => (chunk.snapshot(), *epoch),
+                _ => return Ok(None),
+            }
+        };
+        let existing = self
+            .standby_hosts
+            .lock()
+            .await
+            .get(&chunk_id)
+            .cloned()
+            .unwrap_or_default();
+        for peer in self.standby_candidates(self.id).await {
+            if peer == self.id || existing.contains(&peer) || self.is_expelled(peer) {
+                continue;
+            }
+            match self
+                .send_standby_snapshot(chunk_id, epoch, &snapshot, peer)
+                .await
+            {
+                Ok(_) => {
+                    self.audit_event(
+                        "standby_placed",
+                        Some(chunk_id),
+                        Some(epoch),
+                        format!("host {peer}"),
+                    )
+                    .await;
+                    return Ok(Some(peer));
+                }
+                // Connection vanished between liveness and send; try the
+                // next candidate.
+                Err(_) => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    async fn send_standby_snapshot(
+        &self,
+        chunk_id: ChunkId,
+        epoch: u64,
+        snapshot: &Snapshot,
+        peer: NodeId,
+    ) -> Result<u64, NodeError> {
+        let head = self.sign_snapshot_head(chunk_id, epoch, snapshot);
+        self.send_to(
+            peer,
+            epoch,
+            snapshot.seq,
+            &Message::SnapshotData {
+                source: self.id.0,
+                epoch,
+                payload: Box::new(SnapshotDataPayload {
+                    chunk: chunk_id,
+                    snapshot: snapshot.clone(),
+                    head,
+                }),
+            },
+        )
+        .await?;
+        self.sent.lock().await.insert((chunk_id, peer), snapshot.seq);
+        self.standby_hosts
+            .lock()
+            .await
+            .entry(chunk_id)
+            .or_default()
+            .insert(peer);
+        Ok(snapshot.seq)
     }
 
     /// True when `id` has been expelled after equivocation evidence.
@@ -997,6 +1142,13 @@ impl Node {
                 self.sent.lock().await.insert((chunk_id, peer), seq);
                 self.snap_cache.lock().await.insert(chunk_id, (*snapshot).clone());
                 self.proof_bases.lock().await.insert(chunk_id, *snapshot);
+                // The peer now hosts a standby replica (auto placement book).
+                self.standby_hosts
+                    .lock()
+                    .await
+                    .entry(chunk_id)
+                    .or_default()
+                    .insert(peer);
                 Ok(seq)
             }
             Flush::Empty => self
@@ -1090,6 +1242,8 @@ impl Node {
             .map_err(|_| NodeError::Timeout)?;
         if accepted {
             self.roles.lock().await.remove(&chunk_id);
+            // The new owner manages replica placement from here.
+            self.standby_hosts.lock().await.remove(&chunk_id);
             // 移譲先へ所有が移ったチャンクの負荷会計は持ち越さない
             // （再び所有した時に古い作業時間が次サンプルへ混ざるのを防ぐ）
             self.work
@@ -1185,6 +1339,13 @@ impl Node {
             pb.insert(chunk_id, parent_snap);
             pb.insert(new_id, child_snap);
         }
+        {
+            // Old replicas hosted the pre-split chunk; the new halves need
+            // fresh placement (auto placement re-adds when enabled).
+            let mut hosts = self.standby_hosts.lock().await;
+            hosts.remove(&chunk_id);
+            hosts.remove(&new_id);
+        }
 
         let mut b = self.bounds.lock().await;
         let mut lo = old_bounds;
@@ -1257,6 +1418,11 @@ impl Node {
             let mut pb = self.proof_bases.lock().await;
             pb.insert(keep, keep_snap);
             pb.remove(&absorb);
+        }
+        {
+            // Absorbed chunk is gone; keep-chunk replicas stay and will
+            // receive the merged state by the normal log flush.
+            self.standby_hosts.lock().await.remove(&absorb);
         }
 
         let bounds = Bounds {
@@ -1884,6 +2050,7 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 .await;
             }
         }
+        let promoted_chunks: Vec<ChunkId> = promotions.iter().map(|(c, _, _)| *c).collect();
         for (chunk_id, epoch, from_seq) in promotions {
             let signed = self.sign_statement(Statement::Ownership {
                 chunk: chunk_id,
@@ -1905,6 +2072,55 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 },
             )
             .await;
+        }
+        // Standby-host records: dead peers no longer host anything.
+        {
+            let mut hosts = self.standby_hosts.lock().await;
+            for set in hosts.values_mut() {
+                for d in &dead {
+                    set.remove(d);
+                }
+            }
+            hosts.retain(|_, s| !s.is_empty());
+        }
+        // Auto standby re-replication (docs/wide-area.md §4-4): promoted
+        // chunks start with no replica; chunks I still own whose standby
+        // hosts all died get a replacement on a best candidate.
+        if self.auto_standby_enabled() {
+            let promoted = promoted_chunks;
+            let mut need: Vec<ChunkId> = {
+                let roles = self.roles.lock().await;
+                let hosts = self.standby_hosts.lock().await;
+                roles
+                    .iter()
+                    .filter_map(|(&c, r)| match r {
+                        Role::Active { .. }
+                            if hosts.get(&c).is_none_or(|s| s.is_empty()) =>
+                        {
+                            Some(c)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            need.sort_unstable();
+            need.dedup();
+            for chunk in need {
+                let was_promoted = promoted.contains(&chunk);
+                if let Ok(Some(peer)) = self.ensure_standby(chunk).await {
+                    self.audit_event(
+                        "standby_replaced",
+                        Some(chunk),
+                        None,
+                        if was_promoted {
+                            format!("after promotion, host {peer}")
+                        } else {
+                            format!("hosts died, host {peer}")
+                        },
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -2701,6 +2917,20 @@ fn tls_server_name(addr: &str) -> rustls::pki_types::ServerName<'static> {
                 },
             )
             .await;
+        // Auto standby re-replication: I just became the Active writer of a
+        // chunk whose replica situation I don't control yet (migration
+        // takeover, promotion by claim). Place a replacement if enabled.
+        if accepted && self.auto_standby_enabled() {
+            if let Ok(Some(peer)) = self.ensure_standby(claim.chunk).await {
+                self.audit_event(
+                    "standby_replaced",
+                    Some(claim.chunk),
+                    Some(epoch),
+                    format!("after claim, host {peer}"),
+                )
+                .await;
+            }
+        }
     }
 }
 
@@ -3007,6 +3237,166 @@ mod tests {
         assert!(b.equivocation_proofs().is_empty());
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    /// Auto standby re-replication (docs/wide-area.md §4-4): when the owner
+    /// dies, the promoting standby becomes Active and automatically places
+    /// a replacement standby on a remaining alive peer.
+    #[tokio::test]
+    async fn promoted_owner_automatically_replaces_standby() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        let c = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        for n in [&a, &b, &c] {
+            wait_for(
+                || async { n.alive_peers().await.len() >= 2 },
+                5000,
+                "three-node mesh",
+            )
+            .await;
+        }
+        b.set_auto_standby(true);
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.3)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        b.add_standby_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        a.flush_chunk_to(1, b.my_id()).await.unwrap();
+        wait_for(
+            || async { b.chunk_seq(1).await == Some(1) },
+            3000,
+            "b synced",
+        )
+        .await;
+
+        a.shutdown().await;
+        wait_for(|| async { b.is_active(1).await }, 8000, "b promotes").await;
+        assert_eq!(b.role_epoch(1).await, Some(2));
+        // The new owner places a replacement standby on the remaining peer.
+        wait_for(
+            || async { c.chunk_seq(1).await == Some(1) },
+            8000,
+            "c staged replacement standby",
+        )
+        .await;
+        assert_eq!(c.standby_owner(1).await, Some(b.my_id()));
+        assert_eq!(c.role_epoch(1).await, Some(2));
+        wait_for(
+            || async { b.standby_hosts_of(1).await.contains(&c.my_id()) },
+            3000,
+            "host recorded on new owner",
+        )
+        .await;
+        b.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// When a standby host dies but the chunk is still Active here, auto
+    /// placement puts a replacement on another alive peer.
+    #[tokio::test]
+    async fn standby_failure_triggers_replacement() {
+        let a = Node::start("127.0.0.1:0", vec![], HB, DEAD).await;
+        let b = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        let c = Node::start("127.0.0.1:0", vec![a.addr().to_string()], HB, DEAD).await;
+        for n in [&a, &b, &c] {
+            wait_for(
+                || async { n.alive_peers().await.len() >= 2 },
+                5000,
+                "three-node mesh",
+            )
+            .await;
+        }
+        a.set_auto_standby(true);
+
+        let mut active = Chunk::new(genesis(), [0.0, -9.81, 0.0]);
+        active.push_event(force(1, 0.2)).unwrap();
+        active.step_until(0.5).unwrap();
+        a.add_active_chunk(1, active, 1).await;
+        b.add_standby_chunk(1, Chunk::new(genesis(), [0.0, -9.81, 0.0]), 1, a.my_id())
+            .await;
+        a.flush_chunk_to(1, b.my_id()).await.unwrap();
+        wait_for(
+            || async { b.chunk_seq(1).await == Some(1) },
+            3000,
+            "b synced",
+        )
+        .await;
+
+        // The standby host dies; the owner keeps the chunk and replaces it.
+        b.shutdown().await;
+        wait_for(
+            || async { c.chunk_seq(1).await == Some(1) },
+            8000,
+            "c staged replacement standby",
+        )
+        .await;
+        assert_eq!(c.standby_owner(1).await, Some(a.my_id()));
+        assert!(a.is_active(1).await);
+        assert_eq!(a.role_epoch(1).await, Some(1));
+        assert_eq!(a.standby_hosts_of(1).await, vec![c.my_id()]);
+        a.shutdown().await;
+        c.shutdown().await;
+    }
+
+    /// Placement respects site failure domains and never reuses an
+    /// existing standby host: two `ensure_standby` calls land on two
+    /// different other-site peers.
+    #[tokio::test]
+    async fn auto_standby_respects_site_and_dedups_hosts() {
+        let cfg = |site: &str| {
+            site_cfg(
+                site,
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            )
+        };
+        let a = Node::start_sited("127.0.0.1:0", vec![], cfg("tokyo")).await;
+        let b = Node::start_sited("127.0.0.1:0", vec![a.addr().to_string()], cfg("osaka")).await;
+        let c = Node::start_sited("127.0.0.1:0", vec![a.addr().to_string()], cfg("osaka")).await;
+        wait_for(
+            || async { a.alive_peers().await.len() >= 2 },
+            5000,
+            "mesh",
+        )
+        .await;
+        wait_for(
+            || async {
+                a.site_of(b.my_id()).await.as_deref() == Some("osaka")
+                    && a.site_of(c.my_id()).await.as_deref() == Some("osaka")
+            },
+            5000,
+            "sites known",
+        )
+        .await;
+        a.add_active_chunk(1, Chunk::new(genesis(), [0.0; 3]), 1).await;
+
+        let h1 = a.ensure_standby(1).await.unwrap().expect("first host");
+        assert_ne!(h1, a.my_id());
+        let h2 = a.ensure_standby(1).await.unwrap().expect("second host");
+        assert_ne!(h2, h1);
+        let mut want = vec![h1, h2];
+        want.sort();
+        assert_eq!(a.standby_hosts_of(1).await, want);
+
+        // Both peers staged the standby replica of the tokyo owner.
+        wait_for(
+            || async {
+                b.chunk_seq(1).await == Some(0)
+                    && c.chunk_seq(1).await == Some(0)
+                    && b.standby_owner(1).await == Some(a.my_id())
+                    && c.standby_owner(1).await == Some(a.my_id())
+            },
+            3000,
+            "both peers staged standby",
+        )
+        .await;
+        a.shutdown().await;
+        b.shutdown().await;
+        c.shutdown().await;
     }
 
     #[tokio::test]

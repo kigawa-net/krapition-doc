@@ -153,7 +153,25 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
   - site グルーピングなし、または owner に site ラベルがない場合は従来どおり
     任意の生存 peer（owner 以外）。NodeId 順で決定的
   - 呼び出し側（アプリ）は候補から standby ホストを選び
-    `add_standby_chunk` → `flush_chunk_to` で複製を立ち上げる
+    `add_standby_chunk` → `flush_chunk_to` で複製を立ち上げる。
+    または自動配置（下記）を使う
+- **自動再複製（実装済み・既定 OFF）**: `Node::set_auto_standby(true)` で
+  有効化すると、 redundancy を失った Active チャンクが自動で Standby を
+  再配置する
+  - トリガ: 昇格（owner 死亡で Standby が Active 化）、Standby ホストの
+    全滅、Byzantine 追放（`on_peers_dead` 経由で同一経路）、
+    claim による Active 引き継ぎ（migration take-over など）
+  - 配置先: `standby_candidates` の候補から**既存ホスト・追放済みを除いた
+    先頭**（site ルールはそのまま適用 → 昇格後も別拠点に置かれる）
+  - 複製: 署名つき `SnapshotData` を送り、受信側は役割なしで
+    Standby として staging する（既存の migration staging 経路）
+  - API: `ensure_standby(chunk)`（候補から 1 つ配置）、
+    `replicate_standby_to(chunk, peer)`（明示指定）、
+    `standby_hosts_of(chunk)`（ホスト記録）。snapshot 送信時にホストを
+    記録し、ホスト死亡時に掃除する
+  - 監査: `standby_placed` / `standby_replaced`
+  - **未実装（残り）**: 初期チャンクの自動配置（アプリが作成時点で置く
+    現行設計のまま）、拠点復旧時の再分散、冗長度 N>1 の複製数指定
 - **拠点障害時の挙動**: 拠点内の全ノードが落ちると、他拠点のノードは
   `remote_dead`（+RTT フロア）経過後に死亡を観測する。死者を owner に持つ
   Standby だけが epoch+1 で昇格し、生存拠点がもともと所有している
@@ -161,9 +179,8 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
 - **所有権の拠点割当との関係**: 昇格により所有権が受理側の拠点へ移る
   （`on_peers_dead` → `OwnershipClaim` を broadcast）。gossip 所有マップ
   （§4-1 の `owned`）と組み合わせると、クライアントの `resolve_chunk` も
-  新所有者（別拠点）へ辿れる
-- **未実装**: 自動での standby 再配置（昇格後や拠点復旧時に別拠点へ
-  再複製する）。現状は配置ヘルパを使ってアプリが明示的に置く
+  新所有者（別拠点）へ辿れる。自動再複製（上記）により、昇格した拠点は
+  生存している別拠点へ Standby を置き直す
 
 ## 5. 検証
 
@@ -215,4 +232,12 @@ timing、他の拠点の peer には WAN の疎な timing** を使う。全ノ�
     まとめて落とすと、osaka の standby が昇格（epoch 2）し、osaka 所有の
     別チャンクは epoch 1 のまま継続して step できる。tokyo は生存側から
     消え、osaka の 2 ノードは残る
+- **自動再複製のテスト**:
+  - `promoted_owner_automatically_replaces_standby`: owner 死亡で昇格した
+    新 owner が、残りの生存 peer へ自動で Standby を置き直す
+    （`standby_owner` / epoch 2 / ホスト記録）
+  - `standby_failure_triggers_replacement`: Standby ホストの死亡でも
+    Active は維持され、別 peer へ自動再配置される
+  - `auto_standby_respects_site_and_dedups_hosts`: `ensure_standby` の
+    2 呼び出しが site ルールに従い別 peer に置かれ、ホスト記録が重複しない
 - 実 WAN（物理的に離れた拠点間）での試験は未実施。将来課題

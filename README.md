@@ -40,7 +40,9 @@ Byzantine 耐性 [`docs/byzantine.md`](./docs/byzantine.md) /
   `SiteConfig` / `Node::start_sited` で拠点 ID を gossip し、拠点内は LAN の
   密な timing、拠点間は WAN の疎な timing を使い分ける。拠点間の ghost 送信は
   `remote_ghost_every` ラウンドに 1 回へ間引く（handoff は間引かない）。
-  standby は `standby_candidates` で別拠点に置き、拠点障害時は残拠点が昇格する
+  standby は `standby_candidates` で別拠点に置き、拠点障害時は残拠点が昇格する。
+  `Node::set_auto_standby(true)` で冗長性を失ったチャンク（昇格・Standby 死亡・
+  追放後）の Standby を自動で置き直す
   （詳細は [`docs/wide-area.md`](./docs/wide-area.md)）
 - **検証可能配信（トラストレス・中央サーバーなし）**: どのノードでも配信・照会に応じ、クライアントは単一サーバーを信頼せず検証する。`ClientSnapshot` に SHA-256 の内容コミットと `state_hash`/`history_hash`/`seq`/`epoch` を載せ、`CommitRequest` で独立ノード（Active/Standby）のコミットを照合（食い違いは `Diverged` 証拠）、`ProofRequest` の基準スナップショット＋適用イベント列を決定論リプレイ検証する（protocol v7、詳細は [`docs/verifiable-delivery.md`](./docs/verifiable-delivery.md) / `PHASE-VERIFY.md`）
 - **ノード間 Byzantine 耐性**: ノードは Ed25519 鍵を持ち、NodeId は公開鍵から導出。`OwnershipClaim`・`LogBatch`・`SnapshotData` に署名をつけ、受信側が署名とスナップショットの状態/履歴ハッシュ一致を検証する。同じスロット（`(chunk, epoch, seq)` 等）の矛盾する 2 署名を**矛盾証拠**として受理すると、そのノードを追放し証拠を gossip、Standby が epoch+1 で昇格する（protocol v8、詳細は [`docs/byzantine.md`](./docs/byzantine.md) / `PHASE-BYZANTINE.md`）
@@ -111,7 +113,7 @@ v0.2 での変更点（URIハッシュ→空間分割、Tick廃止、サーバ�
 | 監査 | `PHASE-AUDIT`（handshake 失敗）、`PHASE-ROLE-AUDIT`（所有権・liveness）、`PHASE-AUDITLOG`（ハッシュチェーン）、`PHASE-AUDITROT`（保持期間） |
 | 物理・同期 | `PHASE-SNAP`（定期スナップショット＋圧縮）、`PHASE-QUANTUM`（時刻量子化）、`PHASE-GHOST`（速度閾値＋差分抑制）、`PHASE-GHOSTFIX`（再起動時陳腐化の修正）、`PHASE-TIMEOUTS`（方針定数化）、`PHASE-MSGCOUNT`（カウンタ正本化） |
 | URI 解決 | `PHASE-URI-TYPES`（parse/format）、`PHASE-RESOLVE`（問合せ窓口）、`PHASE-CLIENTLOOP`（反復ループ）、`PHASE-GOSHIPOWN`（gossip 所有マップ）、`PHASE-RESOLVE-CACHE`（見送り判断） |
-| 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正）、`PHASE-RTT`（RTT 測定と dead timeout 自動適応）、`PHASE-HBADAPT`（RTT に応じた HB 間隔自動適応）、`PHASE-SITE`（拠点グルーピング・protocol v6）、`PHASE-GHOSTTHIN`（cross-site ghost ラウンド間引き）、`PHASE-SITEFAIL`（拠点障害のフェイルドメイン） |
+| 広域・配線 | `PHASE-WAN`（拠点間分散・広域パラメータ）、`PHASE-SERDEFIX`（postcard と skip_serializing_if の非互換修正）、`PHASE-RTT`（RTT 測定と dead timeout 自動適応）、`PHASE-HBADAPT`（RTT に応じた HB 間隔自動適応）、`PHASE-SITE`（拠点グルーピング・protocol v6）、`PHASE-GHOSTTHIN`（cross-site ghost ラウンド間引き）、`PHASE-SITEFAIL`（拠点障害のフェイルドメイン）、`PHASE-AUTOSTANDBY`（Standby 自動再複製） |
 | 検証可能配信 | `PHASE-VERIFY`（SHA-256 内容コミット、独立ノード照合、決定論リプレイ証明、protocol v7） |
 | Byzantine | `PHASE-BYZANTINE`（Ed25519 署名つき宣言、矛盾証拠、証拠ベース追放と epoch+1 昇格、protocol v8）、`PHASE-BYZANTINE-NOTE`（元の骨子） |
 
