@@ -6,10 +6,11 @@
 #   cp Dockerfile.bridge /tmp/bridge-ctx/Dockerfile
 #   docker build -t harbor.kigawa.net/private/krapition-bridge:<tag> /tmp/bridge-ctx
 #
-# バイナリは Debian bookworm glibc 2.36 向け（ldd = libgcc/libm/libc のみ）で、
-# ランタイムは bookworm-slim のみで動く。GPU 不要（ブリッジモードは描画しない）。
+# バイナリはこのホスト（Ubuntu 26.04、glibc 2.43）にリンクされているので、
+# ランタイムは ubuntu:26.04（glibc 2.43）を使う。依存は libgcc/libm/libc のみで
+# GPU 不要（ブリッジモードは描画しない）。
 # エンドポイント: ws://<host>:8080/ws（参加）、GET /healthz（プローブ）。
-FROM debian:bookworm-slim
+FROM ubuntu:26.04
 
 COPY krapition-viewer /usr/local/bin/krapition-viewer
 
