@@ -693,15 +693,122 @@ function flattenInstances(arr, meshCount) {
 
 // ===== クライアント配信のローカルシミュレーション =====
 
+// ローカル再現用のコライダー半径（Rust 版 collision_radius と同値）
+const LOCAL_COLLIDER_RADIUS = {
+  house_a: 4.2, house_b: 4.2, house_c: 4.2,
+  tower: 2.8, spire: 2.5, ruin_wall: 2.9, ruin_column: 0.7,
+  well: 1.4, stall: 2.3, dock: 3.0,
+  tree_broad_a: 0.9, tree_broad_b: 0.9, tree_pine_a: 0.8, tree_pine_b: 0.8,
+  rock_a: 1.0, rock_b: 1.0, rock_c: 1.0,
+  crystal_a: 1.0, crystal_b: 1.0, crystal_c: 1.0,
+  lantern: 0.4, bush_a: 0.8, bush_b: 0.8, grass: 0, fence: 1.8,
+  char_0: 0.5, char_1: 0.5, char_2: 0.5, char_3: 0.5, char_4: 0.5, char_5: 0.5,
+};
+
+// 2D 円同士の衝突（XZ 平面、反発 1.0）
+function collideLocalChunk(list, statics, ch) {
+  const r = 0.5;
+  const minx = ch.innerMin[0] + r;
+  const maxx = ch.innerMax[0] - r;
+  const minz = ch.innerMin[2] + r;
+  const maxz = ch.innerMax[2] - r;
+  for (let iter = 0; iter < 2; iter++) {
+    // 人物 vs 静的物体（押し出し＋反射、静的物体は動かない）
+    for (const m of list) {
+      for (const s of statics) {
+        const dx = m.x - s.x;
+        const dz = m.z - s.z;
+        const rr = r + s.r;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= rr * rr) continue;
+        const d = Math.sqrt(d2);
+        const nx = d > 1e-6 ? dx / d : 1;
+        const nz = d > 1e-6 ? dz / d : 0;
+        const pen = rr - d;
+        m.x += nx * pen;
+        m.z += nz * pen;
+        const vn = m.vx * nx + m.vz * nz;
+        if (vn < 0) {
+          m.vx -= 2 * vn * nx;
+          m.vz -= 2 * vn * nz;
+        }
+      }
+    }
+    // 人物同士（等質量・反発 1.0）
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const rr = r + r;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= rr * rr) continue;
+        const d = Math.sqrt(d2);
+        const nx = d > 1e-6 ? dx / d : 1;
+        const nz = d > 1e-6 ? dz / d : 0;
+        const pen = (rr - d) * 0.5;
+        a.x -= nx * pen;
+        a.z -= nz * pen;
+        b.x += nx * pen;
+        b.z += nz * pen;
+        const vn = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz;
+        if (vn > 0) {
+          a.vx -= vn * nx;
+          a.vz -= vn * nz;
+          b.vx += vn * nx;
+          b.vz += vn * nz;
+        }
+      }
+    }
+  }
+  // 境界の反射 + 最低速度・最高速度のクランプ（Rust 版と同じ）
+  for (const m of list) {
+    if (m.x < minx) {
+      m.x = minx;
+      if (m.vx < 0) m.vx = -m.vx;
+    } else if (m.x > maxx) {
+      m.x = maxx;
+      if (m.vx > 0) m.vx = -m.vx;
+    }
+    if (m.z < minz) {
+      m.z = minz;
+      if (m.vz < 0) m.vz = -m.vz;
+    } else if (m.z > maxz) {
+      m.z = maxz;
+      if (m.vz > 0) m.vz = -m.vz;
+    }
+    const sp = Math.hypot(m.vx, m.vz);
+    if (sp < 2.0) {
+      if (sp > 1e-4) {
+        m.vx *= 2.0 / sp;
+        m.vz *= 2.0 / sp;
+      } else {
+        m.vx = 2.0;
+        m.vz = 0;
+      }
+    } else if (sp > 5.5) {
+      m.vx *= 5.5 / sp;
+      m.vz *= 5.5 / sp;
+    }
+  }
+}
+
 function createSim() {
   const meshCount = world.meshVertexCounts.length;
   const staticByChunk = new Map();
   const staticCount = new Map();
+  const collidersByChunk = new Map();
   const serverMoving = new Map();
   for (const ch of world.chunks) {
     const cid = ch.id;
-    staticByChunk.set(cid, flattenInstances(world.staticByChunk[String(cid)], meshCount));
-    staticCount.set(cid, world.staticByChunk[String(cid)].length);
+    const rawStatics = world.staticByChunk[String(cid)];
+    staticByChunk.set(cid, flattenInstances(rawStatics, meshCount));
+    staticCount.set(cid, rawStatics.length);
+    collidersByChunk.set(cid, rawStatics.map((s) => {
+      const name = world.meshNames[s.mesh];
+      return { x: s.pos[0], z: s.pos[2], r: LOCAL_COLLIDER_RADIUS[name] || 0 };
+    }).filter((s) => s.r > 0));
     serverMoving.set(cid, world.movingByChunk[String(cid)].map((m) => ({ ...m })));
   }
   const s = {
@@ -767,29 +874,11 @@ function createSim() {
       s.step++;
       for (const ch of world.chunks) {
         const list = serverMoving.get(ch.id);
-        const r = 0.5;
-        const minx = ch.innerMin[0] + r;
-        const maxx = ch.innerMax[0] - r;
-        const minz = ch.innerMin[2] + r;
-        const maxz = ch.innerMax[2] - r;
         for (const m of list) {
           m.x += m.vx * s.dt;
           m.z += m.vz * s.dt;
-          if (m.x < minx) {
-            m.x = minx;
-            if (m.vx < 0) m.vx = -m.vx;
-          } else if (m.x > maxx) {
-            m.x = maxx;
-            if (m.vx > 0) m.vx = -m.vx;
-          }
-          if (m.z < minz) {
-            m.z = minz;
-            if (m.vz < 0) m.vz = -m.vz;
-          } else if (m.z > maxz) {
-            m.z = maxz;
-            if (m.vz > 0) m.vz = -m.vz;
-          }
         }
+        collideLocalChunk(list, collidersByChunk.get(ch.id), ch);
       }
       s.round++;
       stepRound(s.round);

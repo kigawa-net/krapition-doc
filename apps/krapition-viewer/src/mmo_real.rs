@@ -2249,22 +2249,23 @@ fn static_chars(chunk: u64) -> Vec<(f32, f32, u8)> {
 /// 抜けるのを防ぐ）。
 fn collision_radius(kind: u8) -> f32 {
     match kind {
-        K_HOUSE => 4.0,
-        K_TOWER => 3.0,
+        // メッシュの外形に合わせた値（家 8x6m、塔 r2.6、屋台 4.3x1.3 など）
+        K_HOUSE => 4.2,
+        K_TOWER => 2.8,
         K_SPIRE => 2.5,
-        K_RUIN_WALL => 1.8,
+        K_RUIN_WALL => 2.9,
         K_RUIN_COLUMN => 0.7,
         K_WELL => 1.4,
-        K_STALL => 1.6,
-        K_DOCK => 2.0,
-        K_TREE_BROAD => 1.0,
-        K_TREE_PINE => 0.9,
-        K_ROCK => 0.8,
-        K_CRYSTAL => 0.9,
-        K_LANTERN => 0.3,
-        K_BUSH => 0.6,
+        K_STALL => 2.3,
+        K_DOCK => 3.0,
+        K_TREE_BROAD => 0.9,
+        K_TREE_PINE => 0.8,
+        K_ROCK => 1.0,
+        K_CRYSTAL => 1.0,
+        K_LANTERN => 0.4,
+        K_BUSH => 0.8,
         K_GRASS => 0.0, // 草むらは当たり判定なし（半径 0 は衝突対象外）
-        K_FENCE => 1.5,
+        K_FENCE => 1.8,
         K_CHAR => 0.5,
         _ => 0.5,
     }
@@ -2298,7 +2299,9 @@ fn spawn_entity(
         RigidBody {
             inverse_mass: inv_mass,
             friction: 0.0,
-            restitution: 0.9,
+            // 反発 1.0（完全弾性）: 衝突のたびにエネルギーが減ると
+            // 長時間稼働で全員が減速して止まってしまうため。
+            restitution: 1.0,
         },
         collision_radius(kind),
     );
@@ -2320,6 +2323,35 @@ fn collide_chunk(w: &mut World, ib: Bounds) -> usize {
     }
     // 反発 1.0（減衰なし）: 常時稼働でも歩く人物が止まらない
     w.confine_box(ib.min, ib.max, 1.0, 0.0);
+    // 弾性衝突で速度を移した結果、極端に遅くなった（止まって見える）
+    // 人物がいたら最低速度 2.0 m/s を保つ。速くなりすぎないよう上限も設ける。
+    const MIN_SPEED: f64 = 2.0;
+    const MAX_SPEED: f64 = 5.5;
+    let inv = w.col_inv_mass().to_vec();
+    {
+        let vel = w.col_vel_mut();
+        for s in 0..vel.len() {
+            if inv[s] == 0.0 {
+                continue;
+            }
+            let sp = ((vel[s][0] as f64).powi(2) + (vel[s][2] as f64).powi(2)).sqrt();
+            if sp < MIN_SPEED {
+                if sp > 1e-4 {
+                    let k = MIN_SPEED / sp;
+                    vel[s][0] = (vel[s][0] as f64 * k) as f32;
+                    vel[s][2] = (vel[s][2] as f64 * k) as f32;
+                } else {
+                    let a = (s as f64 * 2.399963229728653) % std::f64::consts::TAU;
+                    vel[s][0] = (a.cos() * MIN_SPEED) as f32;
+                    vel[s][2] = (a.sin() * MIN_SPEED) as f32;
+                }
+            } else if sp > MAX_SPEED {
+                let k = MAX_SPEED / sp;
+                vel[s][0] = (vel[s][0] as f64 * k) as f32;
+                vel[s][2] = (vel[s][2] as f64 * k) as f32;
+            }
+        }
+    }
     total
 }
 
@@ -3836,6 +3868,69 @@ mod tests {
                         + (pos[i][2] - init_pos[i][2]).powi(2))
                         .sqrt();
                     assert!(moved < 1e-9, "chunk {chunk}: 静的物体 {i} が動いた ({moved})");
+                }
+            }
+        }
+    }
+
+    /// 衝突を繰り返しても運動エネルギーが保存され、人物が止まらないこと
+    /// （60 秒 = 3600 ステップ、全チャンク）。
+    #[test]
+    fn chunk_physics_preserves_motion() {
+        for chunk in CHUNKS {
+            let mut w = build_chunk_world(chunk);
+            let ib = inner_bounds(chunk);
+            let inv = w.col_inv_mass().to_vec();
+            let ke = |w: &World| -> f64 {
+                let v = w.col_vel();
+                (0..w.slot_count())
+                    .filter(|&i| inv[i] > 0.0)
+                    .map(|i| {
+                        let s = (v[i][0] as f64).powi(2)
+                            + (v[i][1] as f64).powi(2)
+                            + (v[i][2] as f64).powi(2);
+                        s
+                    })
+                    .sum()
+            };
+            let ke0 = ke(&w);
+            let mut traj: Vec<Vec<[f64; 3]>> = vec![Vec::new(); w.slot_count()];
+            for _ in 0..3600 {
+                w.integrate(DT, [0.0; 3]);
+                collide_chunk(&mut w, ib);
+                for i in 0..w.slot_count() {
+                    if inv[i] > 0.0 {
+                        traj[i].push(w.col_pos()[i]);
+                    }
+                }
+            }
+            let ke1 = ke(&w);
+            // 極端なエネルギー減衰（全員停止）が起きていないこと
+            assert!(
+                ke1 >= ke0 * 0.85,
+                "chunk {chunk}: 運動エネルギーが減衰した ({ke0:.2} -> {ke1:.2})"
+            );
+            // 各人物が 5 秒ごとの全区間で歩き続けていること（途中で止まらない）
+            for i in 0..w.slot_count() {
+                if inv[i] == 0.0 {
+                    continue;
+                }
+                let pts = &traj[i];
+                let n = pts.len();
+                for w0 in 0..12 {
+                    let a = w0 * 300;
+                    let mut path = 0.0;
+                    for k in a + 1..a + 300 {
+                        path += ((pts[k][0] - pts[k - 1][0]).powi(2)
+                            + (pts[k][2] - pts[k - 1][2]).powi(2))
+                            .sqrt();
+                    }
+                    let speed = path / (300.0 * DT);
+                    assert!(
+                        speed > 1.8,
+                        "chunk {chunk}: 人物 slot {i} が {w0}0..{}秒で止まった (平均 {speed:.2} m/s)",
+                        (w0 + 1) * 5
+                    );
                 }
             }
         }
