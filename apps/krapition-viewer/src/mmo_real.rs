@@ -2498,7 +2498,10 @@ pub fn spawn_mmo_real_thread(
                     let ib = inner_bounds(c);
                     let _ = node
                         .with_world_mut(c, move |w| {
-                            w.confine_box(ib.min, ib.max, 0.95, 0.0);
+                            // 壁反射の反発は 1.0（減衰なし）。0.95 だと反射のたびに
+                            // 速度が 5% 落ち、長時間動かすと歩く人物が止まって見える
+                            // （ブリッジは数日〜常時稼働するため）。
+                            w.confine_box(ib.min, ib.max, 1.0, 0.0);
                         })
                         .await;
                 }
@@ -3696,7 +3699,8 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
                 let ib = inner_bounds(c);
                 let _ = node
                     .with_world_mut(c, move |w| {
-                        w.confine_box(ib.min, ib.max, 0.95, 0.0);
+                        // 反発 1.0（減衰なし）: 常時稼働でも歩く人物が止まらない
+                        w.confine_box(ib.min, ib.max, 1.0, 0.0);
                     })
                     .await;
             }

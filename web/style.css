@@ -136,6 +136,26 @@ html, body {
   white-space: nowrap;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
+#crosshair {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  display: none;
+  pointer-events: none;
+  z-index: 4;
+}
+#crosshair.on { display: block; }
+#crosshair::before, #crosshair::after {
+  content: "";
+  position: absolute;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.8);
+}
+#crosshair::before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
+#crosshair::after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
 #loading {
   position: fixed;
   inset: 0;

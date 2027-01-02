@@ -31,6 +31,74 @@ const norm = (v) => {
   return l > 1e-9 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 1, 0];
 };
 
+// ===== 地形の高さ（Rust 版 mmo_real::world_h の移植） =====
+// 1人称で歩くときの足元・目の高さに使う。
+function sstep(a, b, x) {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function hash3(seed, x, y) {
+  let h = (seed + Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0;
+  h = Math.imul((h ^ (h >>> 13)) >>> 0, 1274126177) >>> 0;
+  h ^= h >>> 16;
+  return (h & 0xffff) / 65535;
+}
+function vnoise(x, z, seed) {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sz = fz * fz * (3 - 2 * fz);
+  const a = hash3(seed, ix, iz);
+  const b = hash3(seed, ix + 1, iz);
+  const c = hash3(seed, ix, iz + 1);
+  const d = hash3(seed, ix + 1, iz + 1);
+  const ab = a + (b - a) * sx;
+  const cd = c + (d - c) * sx;
+  return ab + (cd - ab) * sz;
+}
+function worldH(x, z) {
+  const xf = sstep(0, 16, x) * (1 - sstep(164, 182, x));
+  const zf = sstep(4, 16, z) * (1 - sstep(50, 64, z));
+  const core = xf * zf;
+  const micro = 0.16 * Math.sin(x * 0.33) * Math.cos(z * 0.41)
+    + 0.07 * Math.sin(x * 0.87 + z * 0.63);
+  let h = micro * core;
+  const back = sstep(10, -95, z);
+  if (back > 0) {
+    const ridge = 25 + 11 * Math.sin(x * 0.042 + 0.6) + 6 * Math.sin(x * 0.095 + 1.7)
+      + 3.5 * Math.sin(x * 0.21 + z * 0.045) + 2.5 * vnoise(x * 0.15, z * 0.15, 7);
+    h += back * back * Math.max(ridge, 0);
+  }
+  const side = sstep(8, -45, x) + sstep(172, 225, x);
+  if (side > 0) {
+    const ridge = 9 + 5 * Math.sin(z * 0.11 + x * 0.03) + 3 * vnoise(x * 0.1, z * 0.1, 11);
+    h += side * side * Math.max(ridge, 0);
+  }
+  const front = sstep(62, 130, z);
+  if (front > 0) h += front * (5 + 2.5 * Math.sin(x * 0.07));
+  const peaks = [
+    [166, 8, 14, 10, 24],
+    [152, 7, 11, 8, 13],
+    [180, 10, 13, 11, 16],
+  ];
+  for (const [px, pz, rx, rz, ph] of peaks) {
+    const d = ((x - px) / rx) ** 2 + ((z - pz) / rz) ** 2;
+    if (d < 6) h += ph * Math.exp(-d * 1.15);
+  }
+  const ld = Math.hypot((x - 104) / 10, (z - 39) / 8);
+  if (ld < 1.1) {
+    const basin = 1 - sstep(0.70, 1.02, ld);
+    h -= 2.4 * basin;
+  }
+  return h;
+}
+// 足元の高さ（湖は水面 -0.30 で歩ける）
+function groundY(x, z) {
+  return Math.max(worldH(x, z), -0.30);
+}
+
 function mat4Mul(a, b) {
   const o = new Float32Array(16);
   for (let c = 0; c < 4; c++) {
@@ -55,14 +123,20 @@ function perspectiveGL(fovY, aspect, near, far) {
 }
 
 // カメラ姿勢（eye / target / yaw / pitch / dist / fov）→ view-projection
+// 1人称は pose.eye（目の位置）と pose.target（目の前の点）を直接指定する。
 function buildViewProj(pose, aspect) {
-  const cp = Math.cos(pose.pitch);
-  const sp = Math.sin(pose.pitch);
-  const eye = [
-    pose.target[0] + pose.dist * cp * Math.sin(pose.yaw),
-    pose.target[1] + pose.dist * sp,
-    pose.target[2] + pose.dist * cp * Math.cos(pose.yaw),
-  ];
+  let eye;
+  if (pose.eye) {
+    eye = pose.eye;
+  } else {
+    const cp = Math.cos(pose.pitch);
+    const sp = Math.sin(pose.pitch);
+    eye = [
+      pose.target[0] + pose.dist * cp * Math.sin(pose.yaw),
+      pose.target[1] + pose.dist * sp,
+      pose.target[2] + pose.dist * cp * Math.cos(pose.yaw),
+    ];
+  }
   const f = norm(sub(pose.target, eye));
   const s = norm(cross(f, [0, 1, 0]));
   const u = cross(s, f);
@@ -173,7 +247,13 @@ const cam = {
   dist: 150,
   fov: 0.88,
 };
-const keys = [false, false, false, false, false, false]; // W S A D Q E
+// 1人称（ユーザー自身の視点）: 地形の上を歩き、目線で見る。
+// 向きの規約は 3人称と同じ（yaw=0 で -z を向く）。pitch は正で見上げる。
+const FP = { x: 70, z: 30, yaw: -Math.PI / 2, pitch: 0.0, fov: 1.0, eyeH: 1.7 };
+let fp = { ...FP };
+let viewMode = 'fp'; // 'fp'（1人称・既定） | 'tp'（3人称オービット）
+const KEYS = [false, false, false, false, false, false]; // W S A D Q E
+const keys = KEYS;
 let dragging = false;
 let dragX = 0;
 let dragY = 0;
@@ -283,11 +363,20 @@ function sendServerViewpoint(now) {
   try {
     server.ws.send(JSON.stringify({
       type: 'vp',
-      pos: [cam.target[0], 0, cam.target[2]],
+      pos: userPosition(),
     }));
   } catch (_) {
     // 切断中は無視（onclose でフォールバック）
   }
+}
+
+// サーバへ送る「ユーザーの視点」。1人称では目の位置、3人称では注視点。
+function userPosition() {
+  if (!tour.active && viewMode === 'fp') {
+    return [fp.x, groundY(fp.x, fp.z) + FP.eyeH, fp.z];
+  }
+  const p = currentPose();
+  return [p.target[0], p.target[1] ?? 0, p.target[2]];
 }
 
 // ===== ツアーカメラ =====
@@ -327,6 +416,7 @@ function tourPose(t) {
 }
 
 function startTour(t0 = 0) {
+  if (viewMode !== 'tp') setViewMode('tp');
   tour.active = true;
   tour.t = ((t0 % TOUR_LEN) + TOUR_LEN) % TOUR_LEN;
   updateTourButton();
@@ -345,9 +435,61 @@ function stopTour() {
 
 function updateTourButton() {
   const btn = $('btn-tour');
-  if (!btn) return;
-  btn.textContent = tour.active ? '■ ツアー停止' : '▶ 自動ツアー';
-  btn.classList.toggle('active', tour.active);
+  if (btn) {
+    btn.textContent = tour.active ? '■ ツアー停止' : '▶ 自動ツアー';
+    btn.classList.toggle('active', tour.active);
+  }
+  updateViewButton();
+}
+
+// 1人称のカメラ姿勢（目の位置と注視点）
+function fpPose() {
+  const eye = [fp.x, groundY(fp.x, fp.z) + FP.eyeH, fp.z];
+  const cp = Math.cos(fp.pitch);
+  const sp = Math.sin(fp.pitch);
+  const fwd = [-cp * Math.sin(fp.yaw), sp, -cp * Math.cos(fp.yaw)];
+  return {
+    eye,
+    target: [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]],
+    yaw: fp.yaw,
+    pitch: fp.pitch,
+    dist: 0,
+    fov: fp.fov,
+    fp: true,
+  };
+}
+
+function updateViewButton() {
+  const btn = $('btn-view');
+  const fpActive = viewMode === 'fp' && !tour.active;
+  if (btn) {
+    btn.textContent = fpActive ? '👁 3人称' : '👁 1人称';
+    btn.classList.toggle('active', fpActive);
+  }
+  const ch = $('crosshair');
+  if (ch) ch.classList.toggle('on', fpActive);
+}
+
+function setViewMode(mode) {
+  if (mode !== 'fp' && mode !== 'tp') return;
+  if (mode === viewMode) {
+    updateViewButton();
+    return;
+  }
+  if (mode === 'fp') {
+    // 3人称の注視点・向きを 1人称の位置・向きへ引き継ぐ
+    fp.x = cam.target[0];
+    fp.z = cam.target[2];
+    fp.yaw = cam.yaw;
+    fp.pitch = clamp(-cam.pitch, -1.25, 1.25);
+    fp.fov = FP.fov;
+  } else {
+    cam.target = [fp.x, groundY(fp.x, fp.z) + 2, fp.z];
+    cam.yaw = fp.yaw;
+    cam.pitch = clamp(-fp.pitch, 0.05, 1.45);
+  }
+  viewMode = mode;
+  updateViewButton();
 }
 
 // ===== アセット読み込み =====
@@ -605,6 +747,38 @@ function resizeCanvas() {
 }
 
 function updateFreeCamera(dt) {
+  if (viewMode === 'fp') {
+    // 1人称: WASD で地形の上を歩く（A/D は横移動、Q/E は上下しない）
+    const speed = 12 * dt;
+    const sy = Math.sin(fp.yaw);
+    const cy = Math.cos(fp.yaw);
+    const fwd = [-sy, -cy];
+    const right = [cy, -sy];
+    let dx = 0;
+    let dz = 0;
+    if (keys[0]) {
+      dx += fwd[0];
+      dz += fwd[1];
+    }
+    if (keys[1]) {
+      dx -= fwd[0];
+      dz -= fwd[1];
+    }
+    if (keys[2]) {
+      dx -= right[0];
+      dz -= right[1];
+    }
+    if (keys[3]) {
+      dx += right[0];
+      dz += right[1];
+    }
+    const l = Math.hypot(dx, dz);
+    if (l > 0) {
+      fp.x = clamp(fp.x + (dx / l) * speed, -10, 200);
+      fp.z = clamp(fp.z + (dz / l) * speed, -20, 75);
+    }
+    return;
+  }
   const speed = Math.max(cam.dist * 0.45, 20) * dt;
   const sy = Math.sin(cam.yaw);
   const cy = Math.cos(cam.yaw);
@@ -636,6 +810,7 @@ function updateFreeCamera(dt) {
 
 function currentPose() {
   if (tour.active) return tourPose(tour.t);
+  if (viewMode === 'fp') return fpPose();
   return {
     target: cam.target,
     yaw: cam.yaw,
@@ -803,8 +978,13 @@ function updateLabels(vp) {
       el.className = `world-label ${t}`;
     }
   }
-  // 視点マーカーはこのユーザーの視点（= サーバへ送る注視点）に追従する
-  const vpPos = cam.target;
+  // 視点マーカーは 3人称のときのユーザー視点（注視点）に追従する。
+  // 1人称では自分自身が視点なので表示しない（ツアー中は 3人称カメラ）。
+  if (viewMode === 'fp' && !tour.active) {
+    vpMarker.style.display = 'none';
+    return;
+  }
+  const vpPos = tour.active ? currentPose().target : cam.target;
   const q = projectPoint(vp, [vpPos[0], 0.6, vpPos[2]], w, h);
   if (!q || q[0] < -40 || q[0] > w + 40 || q[1] < -40 || q[1] > h + 40) {
     vpMarker.style.display = 'none';
@@ -831,8 +1011,14 @@ function buildHudHtml(pose, time) {
   const roundShown = serverLive ? server.round : sim.round;
   let html = '';
   html += `<div class="row">${conn}</div>`;
-  html += `<div class="row">round ${roundShown} / step ${sim.step} / sim ${time.toFixed(2)}s   ユーザー視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])})</div>`;
-  html += `<div class="row">カメラ 注視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])}) / 距離 ${n0(pose.dist)}m / 高さ ${n0(pose.eyeY)}</div>`;
+  const upos = userPosition();
+  html += `<div class="row">round ${roundShown} / step ${sim.step} / sim ${time.toFixed(2)}s   ユーザー位置 (${n0(upos[0])}, ${n0(upos[1])}, ${n0(upos[2])})</div>`;
+  if (viewMode === 'fp' && !tour.active) {
+    html += `<div class="row">1人称 — x ${n0(fp.x)} / z ${n0(fp.z)} / 向き ${(fp.yaw * 180 / Math.PI).toFixed(0)}° / 目線 ${n0(upos[1])}m</div>`;
+    html += '<div class="row muted">WASD=歩く / ドラッグ=見回す / ホイール=画角 / V=3人称⇔1人称</div>';
+  } else {
+    html += `<div class="row">3人称カメラ 注視点 (${n0(pose.target[0])}, ${n0(pose.target[1])}, ${n0(pose.target[2])}) / 距離 ${n0(pose.dist)}m / 高さ ${n0(pose.eyeY)}</div>`;
+  }
   html += '<div class="sep"></div>';
   for (const ch of world.chunks) {
     const rec = serverLive ? server.chunks[ch.id] : null;
@@ -880,6 +1066,12 @@ function initInput() {
   };
   window.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.code === 'KeyV' && !e.repeat) {
+      stopTour();
+      setViewMode(viewMode === 'fp' ? 'tp' : 'fp');
+      e.preventDefault();
+      return;
+    }
     const idx = keyMap[e.code];
     if (idx !== undefined) {
       if (tour.active) stopTour();
@@ -911,8 +1103,14 @@ function initInput() {
     const dy = e.clientY - dragY;
     dragX = e.clientX;
     dragY = e.clientY;
-    cam.yaw -= dx * 0.005;
-    cam.pitch = clamp(cam.pitch - dy * 0.005, 0.05, 1.45);
+    if (viewMode === 'fp' && !tour.active) {
+      // 1人称: ドラッグで見回す（右へドラッグで右を向く、下へドラッグで見下ろす）
+      fp.yaw -= dx * 0.005;
+      fp.pitch = clamp(fp.pitch - dy * 0.005, -1.25, 1.25);
+    } else {
+      cam.yaw -= dx * 0.005;
+      cam.pitch = clamp(cam.pitch - dy * 0.005, 0.05, 1.45);
+    }
   });
   const endDrag = (e) => {
     if (!dragging) return;
@@ -929,13 +1127,24 @@ function initInput() {
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    if (tour.active) stopTour();
     const dy = e.deltaMode === 0 ? e.deltaY / 100 : e.deltaY;
+    if (viewMode === 'fp' && !tour.active) {
+      // 1人称: ホイールで画角（ズーム）
+      fp.fov = clamp(fp.fov + dy * 0.08, 0.55, 1.35);
+      return;
+    }
+    if (tour.active) stopTour();
     cam.dist = clamp(cam.dist * (1 + dy * 0.12), 15, 450);
   }, { passive: false });
 
+  const btnView = $('btn-view');
   const btnTour = $('btn-tour');
   const btnReset = $('btn-reset');
+  btnView.addEventListener('click', () => {
+    stopTour();
+    setViewMode(viewMode === 'fp' ? 'tp' : 'fp');
+    btnView.blur();
+  });
   btnTour.addEventListener('click', () => {
     if (tour.active) stopTour();
     else startTour(0);
@@ -948,6 +1157,11 @@ function initInput() {
     cam.pitch = 0.33;
     cam.dist = 150;
     cam.fov = 0.88;
+    fp.x = FP.x;
+    fp.z = FP.z;
+    fp.yaw = FP.yaw;
+    fp.pitch = FP.pitch;
+    fp.fov = FP.fov;
     for (let i = 0; i < keys.length; i++) keys[i] = false;
     btnReset.blur();
   });
@@ -1007,6 +1221,11 @@ async function main() {
       world,
       get sim() { return sim; },
       cam,
+      fp,
+      get viewMode() { return viewMode; },
+      setViewMode,
+      groundY,
+      worldH,
       tour,
       keys,
       server,
@@ -1017,6 +1236,8 @@ async function main() {
       get state() {
         const serverLive = server.status === 'open' && Object.keys(server.chunks).length > 0;
         return {
+          viewMode,
+          fp: { x: fp.x, y: groundY(fp.x, fp.z) + FP.eyeH, z: fp.z, yaw: fp.yaw, pitch: fp.pitch, fov: fp.fov },
           step: sim.step,
           round: serverLive ? server.round : sim.round,
           server: { status: server.status, clients: server.clients, chunks: serverLive
