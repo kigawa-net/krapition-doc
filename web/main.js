@@ -240,6 +240,9 @@ let gpuName = 'WebGL2';
 let hudTimer = 0;
 let lastNow = 0;
 let renderedMoving = []; // デバッグ・検証用: 直近フレームで描画した移動エンティティの位置
+let npcColliders = []; // プレイヤーとの当たり判定用（直近フレームの NPC 位置）
+let worldColliders = []; // 全チャンクの静的コライダー（world.json から）
+let worldCollidersByChunk = new Map();
 
 const cam = {
   target: [90, 7, 30],
@@ -693,19 +696,82 @@ function flattenInstances(arr, meshCount) {
 
 // ===== クライアント配信のローカルシミュレーション =====
 
-// ローカル再現用のコライダー半径（Rust 版 collision_radius と同値）
-const LOCAL_COLLIDER_RADIUS = {
-  house_a: 4.2, house_b: 4.2, house_c: 4.2,
-  tower: 2.8, spire: 2.5, ruin_wall: 2.9, ruin_column: 0.7,
-  well: 1.4, stall: 2.3, dock: 3.0,
-  tree_broad_a: 0.9, tree_broad_b: 0.9, tree_pine_a: 0.8, tree_pine_b: 0.8,
-  rock_a: 1.0, rock_b: 1.0, rock_c: 1.0,
-  crystal_a: 1.0, crystal_b: 1.0, crystal_c: 1.0,
-  lantern: 0.4, bush_a: 0.8, bush_b: 0.8, grass: 0, fence: 1.8,
-  char_0: 0.5, char_1: 0.5, char_2: 0.5, char_3: 0.5, char_4: 0.5, char_5: 0.5,
-};
+// 静的コライダー（world.json の collidersByChunk）。Rust の collide_chunk と
+// 同じ OBB / 円で、描画メッシュの外形に一致する。
+function initWorldColliders() {
+  worldColliders = [];
+  worldCollidersByChunk = new Map();
+  for (const ch of world.chunks) {
+    const raw = (world.collidersByChunk && world.collidersByChunk[String(ch.id)]) || [];
+    const list = raw.map((c) => {
+      const yaw = c.yaw || 0;
+      return {
+        t: c.t,
+        x: c.x,
+        z: c.z,
+        yaw,
+        hx: c.hx || 0,
+        hz: c.hz || 0,
+        r: c.r || 0,
+        cos: Math.cos(yaw),
+        sin: Math.sin(yaw),
+      };
+    });
+    worldCollidersByChunk.set(ch.id, list);
+    for (const c of list) worldColliders.push(c);
+  }
+}
 
-// 2D 円同士の衝突（XZ 平面、反発 1.0）
+// 円 (px,pz,pr) とコライダーの接触。戻り値 [nx,nz,pen]（コライダー→円の法線）。
+function colliderContact(c, px, pz, pr) {
+  if (c.t === 'c') {
+    const dx = px - c.x;
+    const dz = pz - c.z;
+    const rr = c.r + pr;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= rr * rr) return null;
+    if (d2 > 1e-12) {
+      const d = Math.sqrt(d2);
+      return [dx / d, dz / d, rr - d];
+    }
+    return [1, 0, rr];
+  }
+  // OBB
+  const dx = px - c.x;
+  const dz = pz - c.z;
+  const lx = dx * c.cos - dz * c.sin;
+  const lz = dx * c.sin + dz * c.cos;
+  const clx = clamp(lx, -c.hx, c.hx);
+  const clz = clamp(lz, -c.hz, c.hz);
+  const ddx = lx - clx;
+  const ddz = lz - clz;
+  const d2 = ddx * ddx + ddz * ddz;
+  if (d2 >= pr * pr) return null;
+  let nlx;
+  let nlz;
+  let pen;
+  if (d2 > 1e-12) {
+    const d = Math.sqrt(d2);
+    nlx = ddx / d;
+    nlz = ddz / d;
+    pen = pr - d;
+  } else {
+    const fx = c.hx - Math.abs(lx);
+    const fz = c.hz - Math.abs(lz);
+    if (fx < fz) {
+      nlx = lx >= 0 ? 1 : -1;
+      nlz = 0;
+      pen = pr + fx;
+    } else {
+      nlx = 0;
+      nlz = lz >= 0 ? 1 : -1;
+      pen = pr + fz;
+    }
+  }
+  return [nlx * c.cos + nlz * c.sin, -nlx * c.sin + nlz * c.cos, pen];
+}
+
+// ローカル再現: 人物 vs 静的物体（OBB/円）と人物同士の衝突（反発 1.0）
 function collideLocalChunk(list, statics, ch) {
   const r = 0.5;
   const minx = ch.innerMin[0] + r;
@@ -715,16 +781,10 @@ function collideLocalChunk(list, statics, ch) {
   for (let iter = 0; iter < 2; iter++) {
     // 人物 vs 静的物体（押し出し＋反射、静的物体は動かない）
     for (const m of list) {
-      for (const s of statics) {
-        const dx = m.x - s.x;
-        const dz = m.z - s.z;
-        const rr = r + s.r;
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= rr * rr) continue;
-        const d = Math.sqrt(d2);
-        const nx = d > 1e-6 ? dx / d : 1;
-        const nz = d > 1e-6 ? dz / d : 0;
-        const pen = rr - d;
+      for (const c of statics) {
+        const hit = colliderContact(c, m.x, m.z, r);
+        if (!hit) continue;
+        const [nx, nz, pen] = hit;
         m.x += nx * pen;
         m.z += nz * pen;
         const vn = m.vx * nx + m.vz * nz;
@@ -794,6 +854,51 @@ function collideLocalChunk(list, statics, ch) {
   }
 }
 
+// プレイヤー（1人称）の移動先を静的物体 + NPC と衝突しない位置に補正する。
+// 壁に沿って滑れるよう、押し出しのみ行う（速度反射はしない）。
+const PLAYER_RADIUS = 0.4;
+function resolvePlayerMove(fromX, fromZ, dx, dz) {
+  const total = Math.hypot(dx, dz);
+  if (total <= 1e-9) return [fromX, fromZ];
+  const steps = Math.max(1, Math.ceil(total / 0.12));
+  let x = fromX;
+  let z = fromZ;
+  const sx = dx / steps;
+  const sz = dz / steps;
+  for (let st = 0; st < steps; st++) {
+    x += sx;
+    z += sz;
+    for (let pass = 0; pass < 3; pass++) {
+      let hit = false;
+      for (const c of worldColliders) {
+        const r = colliderContact(c, x, z, PLAYER_RADIUS);
+        if (r) {
+          x += r[0] * r[2];
+          z += r[1] * r[2];
+          hit = true;
+        }
+      }
+      for (const n of npcColliders) {
+        const ddx = x - n.x;
+        const ddz = z - n.z;
+        const rr = PLAYER_RADIUS + n.r;
+        const d2 = ddx * ddx + ddz * ddz;
+        if (d2 < rr * rr) {
+          const d = Math.sqrt(d2);
+          const nx = d > 1e-6 ? ddx / d : 1;
+          const nz = d > 1e-6 ? ddz / d : 0;
+          const pen = rr - d;
+          x += nx * pen;
+          z += nz * pen;
+          hit = true;
+        }
+      }
+      if (!hit) break;
+    }
+  }
+  return [x, z];
+}
+
 function createSim() {
   const meshCount = world.meshVertexCounts.length;
   const staticByChunk = new Map();
@@ -805,10 +910,7 @@ function createSim() {
     const rawStatics = world.staticByChunk[String(cid)];
     staticByChunk.set(cid, flattenInstances(rawStatics, meshCount));
     staticCount.set(cid, rawStatics.length);
-    collidersByChunk.set(cid, rawStatics.map((s) => {
-      const name = world.meshNames[s.mesh];
-      return { x: s.pos[0], z: s.pos[2], r: LOCAL_COLLIDER_RADIUS[name] || 0 };
-    }).filter((s) => s.r > 0));
+    collidersByChunk.set(cid, worldCollidersByChunk.get(cid) || []);
     serverMoving.set(cid, world.movingByChunk[String(cid)].map((m) => ({ ...m })));
   }
   const s = {
@@ -927,8 +1029,9 @@ function updateFreeCamera(dt) {
     }
     const l = Math.hypot(dx, dz);
     if (l > 0) {
-      fp.x = clamp(fp.x + (dx / l) * speed, -10, 200);
-      fp.z = clamp(fp.z + (dz / l) * speed, -20, 75);
+      const [nx, nz] = resolvePlayerMove(fp.x, fp.z, (dx / l) * speed, (dz / l) * speed);
+      fp.x = clamp(nx, -10, 200);
+      fp.z = clamp(nz, -20, 75);
     }
     return;
   }
@@ -1029,6 +1132,7 @@ function renderFrame(time, dt) {
     for (let i = 0; i < flat.length; i++) dst.push(flat[i]);
   };
   renderedMoving = [];
+  npcColliders = [];
   if (serverLive) {
     const nowMs = performance.now();
     const renderMs = nowMs + (server.clockOffsetMs || 0) - INTERP_DELAY;
@@ -1047,6 +1151,7 @@ function renderFrame(time, dt) {
           }
         }
         if (m.id != null) renderedMoving.push({ id: m.id, pos: [flat[0], flat[1], flat[2]] });
+        npcColliders.push({ x: flat[0], z: flat[2], r: 0.5 });
         pushOne(m.mesh, flat);
       }
     }
@@ -1059,6 +1164,7 @@ function renderFrame(time, dt) {
         if (src) pushArr(mi, src);
       }
       for (const m of rec.moving) {
+        npcColliders.push({ x: m.x, z: m.z, r: 0.5 });
         const speed = Math.hypot(m.vx, m.vz);
         const yaw = speed > 0.15 ? Math.atan2(m.vx, m.vz) : 0;
         const bob = speed > 0.15
@@ -1369,6 +1475,7 @@ async function main() {
     const assets = await loadAssets();
     world = assets.w;
     floats = assets.f;
+    initWorldColliders();
     initGL();
     buildMeshes();
     sim = createSim();
@@ -1402,6 +1509,11 @@ async function main() {
       interpMoving,
       INTERP_DELAY,
       get renderedMoving() { return renderedMoving; },
+      get worldColliders() { return worldColliders; },
+      get npcColliders() { return npcColliders; },
+      resolvePlayerMove,
+      colliderContact,
+      PLAYER_RADIUS,
       connectServer,
       startTour,
       stopTour,

@@ -319,6 +319,10 @@ impl World {
     pub fn col_pos(&self) -> &[[f64; 3]] {
         &self.pos
     }
+
+    pub fn col_pos_mut(&mut self) -> &mut [[f64; 3]] {
+        &mut self.pos
+    }
     pub fn col_vel(&self) -> &[[f32; 3]] {
         &self.vel
     }
