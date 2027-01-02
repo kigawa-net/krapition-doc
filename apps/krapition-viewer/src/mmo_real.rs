@@ -3614,13 +3614,17 @@ async fn bridge_conn(
                                 continue;
                             }
                             let (mesh, inst) = emit_one(id, pos, vel, c.time);
-                            moving.push(inst_json(mesh, &inst));
+                            let mut v = inst_json(mesh, &inst);
+                            // ブラウザ側で同一エンティティを追跡して補間するための ID
+                            v["id"] = serde_json::json!(id.to_string());
+                            moving.push(v);
                         }
                         chunks.insert(
                             chunk.to_string(),
                             serde_json::json!({
                                 "round": c.round,
                                 "tier": c.tier,
+                                "time": c.time,
                                 "recv": c.count,
                                 "count": c.entities.len(),
                                 "moving": moving,

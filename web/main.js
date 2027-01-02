@@ -239,6 +239,7 @@ let sim = null;
 let gpuName = 'WebGL2';
 let hudTimer = 0;
 let lastNow = 0;
+let renderedMoving = []; // デバッグ・検証用: 直近フレームで描画した移動エンティティの位置
 
 const cam = {
   target: [90, 7, 30],
@@ -273,6 +274,7 @@ const server = {
   chunks: {}, // id -> {round, tier, recv, count, statics: [{mesh, flat}], moving: [{mesh, flat}]}
   lastVpSent: 0,
   reconnectAt: 0,
+  clockOffsetMs: 0, // サーバ時刻(ms) - performance.now()
 };
 
 function serverWsUrl() {
@@ -310,15 +312,77 @@ function handleServerMsg(msg) {
     server.round = msg.round;
     server.time = msg.time;
     server.clients = msg.clients;
+    const tNow = performance.now();
+    // サーバ時刻（秒）を計算したクライアント時計のオフセット。
+    // 受信タイミングのジッタではなくサーバのシミュレーション時刻で補間する。
+    if (Number.isFinite(msg.time) && msg.time > 0) {
+      server.clockOffsetMs = msg.time * 1000 - tNow;
+    }
     for (const [id, c] of Object.entries(msg.chunks || {})) {
       const rec = server.chunks[id] || (server.chunks[id] = {});
-      rec.moving = (c.moving || []).map((o) => ({ mesh: o.mesh, flat: instToFlat(o) }));
+      if (!rec.interp) rec.interp = new Map();
+      const seen = new Set();
+      const sampleT = Number.isFinite(c.time) ? c.time * 1000 : tNow;
+      rec.moving = (c.moving || []).map((o) => {
+        const key = o.id != null ? String(o.id) : `${o.mesh}:${o.pos[0].toFixed(2)}:${o.pos[2].toFixed(2)}`;
+        seen.add(key);
+        let st = rec.interp.get(key);
+        if (!st) {
+          st = { samples: [] };
+          rec.interp.set(key, st);
+        }
+        // 15Hz のスナップショット履歴（最新 5 点）を保持。
+        // 同じサーバ時刻の重複サンプルは位置だけ更新する。
+        const last = st.samples[st.samples.length - 1];
+        if (last && Math.abs(last.t - sampleT) < 0.5) {
+          last.x = o.pos[0];
+          last.y = o.pos[1];
+          last.z = o.pos[2];
+        } else if (!last || sampleT > last.t) {
+          st.samples.push({ t: sampleT, x: o.pos[0], y: o.pos[1], z: o.pos[2] });
+          if (st.samples.length > 5) st.samples.shift();
+        }
+        return { id: key, mesh: o.mesh, flat: instToFlat(o) };
+      });
+      for (const key of [...rec.interp.keys()]) {
+        if (!seen.has(key)) rec.interp.delete(key);
+      }
       rec.round = c.round;
       rec.tier = c.tier;
+      rec.time = c.time;
       rec.recv = c.recv;
       rec.count = c.count;
     }
   }
+}
+
+// 15Hz の移動エンティティを描画時刻（サーバ時計 ms）で補間（足りなければ短時間外挿）。
+// 直近 2 サンプル間を線形補間し、サンプルが途切れた時は最大 250ms まで
+// 速度を延長する（far チャンクは更新が 10 ラウンドごとなので長め）。
+// INTERP_DELAY は 1 tick 強ぶん遅らせて次サンプル到着を待つ。
+const INTERP_DELAY = 120;
+function interpMoving(st, renderMs) {
+  const s = st && st.samples;
+  if (!s || s.length === 0) return null;
+  const a = s[0];
+  if (s.length === 1 || renderMs <= a.t) return [a.x, a.y, a.z];
+  const b = s[s.length - 1];
+  if (renderMs >= b.t) {
+    const p = s[s.length - 2];
+    const span = b.t - p.t;
+    const extra = Math.min(renderMs - b.t, 250);
+    const k = span > 0.5 ? extra / span : 0;
+    return [b.x + (b.x - p.x) * k, b.y + (b.y - p.y) * k, b.z + (b.z - p.z) * k];
+  }
+  for (let i = s.length - 2; i >= 0; i--) {
+    const p = s[i];
+    const q = s[i + 1];
+    if (renderMs >= p.t && renderMs <= q.t) {
+      const k = q.t > p.t ? (renderMs - p.t) / (q.t - p.t) : 0;
+      return [p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k, p.z + (q.z - p.z) * k];
+    }
+  }
+  return [b.x, b.y, b.z];
 }
 
 function connectServer() {
@@ -875,10 +939,27 @@ function renderFrame(time, dt) {
     }
     for (let i = 0; i < flat.length; i++) dst.push(flat[i]);
   };
+  renderedMoving = [];
   if (serverLive) {
+    const nowMs = performance.now();
+    const renderMs = nowMs + (server.clockOffsetMs || 0) - INTERP_DELAY;
     for (const rec of Object.values(server.chunks)) {
       for (const s of rec.statics || []) pushOne(s.mesh, s.flat);
-      for (const m of rec.moving || []) pushOne(m.mesh, m.flat);
+      for (const m of rec.moving || []) {
+        // 15Hz の tick をそのまま描くとカクつくので、受信履歴から補間した位置で描く
+        let flat = m.flat;
+        if (rec.interp && m.id != null) {
+          const p = interpMoving(rec.interp.get(m.id), renderMs);
+          if (p) {
+            flat = m.flat.slice();
+            flat[0] = p[0];
+            flat[1] = p[1];
+            flat[2] = p[2];
+          }
+        }
+        if (m.id != null) renderedMoving.push({ id: m.id, pos: [flat[0], flat[1], flat[2]] });
+        pushOne(m.mesh, flat);
+      }
     }
   } else {
     for (const ch of world.chunks) {
@@ -1229,6 +1310,9 @@ async function main() {
       tour,
       keys,
       server,
+      interpMoving,
+      INTERP_DELAY,
+      get renderedMoving() { return renderedMoving; },
       connectServer,
       startTour,
       stopTour,
