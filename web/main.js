@@ -1049,7 +1049,7 @@ function buildHudHtml(pose, time) {
     : '<div class="row muted">描画 = 受信した最新スナップショット（ブラウザ内で near/mid/far 間引きを再現）</div>';
   html += '<div class="row muted">地形=高さフィールド/滑らかな法線/頂点色、空=グラデーションドーム、霧、暖色の太陽光</div>';
   html += '<div class="row muted">モデル=切妻屋根の家・石塔・遺跡・広葉樹/松・岩・水晶・詳細な人物</div>';
-  html += `<div class="row">GPU: ${gpuName}</div>`;
+  html += `<div class="row">GPU: ${gpuName} / build fp2</div>`;
   return html;
 }
 
