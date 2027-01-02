@@ -777,17 +777,17 @@ function createSim() {
           m.z += m.vz * s.dt;
           if (m.x < minx) {
             m.x = minx;
-            if (m.vx < 0) m.vx = -m.vx * 0.95;
+            if (m.vx < 0) m.vx = -m.vx;
           } else if (m.x > maxx) {
             m.x = maxx;
-            if (m.vx > 0) m.vx = -m.vx * 0.95;
+            if (m.vx > 0) m.vx = -m.vx;
           }
           if (m.z < minz) {
             m.z = minz;
-            if (m.vz < 0) m.vz = -m.vz * 0.95;
+            if (m.vz < 0) m.vz = -m.vz;
           } else if (m.z > maxz) {
             m.z = maxz;
-            if (m.vz > 0) m.vz = -m.vz * 0.95;
+            if (m.vz > 0) m.vz = -m.vz;
           }
         }
       }

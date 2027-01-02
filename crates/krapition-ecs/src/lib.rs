@@ -504,7 +504,9 @@ impl World {
     ) -> usize {
         let mut hit = 0usize;
         for s in 0..self.pos.len() {
-            if !self.alive[s] {
+            // 静的物体（逆質量 0）は動かさない。大きなコライダー半径を持つ
+            // 建物などを床・天井のクランプで動かしてしまわないため。
+            if !self.alive[s] || self.inv_mass[s] == 0.0 {
                 continue;
             }
             let r = self.radius[s] as f64;

@@ -23,7 +23,7 @@ use krapition_cluster::delivery::{distance_to_bounds, send_due, tier_for_distanc
 use krapition_cluster::node_id::NodeId;
 use krapition_cluster::Node;
 use krapition_ecs::{EntityId, RigidBody, Transform, Velocity, World};
-use krapition_physics::Chunk;
+use krapition_physics::{Chunk, detect_collisions, resolve_contacts};
 use krapition_protocol::{ClientSnapshotPayload, Message, ViewpointPayload};
 use krapition_region::Bounds;
 use krapition_renderer::gpu::{EguiFrame, Renderer};
@@ -2243,6 +2243,33 @@ fn static_chars(chunk: u64) -> Vec<(f32, f32, u8)> {
     }
 }
 
+/// 種別ごとの球コライダー半径。地面に立つエンティティ同士の衝突に使う。
+/// 描画は地形高さから位置を決めるので、物理の Y は共通の地面高さ（0.5）に
+/// 固定して XZ 平面上の円として衝突させる（地形の起伏で当たり判定が
+/// 抜けるのを防ぐ）。
+fn collision_radius(kind: u8) -> f32 {
+    match kind {
+        K_HOUSE => 4.0,
+        K_TOWER => 3.0,
+        K_SPIRE => 2.5,
+        K_RUIN_WALL => 1.8,
+        K_RUIN_COLUMN => 0.7,
+        K_WELL => 1.4,
+        K_STALL => 1.6,
+        K_DOCK => 2.0,
+        K_TREE_BROAD => 1.0,
+        K_TREE_PINE => 0.9,
+        K_ROCK => 0.8,
+        K_CRYSTAL => 0.9,
+        K_LANTERN => 0.3,
+        K_BUSH => 0.6,
+        K_GRASS => 0.0, // 草むらは当たり判定なし（半径 0 は衝突対象外）
+        K_FENCE => 1.5,
+        K_CHAR => 0.5,
+        _ => 0.5,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_entity(
     w: &mut World,
@@ -2255,7 +2282,8 @@ fn spawn_entity(
     inv_mass: f32,
     yaw_q: u8,
 ) {
-    let y = world_h(x as f32, z as f32) as f64;
+    // 物理 Y は共通の地面高さに固定（描画側は world_h(x,z) を使う）。
+    let y = 0.5;
     let id = EntityId(make_id(chunk, seq, kind, yaw_q));
     let _ = w.spawn(
         id,
@@ -2272,8 +2300,27 @@ fn spawn_entity(
             friction: 0.0,
             restitution: 0.9,
         },
-        0.5,
+        collision_radius(kind),
     );
+}
+
+/// チャンクの物理更新: オブジェクト同士の衝突（球 vs 球）→ 反発・押し出し →
+/// チャンク内の箱への閉じ込め。ブリッジとビューアで同じ処理を使う。
+/// 多体が絡むときの残留めり込みを減らすため接触解決を最大 3 回反復する。
+/// 戻り値は解いた接触の延べ数。
+fn collide_chunk(w: &mut World, ib: Bounds) -> usize {
+    let mut total = 0usize;
+    for _ in 0..3 {
+        let contacts = detect_collisions(w, 2.0);
+        if contacts.is_empty() {
+            break;
+        }
+        total += contacts.len();
+        resolve_contacts(w, &contacts);
+    }
+    // 反発 1.0（減衰なし）: 常時稼働でも歩く人物が止まらない
+    w.confine_box(ib.min, ib.max, 1.0, 0.0);
+    total
 }
 
 fn build_chunk_world(chunk: u64) -> World {
@@ -2498,10 +2545,7 @@ pub fn spawn_mmo_real_thread(
                     let ib = inner_bounds(c);
                     let _ = node
                         .with_world_mut(c, move |w| {
-                            // 壁反射の反発は 1.0（減衰なし）。0.95 だと反射のたびに
-                            // 速度が 5% 落ち、長時間動かすと歩く人物が止まって見える
-                            // （ブリッジは数日〜常時稼働するため）。
-                            w.confine_box(ib.min, ib.max, 1.0, 0.0);
+                            collide_chunk(w, ib);
                         })
                         .await;
                 }
@@ -3703,8 +3747,7 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
                 let ib = inner_bounds(c);
                 let _ = node
                     .with_world_mut(c, move |w| {
-                        // 反発 1.0（減衰なし）: 常時稼働でも歩く人物が止まらない
-                        w.confine_box(ib.min, ib.max, 1.0, 0.0);
+                        collide_chunk(w, ib);
                     })
                     .await;
             }
@@ -3719,5 +3762,82 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
     loop {
         let (stream, _peer) = listener.accept().await?;
         tokio::spawn(bridge_conn(stream, a.clone(), b.clone(), clients.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MMO シーンの物理ステップで、動く人物が静的な物体や他の人物と
+    /// 衝突して押し戻され、静的物体は動かないことを確認する。
+    #[test]
+    fn chunk_physics_resolves_object_collisions() {
+        for chunk in CHUNKS {
+            let mut w = build_chunk_world(chunk);
+            let ib = inner_bounds(chunk);
+            let init_pos = w.col_pos().to_vec();
+            let init_inv = w.col_inv_mass().to_vec();
+            let mut moving_contacts = 0usize;
+            let mut max_pen = 0.0f64;
+            let mut worst_desc = String::new();
+            for _ in 0..600 {
+                w.integrate(DT, [0.0; 3]);
+                let contacts = detect_collisions(&w, 2.0);
+                for c in &contacts {
+                    if init_inv[c.a] > 0.0 || init_inv[c.b] > 0.0 {
+                        moving_contacts += 1;
+                    }
+                }
+                collide_chunk(&mut w, ib);
+                let pos = w.col_pos();
+                let rad = w.col_radius();
+                let alive = w.col_alive();
+                for i in 0..w.slot_count() {
+                    if !alive[i] || rad[i] <= 0.0 {
+                        continue;
+                    }
+                    for j in (i + 1)..w.slot_count() {
+                        if !alive[j] || rad[j] <= 0.0 {
+                            continue;
+                        }
+                        if init_inv[i] == 0.0 && init_inv[j] == 0.0 {
+                            continue; // 静的同士は初期配置次第で重なる
+                        }
+                        let d = ((pos[i][0] - pos[j][0]).powi(2)
+                            + (pos[i][2] - pos[j][2]).powi(2))
+                            .sqrt();
+                        let pen = (rad[i] + rad[j]) as f64 - d;
+                        if pen > max_pen {
+                            max_pen = pen;
+                            worst_desc = format!(
+                                "kinds {} {} radii {:.2} {:.2} inv {:.1} {:.1} pos ({:.3},{:.3}) ({:.3},{:.3})",
+                                id_kind(w.col_ids()[i].0), id_kind(w.col_ids()[j].0),
+                                rad[i], rad[j], init_inv[i], init_inv[j],
+                                pos[i][0], pos[i][2], pos[j][0], pos[j][2]
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                moving_contacts > 0,
+                "chunk {chunk}: 動く物体の衝突が発生しなかった"
+            );
+            assert!(
+                max_pen < 0.35,
+                "chunk {chunk}: めり込みが大きすぎる ({max_pen:.3}) worst={worst_desc}"
+            );
+            let pos = w.col_pos();
+            for i in 0..w.slot_count() {
+                if init_inv[i] == 0.0 {
+                    let moved = ((pos[i][0] - init_pos[i][0]).powi(2)
+                        + (pos[i][1] - init_pos[i][1]).powi(2)
+                        + (pos[i][2] - init_pos[i][2]).powi(2))
+                        .sqrt();
+                    assert!(moved < 1e-9, "chunk {chunk}: 静的物体 {i} が動いた ({moved})");
+                }
+            }
+        }
     }
 }

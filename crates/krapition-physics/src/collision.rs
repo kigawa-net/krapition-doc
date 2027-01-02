@@ -23,6 +23,10 @@ pub fn detect_collisions(world: &World, cell_size: f64) -> Vec<Contact> {
     let pos = world.col_pos();
     let rad = world.col_radius();
     for (a, b) in krapition_collision::broadphase_pairs(world, cell_size) {
+        // 半径 0 以下のエンティティは衝突しない（草むらなど装飾用）
+        if rad[a] <= 0.0 || rad[b] <= 0.0 {
+            continue;
+        }
         let dx = pos[b][0] - pos[a][0];
         let dy = pos[b][1] - pos[a][1];
         let dz = pos[b][2] - pos[a][2];
@@ -112,6 +116,24 @@ mod tests {
         let v = w.col_vel();
         assert!((v[0][0] - -1.0).abs() < 1e-5);
         assert!((v[1][0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn zero_radius_entity_is_ignored() {
+        let mut w = World::new();
+        let tf = |x: f64| Transform {
+            position: [x, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let vel = |vx: f32| Velocity {
+            linear: [vx, 0.0, 0.0],
+            angular: [0.0; 3],
+        };
+        // 装飾（radius 0）は衝突対象外
+        w.spawn(EntityId(1), tf(-1.0), vel(0.0), body(0.0, 0.0), 0.0).unwrap();
+        w.spawn(EntityId(2), tf(1.0), vel(-1.0), body(1.0, 0.0), 1.1).unwrap();
+        let contacts = detect_collisions(&w, 4.0);
+        assert!(contacts.is_empty());
     }
 
     #[test]
