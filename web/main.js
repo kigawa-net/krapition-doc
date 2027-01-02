@@ -240,9 +240,14 @@ let gpuName = 'WebGL2';
 let hudTimer = 0;
 let lastNow = 0;
 let renderedMoving = []; // デバッグ・検証用: 直近フレームで描画した移動エンティティの位置
-let npcColliders = []; // プレイヤーとの当たり判定用（直近フレームの NPC 位置）
+let npcColliders = []; // プレイヤーとの当たり判定用（直近フレームの NPC 形状）
+let otherPlayers = []; // 他の接続プレイヤーの当たり判定形状
 let worldColliders = []; // 全チャンクの静的コライダー（world.json から）
 let worldCollidersByChunk = new Map();
+let charMeshBase = 30;
+let CHAR_SHAPE = { hx: 0.955, hz: 0.375 };
+let gameMaterials = {};
+const DEFAULT_MATERIAL = { hardness: 0.5, softness: 0.2, flexibility: 0.2, friction: 0.5 };
 
 const cam = {
   target: [90, 7, 30],
@@ -278,6 +283,9 @@ const server = {
   lastVpSent: 0,
   reconnectAt: 0,
   clockOffsetMs: 0, // サーバ時刻(ms) - performance.now()
+  playerId: null, // 自分のクライアント ID（hello で払い出し）
+  players: [], // 他の接続プレイヤー（最新）
+  playerInterp: new Map(), // id -> 補間サンプル
 };
 
 function serverWsUrl() {
@@ -301,6 +309,7 @@ function instToFlat(o) {
 function handleServerMsg(msg) {
   if (msg.type === 'hello') {
     server.clients = msg.clients || 1;
+    if (msg.id != null) server.playerId = String(msg.id);
     return;
   }
   if (msg.type === 'full') {
@@ -356,6 +365,32 @@ function handleServerMsg(msg) {
       rec.recv = c.recv;
       rec.count = c.count;
     }
+    // 他のプレイヤーの位置（サーバ時刻で補間するため履歴を保持）
+    const players = msg.players || [];
+    server.players = players.map((p) => ({ id: String(p.id), x: p.x, z: p.z, yaw: p.yaw || 0 }));
+    if (!server.playerInterp) server.playerInterp = new Map();
+    const seenP = new Set();
+    const pSampleT = Number.isFinite(msg.time) && msg.time > 0 ? msg.time * 1000 : tNow;
+    for (const p of server.players) {
+      seenP.add(p.id);
+      let st = server.playerInterp.get(p.id);
+      if (!st) {
+        st = { samples: [] };
+        server.playerInterp.set(p.id, st);
+      }
+      const last = st.samples[st.samples.length - 1];
+      if (last && Math.abs(last.t - pSampleT) < 0.5) {
+        last.x = p.x;
+        last.z = p.z;
+        last.yaw = p.yaw;
+      } else if (!last || pSampleT > last.t) {
+        st.samples.push({ t: pSampleT, x: p.x, z: p.z, yaw: p.yaw });
+        if (st.samples.length > 5) st.samples.shift();
+      }
+    }
+    for (const k of [...server.playerInterp.keys()]) {
+      if (!seenP.has(k)) server.playerInterp.delete(k);
+    }
   }
 }
 
@@ -386,6 +421,37 @@ function interpMoving(st, renderMs) {
     }
   }
   return [b.x, b.y, b.z];
+}
+
+// プレイヤーの補間（位置 + 向き）。yaw は最短角で補間する。
+function lerpAngle(a, b, k) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * k;
+}
+function interpPlayer(st, renderMs) {
+  const s = st && st.samples;
+  if (!s || s.length === 0) return null;
+  const a = s[0];
+  if (s.length === 1 || renderMs <= a.t) return [a.x, a.z, a.yaw];
+  const b = s[s.length - 1];
+  if (renderMs >= b.t) {
+    const p = s[s.length - 2];
+    const span = b.t - p.t;
+    const extra = Math.min(renderMs - b.t, 250);
+    const k = span > 0.5 ? extra / span : 0;
+    return [b.x + (b.x - p.x) * k, b.z + (b.z - p.z) * k, lerpAngle(p.yaw, b.yaw, 1 + k)];
+  }
+  for (let i = s.length - 2; i >= 0; i--) {
+    const p = s[i];
+    const q = s[i + 1];
+    if (renderMs >= p.t && renderMs <= q.t) {
+      const k = q.t > p.t ? (renderMs - p.t) / (q.t - p.t) : 0;
+      return [p.x + (q.x - p.x) * k, p.z + (q.z - p.z) * k, lerpAngle(p.yaw, q.yaw, k)];
+    }
+  }
+  return [b.x, b.z, b.yaw];
 }
 
 function connectServer() {
@@ -431,6 +497,7 @@ function sendServerViewpoint(now) {
     server.ws.send(JSON.stringify({
       type: 'vp',
       pos: userPosition(),
+      yaw: userYaw(),
     }));
   } catch (_) {
     // 切断中は無視（onclose でフォールバック）
@@ -444,6 +511,13 @@ function userPosition() {
   }
   const p = currentPose();
   return [p.target[0], p.target[1] ?? 0, p.target[2]];
+}
+
+// キャラクターメッシュの向き（ローカル +z が前）。1人称の視線は -z なので +π。
+function userYaw() {
+  if (!tour.active && viewMode === 'fp') return fp.yaw + Math.PI;
+  const p = currentPose();
+  return (p.yaw || 0) + Math.PI;
 }
 
 // ===== ツアーカメラ =====
@@ -696,38 +770,69 @@ function flattenInstances(arr, meshCount) {
 
 // ===== クライアント配信のローカルシミュレーション =====
 
-// 静的コライダー（world.json の collidersByChunk）。Rust の collide_chunk と
-// 同じ OBB / 円で、描画メッシュの外形に一致する。
+// ===== マテリアル（硬さ・柔らかさ・柔軟性・摩擦） =====
+function matOf(name) {
+  return gameMaterials[name] || DEFAULT_MATERIAL;
+}
+function combineMat(a, b) {
+  return {
+    hardness: (a.hardness + b.hardness) * 0.5,
+    softness: (a.softness + b.softness) * 0.5,
+    flexibility: (a.flexibility + b.flexibility) * 0.5,
+    friction: (a.friction + b.friction) * 0.5,
+  };
+}
+function restitutionOf(m) {
+  return clamp(m.hardness * (1 - 0.85 * m.softness), 0, 1);
+}
+function correctionOf(m) {
+  return clamp(0.55 + 0.45 * m.hardness * (1 - 0.5 * m.softness), 0.55, 1);
+}
+function frictionOf(m) {
+  return clamp(m.friction * (1 - 0.6 * m.flexibility), 0, 0.95);
+}
+
+// 形状（XZ 平面の OBB / 円）。t='b' は hx,hz,yaw（cos/sin 付き）、t='c' は r。
+function makeBoxShape(hx, hz, yaw) {
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  return { t: 'b', hx, hz, yaw, cos, sin };
+}
+function makeCircleShape(r) {
+  return { t: 'c', r };
+}
+
+// 静的コライダー（world.json の collidersByChunk）。Rust の collide_chunk と同じ
+// 形状・マテリアルで、描画メッシュの外形に一致する。
 function initWorldColliders() {
   worldColliders = [];
   worldCollidersByChunk = new Map();
+  gameMaterials = world.materials || {};
+  CHAR_SHAPE = world.charShape || { hx: 0.955, hz: 0.375 };
+  charMeshBase = world.meshNames.indexOf('char_0');
   for (const ch of world.chunks) {
     const raw = (world.collidersByChunk && world.collidersByChunk[String(ch.id)]) || [];
     const list = raw.map((c) => {
       const yaw = c.yaw || 0;
-      return {
-        t: c.t,
-        x: c.x,
-        z: c.z,
-        yaw,
-        hx: c.hx || 0,
-        hz: c.hz || 0,
-        r: c.r || 0,
-        cos: Math.cos(yaw),
-        sin: Math.sin(yaw),
-      };
+      let shape;
+      if (c.t === 'c') {
+        shape = makeCircleShape(c.r || 0);
+      } else {
+        shape = makeBoxShape(c.hx || 0, c.hz || 0, yaw);
+      }
+      return { ...shape, x: c.x, z: c.z, matName: c.mat || 'stone', mat: matOf(c.mat || 'stone') };
     });
     worldCollidersByChunk.set(ch.id, list);
     for (const c of list) worldColliders.push(c);
   }
 }
 
-// 円 (px,pz,pr) とコライダーの接触。戻り値 [nx,nz,pen]（コライダー→円の法線）。
-function colliderContact(c, px, pz, pr) {
-  if (c.t === 'c') {
-    const dx = px - c.x;
-    const dz = pz - c.z;
-    const rr = c.r + pr;
+// 形状 A（中心 ax,az）と形状 B（中心 bx,bz）の接触。戻り値 [nx,nz,pen]（A→B）。
+function shapeContact(a, ax, az, b, bx, bz) {
+  if (a.t === 'c' && b.t === 'c') {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const rr = a.r + b.r;
     const d2 = dx * dx + dz * dz;
     if (d2 >= rr * rr) return null;
     if (d2 > 1e-12) {
@@ -736,17 +841,53 @@ function colliderContact(c, px, pz, pr) {
     }
     return [1, 0, rr];
   }
-  // OBB
-  const dx = px - c.x;
-  const dz = pz - c.z;
-  const lx = dx * c.cos - dz * c.sin;
-  const lz = dx * c.sin + dz * c.cos;
-  const clx = clamp(lx, -c.hx, c.hx);
-  const clz = clamp(lz, -c.hz, c.hz);
+  if (a.t === 'b' && b.t === 'c') {
+    return boxCircleContact(a, ax, az, bx, bz, b.r);
+  }
+  if (a.t === 'c' && b.t === 'b') {
+    const r = boxCircleContact(b, bx, bz, ax, az, a.r);
+    return r ? [-r[0], -r[1], r[2]] : null;
+  }
+  // Box vs Box (SAT)
+  const ua = [a.cos, -a.sin];
+  const va = [a.sin, a.cos];
+  const ub = [b.cos, -b.sin];
+  const vb = [b.sin, b.cos];
+  const dx = bx - ax;
+  const dz = bz - az;
+  let best = Infinity;
+  let bnx = 0;
+  let bnz = 0;
+  for (const axis of [ua, va, ub, vb]) {
+    const ra = a.hx * Math.abs(ua[0] * axis[0] + ua[1] * axis[1])
+      + a.hz * Math.abs(va[0] * axis[0] + va[1] * axis[1]);
+    const rb = b.hx * Math.abs(ub[0] * axis[0] + ub[1] * axis[1])
+      + b.hz * Math.abs(vb[0] * axis[0] + vb[1] * axis[1]);
+    const dist = dx * axis[0] + dz * axis[1];
+    const overlap = ra + rb - Math.abs(dist);
+    if (overlap <= 0) return null;
+    if (overlap < best) {
+      best = overlap;
+      const sign = dist >= 0 ? 1 : -1;
+      bnx = axis[0] * sign;
+      bnz = axis[1] * sign;
+    }
+  }
+  return [bnx, bnz, best];
+}
+
+// 箱（中心 bx,bz / yaw）と円（中心 cx,cz / 半径 cr）。法線は箱→円。
+function boxCircleContact(box, bx, bz, cx, cz, cr) {
+  const dx = cx - bx;
+  const dz = cz - bz;
+  const lx = dx * box.cos - dz * box.sin;
+  const lz = dx * box.sin + dz * box.cos;
+  const clx = clamp(lx, -box.hx, box.hx);
+  const clz = clamp(lz, -box.hz, box.hz);
   const ddx = lx - clx;
   const ddz = lz - clz;
   const d2 = ddx * ddx + ddz * ddz;
-  if (d2 >= pr * pr) return null;
+  if (d2 >= cr * cr) return null;
   let nlx;
   let nlz;
   let pen;
@@ -754,71 +895,108 @@ function colliderContact(c, px, pz, pr) {
     const d = Math.sqrt(d2);
     nlx = ddx / d;
     nlz = ddz / d;
-    pen = pr - d;
+    pen = cr - d;
   } else {
-    const fx = c.hx - Math.abs(lx);
-    const fz = c.hz - Math.abs(lz);
+    const fx = box.hx - Math.abs(lx);
+    const fz = box.hz - Math.abs(lz);
     if (fx < fz) {
       nlx = lx >= 0 ? 1 : -1;
       nlz = 0;
-      pen = pr + fx;
+      pen = cr + fx;
     } else {
       nlx = 0;
       nlz = lz >= 0 ? 1 : -1;
-      pen = pr + fz;
+      pen = cr + fz;
     }
   }
-  return [nlx * c.cos + nlz * c.sin, -nlx * c.sin + nlz * c.cos, pen];
+  return [nlx * box.cos + nlz * box.sin, -nlx * box.sin + nlz * box.cos, pen];
 }
 
-// ローカル再現: 人物 vs 静的物体（OBB/円）と人物同士の衝突（反発 1.0）
+// 動的ボディ（NPC）の衝突応答（静的物体・プレイヤーに対して）。Rust と同じ式。
+function respondDynamicVsStatic(m, nx, nz, pen, mat) {
+  const corr = correctionOf(mat);
+  m.x -= nx * pen * corr;
+  m.z -= nz * pen * corr;
+  const vn = m.vx * nx + m.vz * nz;
+  if (vn > 0) {
+    const e = restitutionOf(mat);
+    const jn = (1 + e) * vn;
+    m.vx -= jn * nx;
+    m.vz -= jn * nz;
+    const remN = m.vx * nx + m.vz * nz;
+    const tx = m.vx - remN * nx;
+    const tz = m.vz - remN * nz;
+    const f = frictionOf(mat);
+    m.vx -= tx * f;
+    m.vz -= tz * f;
+  }
+}
+
+// 動的ボディ同士（NPC vs NPC）。法線は A→B、等質量 (ima=imb=1)。
+function respondDynamicVsDynamic(a, b, nx, nz, pen, mat) {
+  const total = 2;
+  const corr = correctionOf(mat);
+  const c = pen * corr * 0.5;
+  a.x -= nx * c;
+  a.z -= nz * c;
+  b.x += nx * c;
+  b.z += nz * c;
+  const vn = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz;
+  if (vn > 0) {
+    const e = restitutionOf(mat);
+    const j = (1 + e) * vn / total;
+    a.vx -= nx * j;
+    a.vz -= nz * j;
+    b.vx += nx * j;
+    b.vz += nz * j;
+    const rvx = a.vx - b.vx;
+    const rvz = a.vz - b.vz;
+    const rn = rvx * nx + rvz * nz;
+    const tx = rvx - rn * nx;
+    const tz = rvz - rn * nz;
+    const f = frictionOf(mat) * 0.5;
+    a.vx -= tx * f;
+    a.vz -= tz * f;
+    b.vx += tx * f;
+    b.vz += tz * f;
+  }
+}
+
+// ローカル再現: 人物 vs 静的物体（OBB/円）と人物同士の衝突（マテリアル対応）
 function collideLocalChunk(list, statics, ch) {
-  const r = 0.5;
-  const minx = ch.innerMin[0] + r;
-  const maxx = ch.innerMax[0] - r;
-  const minz = ch.innerMin[2] + r;
-  const maxz = ch.innerMax[2] - r;
-  for (let iter = 0; iter < 2; iter++) {
-    // 人物 vs 静的物体（押し出し＋反射、静的物体は動かない）
+  const minx = ch.innerMin[0] + 0.5;
+  const maxx = ch.innerMax[0] - 0.5;
+  const minz = ch.innerMin[2] + 0.5;
+  const maxz = ch.innerMax[2] - 0.5;
+  const charMat = matOf('char');
+  for (let iter = 0; iter < 3; iter++) {
+    // 人物 vs 静的物体
     for (const m of list) {
+      const sc = m.scale ? m.scale[0] : 1;
+      const sp = Math.hypot(m.vx, m.vz);
+      const yaw = sp > 1e-4 ? Math.atan2(m.vx, m.vz) : 0;
+      const shape = makeBoxShape(CHAR_SHAPE.hx * sc, CHAR_SHAPE.hz * sc, yaw);
       for (const c of statics) {
-        const hit = colliderContact(c, m.x, m.z, r);
+        const hit = shapeContact(shape, m.x, m.z, c, c.x, c.z);
         if (!hit) continue;
-        const [nx, nz, pen] = hit;
-        m.x += nx * pen;
-        m.z += nz * pen;
-        const vn = m.vx * nx + m.vz * nz;
-        if (vn < 0) {
-          m.vx -= 2 * vn * nx;
-          m.vz -= 2 * vn * nz;
-        }
+        const mat = combineMat(charMat, c.mat);
+        respondDynamicVsStatic(m, hit[0], hit[1], hit[2], mat);
       }
     }
-    // 人物同士（等質量・反発 1.0）
+    // 人物同士
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j];
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const rr = r + r;
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= rr * rr) continue;
-        const d = Math.sqrt(d2);
-        const nx = d > 1e-6 ? dx / d : 1;
-        const nz = d > 1e-6 ? dz / d : 0;
-        const pen = (rr - d) * 0.5;
-        a.x -= nx * pen;
-        a.z -= nz * pen;
-        b.x += nx * pen;
-        b.z += nz * pen;
-        const vn = (a.vx - b.vx) * nx + (a.vz - b.vz) * nz;
-        if (vn > 0) {
-          a.vx -= vn * nx;
-          a.vz -= vn * nz;
-          b.vx += vn * nx;
-          b.vz += vn * nz;
-        }
+        const sa = a.scale ? a.scale[0] : 1;
+        const sb = b.scale ? b.scale[0] : 1;
+        const yawA = Math.hypot(a.vx, a.vz) > 1e-4 ? Math.atan2(a.vx, a.vz) : 0;
+        const yawB = Math.hypot(b.vx, b.vz) > 1e-4 ? Math.atan2(b.vx, b.vz) : 0;
+        const shapeA = makeBoxShape(CHAR_SHAPE.hx * sa, CHAR_SHAPE.hz * sa, yawA);
+        const shapeB = makeBoxShape(CHAR_SHAPE.hx * sb, CHAR_SHAPE.hz * sb, yawB);
+        const hit = shapeContact(shapeA, a.x, a.z, shapeB, b.x, b.z);
+        if (!hit) continue;
+        respondDynamicVsDynamic(a, b, hit[0], hit[1], hit[2], combineMat(charMat, charMat));
       }
     }
   }
@@ -854,10 +1032,9 @@ function collideLocalChunk(list, statics, ch) {
   }
 }
 
-// プレイヤー（1人称）の移動先を静的物体 + NPC と衝突しない位置に補正する。
-// 壁に沿って滑れるよう、押し出しのみ行う（速度反射はしない）。
-const PLAYER_RADIUS = 0.4;
-function resolvePlayerMove(fromX, fromZ, dx, dz) {
+// プレイヤー（1人称）の移動先を、静的物体・NPC・他プレイヤーと衝突しない
+// 位置に補正する。壁に沿って滑れるよう押し出しのみ行う。
+function resolvePlayerMove(fromX, fromZ, dx, dz, yaw = 0) {
   const total = Math.hypot(dx, dz);
   if (total <= 1e-9) return [fromX, fromZ];
   const steps = Math.max(1, Math.ceil(total / 0.12));
@@ -865,31 +1042,39 @@ function resolvePlayerMove(fromX, fromZ, dx, dz) {
   let z = fromZ;
   const sx = dx / steps;
   const sz = dz / steps;
+  const playerMat = matOf('player');
   for (let st = 0; st < steps; st++) {
     x += sx;
     z += sz;
-    for (let pass = 0; pass < 3; pass++) {
+    const playerShape = makeBoxShape(CHAR_SHAPE.hx, CHAR_SHAPE.hz, yaw);
+    for (let pass = 0; pass < 4; pass++) {
       let hit = false;
       for (const c of worldColliders) {
-        const r = colliderContact(c, x, z, PLAYER_RADIUS);
+        const r = shapeContact(playerShape, x, z, c, c.x, c.z);
         if (r) {
-          x += r[0] * r[2];
-          z += r[1] * r[2];
+          const corr = correctionOf(combineMat(playerMat, c.mat));
+          x -= r[0] * r[2] * corr;
+          z -= r[1] * r[2] * corr;
           hit = true;
         }
       }
       for (const n of npcColliders) {
-        const ddx = x - n.x;
-        const ddz = z - n.z;
-        const rr = PLAYER_RADIUS + n.r;
-        const d2 = ddx * ddx + ddz * ddz;
-        if (d2 < rr * rr) {
-          const d = Math.sqrt(d2);
-          const nx = d > 1e-6 ? ddx / d : 1;
-          const nz = d > 1e-6 ? ddz / d : 0;
-          const pen = rr - d;
-          x += nx * pen;
-          z += nz * pen;
+        const r = shapeContact(playerShape, x, z, n.shape, n.x, n.z);
+        if (r) {
+          const mat = combineMat(playerMat, matOf('char'));
+          const corr = correctionOf(mat);
+          x -= r[0] * r[2] * corr;
+          z -= r[1] * r[2] * corr;
+          hit = true;
+        }
+      }
+      for (const n of otherPlayers) {
+        const r = shapeContact(playerShape, x, z, n.shape, n.x, n.z);
+        if (r) {
+          const mat = combineMat(playerMat, matOf('player'));
+          const corr = correctionOf(mat);
+          x -= r[0] * r[2] * corr;
+          z -= r[1] * r[2] * corr;
           hit = true;
         }
       }
@@ -1029,7 +1214,7 @@ function updateFreeCamera(dt) {
     }
     const l = Math.hypot(dx, dz);
     if (l > 0) {
-      const [nx, nz] = resolvePlayerMove(fp.x, fp.z, (dx / l) * speed, (dz / l) * speed);
+      const [nx, nz] = resolvePlayerMove(fp.x, fp.z, (dx / l) * speed, (dz / l) * speed, fp.yaw);
       fp.x = clamp(nx, -10, 200);
       fp.z = clamp(nz, -20, 75);
     }
@@ -1133,6 +1318,7 @@ function renderFrame(time, dt) {
   };
   renderedMoving = [];
   npcColliders = [];
+  otherPlayers = [];
   if (serverLive) {
     const nowMs = performance.now();
     const renderMs = nowMs + (server.clockOffsetMs || 0) - INTERP_DELAY;
@@ -1151,8 +1337,42 @@ function renderFrame(time, dt) {
           }
         }
         if (m.id != null) renderedMoving.push({ id: m.id, pos: [flat[0], flat[1], flat[2]] });
-        npcColliders.push({ x: flat[0], z: flat[2], r: 0.5 });
+        const nScale = flat[3] || 1;
+        const nYaw = 2 * Math.atan2(flat[7], flat[9]);
+        npcColliders.push({
+          x: flat[0],
+          z: flat[2],
+          shape: makeBoxShape(CHAR_SHAPE.hx * nScale, CHAR_SHAPE.hz * nScale, nYaw),
+        });
         pushOne(m.mesh, flat);
+      }
+    }
+    // 他の接続プレイヤーをキャラクターモデルとして描画・当たり判定登録
+    if (server.playerInterp) {
+      for (const [pid, st] of server.playerInterp) {
+        if (pid === server.playerId) continue;
+        const pp = interpPlayer(st, renderMs);
+        if (!pp) continue;
+        const px = pp[0];
+        const pz = pp[1];
+        const pyaw = pp[2];
+        const gy = groundY(px, pz) + 0.02;
+        const qy = Math.sin(pyaw * 0.5);
+        const qw = Math.cos(pyaw * 0.5);
+        const pidNum = Math.abs(Number(pid) || 0);
+        const mi = charMeshBase + (pidNum % 6);
+        let dst = lists[mi];
+        if (!dst) {
+          dst = [];
+          lists[mi] = dst;
+        }
+        dst.push(px, gy, pz, 1, 1, 1, 0, qy, 0, qw, 1, 1, 1, 1);
+        otherPlayers.push({
+          x: px,
+          z: pz,
+          yaw: pyaw,
+          shape: makeBoxShape(CHAR_SHAPE.hx, CHAR_SHAPE.hz, pyaw),
+        });
       }
     }
   } else {
@@ -1164,9 +1384,14 @@ function renderFrame(time, dt) {
         if (src) pushArr(mi, src);
       }
       for (const m of rec.moving) {
-        npcColliders.push({ x: m.x, z: m.z, r: 0.5 });
         const speed = Math.hypot(m.vx, m.vz);
         const yaw = speed > 0.15 ? Math.atan2(m.vx, m.vz) : 0;
+        const sc = m.scale ? m.scale[0] : 1;
+        npcColliders.push({
+          x: m.x,
+          z: m.z,
+          shape: makeBoxShape(CHAR_SHAPE.hx * sc, CHAR_SHAPE.hz * sc, yaw),
+        });
         const bob = speed > 0.15
           ? 0.05 * Math.abs(Math.sin(time * 7.5 + m.x * 0.7 + m.z * 0.5))
           : 0;
@@ -1511,9 +1736,11 @@ async function main() {
       get renderedMoving() { return renderedMoving; },
       get worldColliders() { return worldColliders; },
       get npcColliders() { return npcColliders; },
+      get otherPlayers() { return otherPlayers; },
+      get materials() { return gameMaterials; },
       resolvePlayerMove,
-      colliderContact,
-      PLAYER_RADIUS,
+      shapeContact,
+      makeBoxShape,
       connectServer,
       startTour,
       stopTour,
@@ -1540,6 +1767,9 @@ async function main() {
             moving: r.moving.length,
           })),
           cam: { target: [...cam.target], yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist },
+          playerId: server.playerId,
+          players: server.players.length,
+          otherPlayers: otherPlayers.length,
         };
       },
     };

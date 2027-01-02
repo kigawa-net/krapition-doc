@@ -23,7 +23,7 @@ use krapition_cluster::delivery::{distance_to_bounds, send_due, tier_for_distanc
 use krapition_cluster::node_id::NodeId;
 use krapition_cluster::Node;
 use krapition_ecs::{EntityId, RigidBody, Transform, Velocity, World};
-use krapition_physics::{Chunk, detect_collisions, resolve_contacts};
+use krapition_physics::Chunk;
 use krapition_protocol::{ClientSnapshotPayload, Message, ViewpointPayload};
 use krapition_region::Bounds;
 use krapition_renderer::gpu::{EguiFrame, Renderer};
@@ -2243,25 +2243,142 @@ fn static_chars(chunk: u64) -> Vec<(f32, f32, u8)> {
     }
 }
 
-/// 見た目（描画メッシュ）から作る静的な当たり判定。
-/// 箱は OBB（yaw 回転つき）、丸い物は円。メッシュの XZ バウンディング
-/// ボックスから求めるので、描画されたオブジェクトと当たり判定が一致する。
-/// 木だけは幹の太さに合わせた円（葉の下は歩ける）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CShape {
-    Box,
-    Circle,
+// ===== 物理マテリアル（硬さ・柔らかさ・柔軟性） =====
+//
+// 物体・人物の衝突応答は名前付きマテリアルで決まる。
+// 既定値は下の default_materials_map。環境変数 KRAPITION_MATERIALS に
+// JSON ファイルのパスを渡すと、項目ごとに上書きできる:
+//   { "house": { "hardness": 0.8, "softness": 0.05, "flexibility": 0.1, "friction": 0.9 } }
+#[derive(Clone, Copy, Debug)]
+struct Material {
+    /// 硬さ (0..1): 高いほど弾み、押し戻しが強い
+    hardness: f64,
+    /// 柔らかさ (0..1): 高いほど衝突能量を吸収する
+    softness: f64,
+    /// 柔軟性 (0..1): 高いほど表面を滑り/たわみ、摩擦を減らす
+    flexibility: f64,
+    /// 摩擦 (0..1)
+    friction: f64,
+}
+
+fn default_materials_map() -> HashMap<String, Material> {
+    let mut m = HashMap::new();
+    m.insert("house".to_string(), Material { hardness: 0.55, softness: 0.15, flexibility: 0.15, friction: 0.7 });
+    m.insert("stone".to_string(), Material { hardness: 0.95, softness: 0.02, flexibility: 0.02, friction: 0.6 });
+    m.insert("wood".to_string(), Material { hardness: 0.65, softness: 0.10, flexibility: 0.20, friction: 0.5 });
+    m.insert("tree".to_string(), Material { hardness: 0.55, softness: 0.35, flexibility: 0.60, friction: 0.4 });
+    m.insert("rock".to_string(), Material { hardness: 0.90, softness: 0.02, flexibility: 0.05, friction: 0.7 });
+    m.insert("crystal".to_string(), Material { hardness: 0.85, softness: 0.05, flexibility: 0.10, friction: 0.2 });
+    m.insert("bush".to_string(), Material { hardness: 0.30, softness: 0.70, flexibility: 0.90, friction: 0.8 });
+    m.insert("char".to_string(), Material { hardness: 0.75, softness: 0.15, flexibility: 0.40, friction: 0.3 });
+    m.insert("player".to_string(), Material { hardness: 0.75, softness: 0.10, flexibility: 0.30, friction: 0.2 });
+    m
+}
+
+fn materials() -> &'static HashMap<String, Material> {
+    static M: OnceLock<HashMap<String, Material>> = OnceLock::new();
+    M.get_or_init(|| {
+        let mut map = default_materials_map();
+        if let Ok(path) = std::env::var("KRAPITION_MATERIALS") {
+            if let Ok(txt) = std::fs::read_to_string(&path) {
+                if let Ok(serde_json::Value::Object(obj)) =
+                    serde_json::from_str::<serde_json::Value>(&txt)
+                {
+                    let fallback = Material { hardness: 0.5, softness: 0.2, flexibility: 0.2, friction: 0.5 };
+                    for (name, v) in obj {
+                        let base = map.get(&name).copied().unwrap_or(fallback);
+                        let num = |key: &str, cur: f64| -> f64 {
+                            v.get(key).and_then(|x| x.as_f64()).map(|x| x.clamp(0.0, 1.0)).unwrap_or(cur)
+                        };
+                        map.insert(name, Material {
+                            hardness: num("hardness", base.hardness),
+                            softness: num("softness", base.softness),
+                            flexibility: num("flexibility", base.flexibility),
+                            friction: num("friction", base.friction),
+                        });
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+fn material(name: &str) -> Material {
+    materials().get(name).copied().unwrap_or(Material { hardness: 0.5, softness: 0.2, flexibility: 0.2, friction: 0.5 })
+}
+
+fn material_name(kind: u8) -> Option<&'static str> {
+    match kind {
+        K_HOUSE => Some("house"),
+        K_TOWER | K_SPIRE | K_RUIN_WALL | K_RUIN_COLUMN | K_WELL => Some("stone"),
+        K_STALL | K_DOCK | K_LANTERN | K_FENCE => Some("wood"),
+        K_TREE_BROAD | K_TREE_PINE => Some("tree"),
+        K_ROCK => Some("rock"),
+        K_CRYSTAL => Some("crystal"),
+        K_BUSH => Some("bush"),
+        K_CHAR => Some("char"),
+        _ => None,
+    }
+}
+
+fn combine_materials(a: Material, b: Material) -> Material {
+    Material {
+        hardness: (a.hardness + b.hardness) * 0.5,
+        softness: (a.softness + b.softness) * 0.5,
+        flexibility: (a.flexibility + b.flexibility) * 0.5,
+        friction: (a.friction + b.friction) * 0.5,
+    }
+}
+fn restitution_of(m: Material) -> f64 {
+    (m.hardness * (1.0 - 0.85 * m.softness)).clamp(0.0, 1.0)
+}
+fn correction_of(m: Material) -> f64 {
+    // 柔らかい物体でもめり込みすぎないよう下限を 0.55 にしつつ、
+    // 硬い物体ほど強く押し戻す（剛性の違いとして効く）
+    (0.55 + 0.45 * m.hardness * (1.0 - 0.5 * m.softness)).clamp(0.55, 1.0)
+}
+fn friction_of(m: Material) -> f64 {
+    (m.friction * (1.0 - 0.6 * m.flexibility)).clamp(0.0, 0.95)
+}
+
+// ===== 見た目一致の形状コライダー（2D: XZ 平面の OBB / 円） =====
+
+/// キャラクターメッシュ（char_0..5）の XZ バウンディング半寸法
+const CHAR_HX: f64 = 0.956_237_55;
+const CHAR_HZ: f64 = 0.377_101_3;
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Box { hx: f64, hz: f64, yaw: f64 },
+    Circle { r: f64 },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Collider {
-    shape: CShape,
+    shape: Shape,
+    x: f64,
+    z: f64,
+    mat_name: &'static str,
+    mat: Material,
+}
+
+/// プレイヤー（ブラウザ）の当たり判定ボディ（ブリッジの NPC 物理用）。
+#[derive(Clone, Copy, Debug)]
+struct PlayerBody {
+    x: f64,
+    z: f64,
+    /// キャラクターメッシュの向き（yaw 回転規約）
+    yaw: f64,
+}
+
+/// ブリッジが保持する接続中クライアントの状態。
+#[derive(Clone, Debug)]
+struct ClientPlayer {
+    id: u64,
     x: f64,
     z: f64,
     yaw: f64,
-    hx: f64,
-    hz: f64,
-    r: f64,
 }
 
 struct MeshBounds {
@@ -2295,26 +2412,21 @@ fn mesh_xz_bounds() -> &'static Vec<MeshBounds> {
     })
 }
 
-/// 1 インスタンス（メッシュ + スケール + yaw + 位置）から当たり判定を作る。
 fn collider_for_instance(mesh: usize, inst: &MeshInstance, kind: u8) -> Option<Collider> {
-    if kind == K_GRASS {
-        return None; // 草むらは当たり判定なし
-    }
+    let mat_name = material_name(kind)?;
+    let mat = material(mat_name);
     let b = &mesh_xz_bounds()[mesh];
     let sx = inst.scale[0] as f64;
     let sz = inst.scale[2] as f64;
     let yaw = 2.0 * (inst.rot[1] as f64).atan2(inst.rot[3] as f64);
-    // 木は幹の円（葉のバウンディングは使わない）
     if matches!(kind, K_TREE_BROAD | K_TREE_PINE) {
         let r = if kind == K_TREE_BROAD { 0.62 * sx } else { 0.40 * sx };
         return Some(Collider {
-            shape: CShape::Circle,
+            shape: Shape::Circle { r },
             x: inst.pos[0] as f64,
             z: inst.pos[2] as f64,
-            yaw: 0.0,
-            hx: 0.0,
-            hz: 0.0,
-            r,
+            mat_name,
+            mat,
         });
     }
     let cx = ((b.minx + b.maxx) * 0.5) as f64 * sx;
@@ -2326,28 +2438,22 @@ fn collider_for_instance(mesh: usize, inst: &MeshInstance, kind: u8) -> Option<C
     let hz = ((b.maxz - b.minz) * 0.5) as f64 * sz;
     if matches!(kind, K_TOWER | K_WELL) {
         return Some(Collider {
-            shape: CShape::Circle,
+            shape: Shape::Circle { r: hx.max(hz) },
             x: wx,
             z: wz,
-            yaw: 0.0,
-            hx: 0.0,
-            hz: 0.0,
-            r: hx.max(hz),
+            mat_name,
+            mat,
         });
     }
     Some(Collider {
-        shape: CShape::Box,
+        shape: Shape::Box { hx, hz, yaw },
         x: wx,
         z: wz,
-        yaw,
-        hx,
-        hz,
-        r: 0.0,
+        mat_name,
+        mat,
     })
 }
 
-/// チャンク内の静的物体（設置物 + 立ち止まっている人物）の当たり判定。
-/// 描画と同じ placements/static_chars から emit_one でインスタンスを作って求める。
 fn chunk_colliders(chunk: u64) -> &'static [Collider] {
     static CACHE: OnceLock<HashMap<u64, Vec<Collider>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| {
@@ -2378,14 +2484,26 @@ fn chunk_colliders(chunk: u64) -> &'static [Collider] {
     map.get(&chunk).map(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// 円（中心 px,pz 半径 pr）と 1 コライダーの接触。
-/// 戻り値は (押し出す法線 nx,nz, めり込み pen)（法線はコライダーから円へ向かう）。
-fn circle_vs_collider(c: &Collider, px: f64, pz: f64, pr: f64) -> Option<(f64, f64, f64)> {
-    match c.shape {
-        CShape::Circle => {
-            let dx = px - c.x;
-            let dz = pz - c.z;
-            let rr = c.r + pr;
+/// キャラクターの見た目スケール（emit_entity の K_CHAR と同じ式）
+fn char_scale(id: u128) -> f64 {
+    let h = entity_hash(id);
+    0.98 + ((h >> 9) % 13) as f64 / 12.0 * 0.10
+}
+
+/// 形状同士の接触。戻り値は (A→B の法線 nx,nz, めり込み pen)。
+fn shape_contact(
+    a: Shape,
+    ax: f64,
+    az: f64,
+    b: Shape,
+    bx: f64,
+    bz: f64,
+) -> Option<(f64, f64, f64)> {
+    match (a, b) {
+        (Shape::Circle { r: ra }, Shape::Circle { r: rb }) => {
+            let dx = bx - ax;
+            let dz = bz - az;
+            let rr = ra + rb;
             let d2 = dx * dx + dz * dz;
             if d2 >= rr * rr {
                 return None;
@@ -2397,80 +2515,163 @@ fn circle_vs_collider(c: &Collider, px: f64, pz: f64, pr: f64) -> Option<(f64, f
                 Some((1.0, 0.0, rr))
             }
         }
-        CShape::Box => {
-            let dx = px - c.x;
-            let dz = pz - c.z;
-            let (s, co) = c.yaw.sin_cos();
-            // 箱のローカル座標へ（yaw 回転の逆）
-            let lx = dx * co - dz * s;
-            let lz = dx * s + dz * co;
-            let clx = lx.clamp(-c.hx, c.hx);
-            let clz = lz.clamp(-c.hz, c.hz);
-            let ddx = lx - clx;
-            let ddz = lz - clz;
-            let d2 = ddx * ddx + ddz * ddz;
-            if d2 >= pr * pr {
-                return None;
-            }
-            let (nlx, nlz, pen) = if d2 > 1e-12 {
-                let d = d2.sqrt();
-                (ddx / d, ddz / d, pr - d)
-            } else {
-                // 円の中心が箱の中: 最も近い面から押し出す
-                let fx = c.hx - lx.abs();
-                let fz = c.hz - lz.abs();
-                if fx < fz {
-                    (if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, pr + fx)
-                } else {
-                    (0.0, if lz >= 0.0 { 1.0 } else { -1.0 }, pr + fz)
+        (Shape::Box { hx, hz, yaw }, Shape::Circle { r }) => {
+            box_circle_contact(hx, hz, yaw, ax, az, bx, bz, r)
+        }
+        (Shape::Circle { r }, Shape::Box { hx, hz, yaw }) => {
+            box_circle_contact(hx, hz, yaw, bx, bz, ax, az, r).map(|(nx, nz, p)| (-nx, -nz, p))
+        }
+        (
+            Shape::Box { hx: ahx, hz: ahz, yaw: ayaw },
+            Shape::Box { hx: bhx, hz: bhz, yaw: byaw },
+        ) => {
+            let (as_, ac) = ayaw.sin_cos();
+            let (bs, bc) = byaw.sin_cos();
+            let ua = (ac, -as_);
+            let va = (as_, ac);
+            let ub = (bc, -bs);
+            let vb = (bs, bc);
+            let dx = bx - ax;
+            let dz = bz - az;
+            let mut best = f64::INFINITY;
+            let mut best_n = (0.0, 0.0);
+            for axis in [ua, va, ub, vb] {
+                let ra = ahx * (ua.0 * axis.0 + ua.1 * axis.1).abs()
+                    + ahz * (va.0 * axis.0 + va.1 * axis.1).abs();
+                let rb = bhx * (ub.0 * axis.0 + ub.1 * axis.1).abs()
+                    + bhz * (vb.0 * axis.0 + vb.1 * axis.1).abs();
+                let dist = dx * axis.0 + dz * axis.1;
+                let overlap = ra + rb - dist.abs();
+                if overlap <= 0.0 {
+                    return None;
                 }
-            };
-            // 法線をワールドへ（yaw 回転）
-            let nx = nlx * co + nlz * s;
-            let nz = -nlx * s + nlz * co;
-            Some((nx, nz, pen))
+                if overlap < best {
+                    best = overlap;
+                    let sign = if dist >= 0.0 { 1.0 } else { -1.0 };
+                    best_n = (axis.0 * sign, axis.1 * sign);
+                }
+            }
+            Some((best_n.0, best_n.1, best))
         }
     }
 }
 
-/// 動く人物（円）と静的コライダー（OBB/円）の衝突を解く（完全弾性）。
-fn collide_dynamic_with_colliders(w: &mut World, colliders: &[Collider]) {
-    const PR: f64 = 0.5;
-    let inv = w.col_inv_mass().to_vec();
-    let n = w.slot_count();
-    for _pass in 0..2 {
-        for s in 0..n {
-            if inv[s] == 0.0 || !w.col_alive()[s] {
-                continue;
-            }
-            let p = w.col_pos()[s];
-            let mut px = p[0];
-            let mut pz = p[2];
-            let v = w.col_vel()[s];
-            let mut vx = v[0] as f64;
-            let mut vz = v[2] as f64;
-            let mut moved = false;
-            for c in colliders {
-                if let Some((nx, nz, pen)) = circle_vs_collider(c, px, pz, PR) {
-                    px += nx * pen;
-                    pz += nz * pen;
-                    let vn = vx * nx + vz * nz;
-                    if vn < 0.0 {
-                        vx -= 2.0 * vn * nx;
-                        vz -= 2.0 * vn * nz;
-                    }
-                    moved = true;
-                }
-            }
-            if moved {
-                let pos = w.col_pos_mut();
-                pos[s][0] = px;
-                pos[s][2] = pz;
-                let vel = w.col_vel_mut();
-                vel[s][0] = vx as f32;
-                vel[s][2] = vz as f32;
-            }
+/// 箱（中心 bx,bz / yaw）と円（中心 cx,cz / 半径 cr）。法線は箱→円。
+fn box_circle_contact(
+    hx: f64,
+    hz: f64,
+    yaw: f64,
+    bx: f64,
+    bz: f64,
+    cx: f64,
+    cz: f64,
+    cr: f64,
+) -> Option<(f64, f64, f64)> {
+    let (s, co) = yaw.sin_cos();
+    let dx = cx - bx;
+    let dz = cz - bz;
+    let lx = dx * co - dz * s;
+    let lz = dx * s + dz * co;
+    let clx = lx.clamp(-hx, hx);
+    let clz = lz.clamp(-hz, hz);
+    let ddx = lx - clx;
+    let ddz = lz - clz;
+    let d2 = ddx * ddx + ddz * ddz;
+    if d2 >= cr * cr {
+        return None;
+    }
+    let (nlx, nlz, pen) = if d2 > 1e-12 {
+        let d = d2.sqrt();
+        (ddx / d, ddz / d, cr - d)
+    } else {
+        let fx = hx - lx.abs();
+        let fz = hz - lz.abs();
+        if fx < fz {
+            (if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, cr + fx)
+        } else {
+            (0.0, if lz >= 0.0 { 1.0 } else { -1.0 }, cr + fz)
         }
+    };
+    Some((nlx * co + nlz * s, -nlx * s + nlz * co, pen))
+}
+
+/// 動的ボディの衝突応答（静的物体・プレイヤーに対して）。速度・位置を更新。
+#[allow(clippy::too_many_arguments)]
+fn respond_dynamic_vs_static(
+    px: &mut f64,
+    pz: &mut f64,
+    vx: &mut f64,
+    vz: &mut f64,
+    nx: f64,
+    nz: f64,
+    pen: f64,
+    m: Material,
+) {
+    let corr = correction_of(m);
+    *px -= nx * pen * corr;
+    *pz -= nz * pen * corr;
+    let vn = *vx * nx + *vz * nz;
+    if vn > 0.0 {
+        let e = restitution_of(m);
+        let jn = (1.0 + e) * vn;
+        *vx -= jn * nx;
+        *vz -= jn * nz;
+        let rem_n = *vx * nx + *vz * nz;
+        let tx = *vx - rem_n * nx;
+        let tz = *vz - rem_n * nz;
+        let f = friction_of(m);
+        *vx -= tx * f;
+        *vz -= tz * f;
+    }
+}
+
+/// 2 つの動的ボディ（人物同士）の衝突応答。法線は A→B。
+#[allow(clippy::too_many_arguments)]
+fn respond_dynamic_vs_dynamic(
+    ax: &mut f64,
+    az: &mut f64,
+    avx: &mut f64,
+    avz: &mut f64,
+    bx: &mut f64,
+    bz: &mut f64,
+    bvx: &mut f64,
+    bvz: &mut f64,
+    nx: f64,
+    nz: f64,
+    pen: f64,
+    ima: f64,
+    imb: f64,
+    m: Material,
+) {
+    let total = ima + imb;
+    if total <= 0.0 {
+        return;
+    }
+    let corr = correction_of(m);
+    let ca = pen * corr * (ima / total);
+    let cb = pen * corr * (imb / total);
+    *ax -= nx * ca;
+    *az -= nz * ca;
+    *bx += nx * cb;
+    *bz += nz * cb;
+    let vn = (*avx - *bvx) * nx + (*avz - *bvz) * nz;
+    if vn > 0.0 {
+        let e = restitution_of(m);
+        let jimp = (1.0 + e) * vn / total;
+        *avx -= nx * jimp * ima;
+        *avz -= nz * jimp * ima;
+        *bvx += nx * jimp * imb;
+        *bvz += nz * jimp * imb;
+        let rvx = *avx - *bvx;
+        let rvz = *avz - *bvz;
+        let rn = rvx * nx + rvz * nz;
+        let tx = rvx - rn * nx;
+        let tz = rvz - rn * nz;
+        let f = friction_of(m) * 0.5;
+        *avx -= tx * f;
+        *avz -= tz * f;
+        *bvx += tx * f;
+        *bvz += tz * f;
     }
 }
 
@@ -2486,12 +2687,8 @@ fn spawn_entity(
     inv_mass: f32,
     yaw_q: u8,
 ) {
-    // 物理 Y は共通の地面高さに固定（描画側は world_h(x,z) を使う）。
     let y = 0.5;
     let id = EntityId(make_id(chunk, seq, kind, yaw_q));
-    // 動く人物だけ球コライダーを持つ。静的物体は見た目どおりの OBB/円で
-    // collide_chunk が別途衝突を解く（半径 0 は detect_collisions の対象外）。
-    let radius = if inv_mass > 0.0 { 0.5 } else { 0.0 };
     let _ = w.spawn(
         id,
         Transform {
@@ -2505,36 +2702,132 @@ fn spawn_entity(
         RigidBody {
             inverse_mass: inv_mass,
             friction: 0.0,
-            // 反発 1.0（完全弾性）: 衝突のたびにエネルギーが減ると
-            // 長時間稼働で全員が減速して止まってしまうため。
             restitution: 1.0,
         },
-        radius,
+        if inv_mass > 0.0 { 0.5 } else { 0.0 },
     );
 }
 
-/// チャンクの物理更新: 人物同士（球 vs 球）→ 人物 vs 静的物体（見た目どおりの
-/// OBB/円）→ チャンク内の箱への閉じ込め。ブリッジとビューアで同じ処理を使う。
-/// 多体が絡むときの残留めり込みを減らすため接触解決を反復する。
-/// 戻り値は解いた接触の延べ数。
-fn collide_chunk(w: &mut World, ib: Bounds, chunk: u64) -> usize {
+/// チャンクの物理更新（XZ 平面の見た目一致形状 + マテリアル）。
+/// 人物は見た目どおりの OBB（char メッシュのバウンディング）で、
+/// 静的物体は OBB/円、プレイヤーは他の接続クライアントが与える OBB と衝突する。
+/// ブリッジとビューアで同じ処理を使う。
+fn collide_chunk(w: &mut World, ib: Bounds, chunk: u64, players: &[PlayerBody]) -> usize {
+    let inv = w.col_inv_mass().to_vec();
+    let n = w.slot_count();
+    let char_mat = material("char");
+    let player_mat = material("player");
+    let colliders = chunk_colliders(chunk);
     let mut total = 0usize;
-    for _ in 0..3 {
-        let contacts = detect_collisions(w, 2.0);
-        if contacts.is_empty() {
-            break;
+    for _iter in 0..3 {
+        // 1) 動く NPC vs 静的物体 / プレイヤー
+        for s in 0..n {
+            if inv[s] == 0.0 || !w.col_alive()[s] {
+                continue;
+            }
+            let id = w.col_ids()[s].0;
+            let p = w.col_pos()[s];
+            let v = w.col_vel()[s];
+            let mut px = p[0];
+            let mut pz = p[2];
+            let mut vx = v[0] as f64;
+            let mut vz = v[2] as f64;
+            let speed = vx.hypot(vz);
+            let yaw = if speed > 1e-4 { vx.atan2(vz) } else { 0.0 };
+            let sc = char_scale(id);
+            let shape = Shape::Box { hx: CHAR_HX * sc, hz: CHAR_HZ * sc, yaw };
+            let mut hit = false;
+            for c in colliders {
+                if let Some((nx, nz, pen)) = shape_contact(shape, px, pz, c.shape, c.x, c.z) {
+                    let m = combine_materials(char_mat, c.mat);
+                    respond_dynamic_vs_static(&mut px, &mut pz, &mut vx, &mut vz, nx, nz, pen, m);
+                    hit = true;
+                }
+            }
+            for pl in players {
+                let pshape = Shape::Box { hx: CHAR_HX, hz: CHAR_HZ, yaw: pl.yaw };
+                if let Some((nx, nz, pen)) = shape_contact(shape, px, pz, pshape, pl.x, pl.z) {
+                    let m = combine_materials(char_mat, player_mat);
+                    respond_dynamic_vs_static(&mut px, &mut pz, &mut vx, &mut vz, nx, nz, pen, m);
+                    hit = true;
+                }
+            }
+            if hit {
+                total += 1;
+                {
+                    let pos = w.col_pos_mut();
+                    pos[s][0] = px;
+                    pos[s][2] = pz;
+                }
+                {
+                    let vel = w.col_vel_mut();
+                    vel[s][0] = vx as f32;
+                    vel[s][2] = vz as f32;
+                }
+            }
         }
-        total += contacts.len();
-        resolve_contacts(w, &contacts);
+        // 2) 動く NPC 同士
+        for i in 0..n {
+            if inv[i] == 0.0 || !w.col_alive()[i] {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if inv[j] == 0.0 || !w.col_alive()[j] {
+                    continue;
+                }
+                let pi = w.col_pos()[i];
+                let pj = w.col_pos()[j];
+                let vi = w.col_vel()[i];
+                let vj = w.col_vel()[j];
+                let mut ax = pi[0];
+                let mut az = pi[2];
+                let mut avx = vi[0] as f64;
+                let mut avz = vi[2] as f64;
+                let mut bx = pj[0];
+                let mut bz = pj[2];
+                let mut bvx = vj[0] as f64;
+                let mut bvz = vj[2] as f64;
+                let sp_a = avx.hypot(avz);
+                let sp_b = bvx.hypot(bvz);
+                let ya = if sp_a > 1e-4 { avx.atan2(avz) } else { 0.0 };
+                let yb = if sp_b > 1e-4 { bvx.atan2(bvz) } else { 0.0 };
+                let sa = char_scale(w.col_ids()[i].0);
+                let sb = char_scale(w.col_ids()[j].0);
+                let shape_a = Shape::Box { hx: CHAR_HX * sa, hz: CHAR_HZ * sa, yaw: ya };
+                let shape_b = Shape::Box { hx: CHAR_HX * sb, hz: CHAR_HZ * sb, yaw: yb };
+                if let Some((nx, nz, pen)) = shape_contact(shape_a, ax, az, shape_b, bx, bz) {
+                    total += 1;
+                    let m = combine_materials(char_mat, char_mat);
+                    let ima = inv[i] as f64;
+                    let imb = inv[j] as f64;
+                    respond_dynamic_vs_dynamic(
+                        &mut ax, &mut az, &mut avx, &mut avz, &mut bx, &mut bz, &mut bvx, &mut bvz,
+                        nx, nz, pen, ima, imb, m,
+                    );
+                    {
+                        let pos = w.col_pos_mut();
+                        pos[i][0] = ax;
+                        pos[i][2] = az;
+                        pos[j][0] = bx;
+                        pos[j][2] = bz;
+                    }
+                    {
+                        let vel = w.col_vel_mut();
+                        vel[i][0] = avx as f32;
+                        vel[i][2] = avz as f32;
+                        vel[j][0] = bvx as f32;
+                        vel[j][2] = bvz as f32;
+                    }
+                }
+            }
+        }
     }
-    collide_dynamic_with_colliders(w, chunk_colliders(chunk));
     // 反発 1.0（減衰なし）: 常時稼働でも歩く人物が止まらない
     w.confine_box(ib.min, ib.max, 1.0, 0.0);
-    // 弾性衝突で速度を移した結果、極端に遅くなった（止まって見える）
-    // 人物がいたら最低速度 2.0 m/s を保つ。速くなりすぎないよう上限も設ける。
+    // 衝突で極端に遅くなった（止まって見える）人物がいたら最低速度 2.0 m/s を
+    // 保つ。速くなりすぎないよう上限も設ける。
     const MIN_SPEED: f64 = 2.0;
     const MAX_SPEED: f64 = 5.5;
-    let inv = w.col_inv_mass().to_vec();
     {
         let vel = w.col_vel_mut();
         for s in 0..vel.len() {
@@ -2784,7 +3077,7 @@ pub fn spawn_mmo_real_thread(
                     let ib = inner_bounds(c);
                     let _ = node
                         .with_world_mut(c, move |w| {
-                            collide_chunk(w, ib, c);
+                            collide_chunk(w, ib, c, &[]);
                         })
                         .await;
                 }
@@ -3614,19 +3907,21 @@ pub fn export_web_assets(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
         let list: Vec<serde_json::Value> = chunk_colliders(chunk)
             .iter()
             .map(|c| match c.shape {
-                CShape::Circle => json!({
+                Shape::Circle { r } => json!({
                     "t": "c",
                     "x": c.x,
                     "z": c.z,
-                    "r": c.r,
+                    "r": r,
+                    "mat": c.mat_name,
                 }),
-                CShape::Box => json!({
+                Shape::Box { hx, hz, yaw } => json!({
                     "t": "b",
                     "x": c.x,
                     "z": c.z,
-                    "yaw": c.yaw,
-                    "hx": c.hx,
-                    "hz": c.hz,
+                    "yaw": yaw,
+                    "hx": hx,
+                    "hz": hz,
+                    "mat": c.mat_name,
                 }),
             })
             .collect();
@@ -3646,6 +3941,15 @@ pub fn export_web_assets(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
         "staticByChunk": statics_json,
         "movingByChunk": moving_json,
         "collidersByChunk": colliders_json,
+        "materials": materials().iter().map(|(k, m)| {
+            (k.clone(), json!({
+                "hardness": m.hardness,
+                "softness": m.softness,
+                "flexibility": m.flexibility,
+                "friction": m.friction,
+            }))
+        }).collect::<serde_json::Map<String, serde_json::Value>>(),
+        "charShape": { "hx": CHAR_HX, "hz": CHAR_HZ },
         "ambient": ambient,
         "clouds": clouds,
         "tourKeys": tour_keys,
@@ -3697,11 +4001,11 @@ pub fn camera_info(camera: &Camera) -> String {
 
 static BRIDGE_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn bridge_next_client() -> NodeId {
+fn bridge_next_client() -> (NodeId, u64) {
     let n = BRIDGE_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut bytes = [0xCCu8; 32];
     bytes[24..].copy_from_slice(&n.to_be_bytes());
-    NodeId(bytes)
+    (NodeId(bytes), n)
 }
 
 fn bridge_find_head_end(buf: &[u8]) -> Option<usize> {
@@ -3727,6 +4031,7 @@ async fn bridge_conn(
     a: Arc<Node>,
     b: Arc<Node>,
     clients: Arc<AtomicUsize>,
+    players: Arc<RwLock<HashMap<u64, ClientPlayer>>>,
 ) {
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio::io::AsyncWriteExt as _;
@@ -3773,7 +4078,7 @@ async fn bridge_conn(
         }
     };
 
-    let client = bridge_next_client();
+    let (client, cid) = bridge_next_client();
     let sa = match tokio::net::TcpStream::connect(a.addr()).await {
         Ok(s) => s,
         Err(e) => {
@@ -3818,14 +4123,25 @@ async fn bridge_conn(
     }
 
     clients.fetch_add(1, Ordering::Relaxed);
+    players.write().unwrap().insert(
+        cid,
+        ClientPlayer {
+            id: cid,
+            x: VIEWPOINT[0],
+            z: VIEWPOINT[2],
+            yaw: 0.0,
+        },
+    );
     let (mut sink, mut src) = ws.split();
     let hello = serde_json::json!({
         "type": "hello",
+        "id": cid,
         "viewpoint": [VIEWPOINT[0], VIEWPOINT[1], VIEWPOINT[2]],
         "clients": clients.load(Ordering::Relaxed),
     });
     if sink.send(WsMessage::Text(hello.to_string())).await.is_err() {
         clients.fetch_sub(1, Ordering::Relaxed);
+        players.write().unwrap().remove(&cid);
         return;
     }
     println!(
@@ -3847,6 +4163,12 @@ async fn bridge_conn(
                                     v.get("pos").and_then(|p| p.get(i)).and_then(|x| x.as_f64())
                                 };
                                 if let (Some(px), Some(py), Some(pz)) = (get(0), get(1), get(2)) {
+                                    let yaw = v.get("yaw").and_then(|y| y.as_f64()).unwrap_or(0.0);
+                                    if let Some(p) = players.write().unwrap().get_mut(&cid) {
+                                        p.x = px;
+                                        p.z = pz;
+                                        p.yaw = yaw;
+                                    }
                                     bridge_send_viewpoint(&mut wa, &mut wb, client, [px, py, pz])
                                         .await;
                                 }
@@ -3941,12 +4263,26 @@ async fn bridge_conn(
                             }),
                         );
                     }
+                    let player_list: Vec<serde_json::Value> = {
+                        let map = players.read().unwrap();
+                        let mut list: Vec<&ClientPlayer> = map.values().collect();
+                        list.sort_by_key(|p| p.id);
+                        list.iter()
+                            .map(|p| serde_json::json!({
+                                "id": p.id,
+                                "x": p.x,
+                                "z": p.z,
+                                "yaw": p.yaw,
+                            }))
+                            .collect()
+                    };
                     serde_json::json!({
                         "type": "tick",
                         "round": max_round,
                         "time": max_time,
                         "clients": clients.load(Ordering::Relaxed),
                         "chunks": chunks,
+                        "players": player_list,
                     })
                 };
                 if sink.send(WsMessage::Text(msg.to_string())).await.is_err() {
@@ -3956,6 +4292,7 @@ async fn bridge_conn(
         }
     }
     clients.fetch_sub(1, Ordering::Relaxed);
+    players.write().unwrap().remove(&cid);
     println!(
         "web bridge: client left ({} connected)",
         clients.load(Ordering::Relaxed)
@@ -3990,9 +4327,13 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
         let _ = b.deliver_client_snapshots(round).await;
     }
 
+    // 接続中クライアントのプレイヤー位置（NPC 物理の当たり判定・他プレイヤー表示用）
+    let players: Arc<RwLock<HashMap<u64, ClientPlayer>>> =
+        Arc::new(RwLock::new(HashMap::new()));
     // 共有ステッピングループ（60Hz・回転順で 3 チャンクをステップ → 配信）
     let a2 = a.clone();
     let b2 = b.clone();
+    let players_sim = players.clone();
     tokio::spawn(async move {
         let mut wall = tokio::time::interval(Duration::from_millis(16));
         wall.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4006,14 +4347,21 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
             round += 1;
             let n = CHUNKS.len();
             let off = step % n;
+            let player_bodies: Vec<PlayerBody> = {
+                let map = players_sim.read().unwrap();
+                map.values()
+                    .map(|p| PlayerBody { x: p.x, z: p.z, yaw: p.yaw })
+                    .collect()
+            };
             for k in 0..n {
                 let c = CHUNKS[(off + k) % n];
                 let node = if owner_is_a(c) { &a2 } else { &b2 };
                 let _ = node.step_chunk_until(c, t).await;
                 let ib = inner_bounds(c);
+                let pb = &player_bodies;
                 let _ = node
                     .with_world_mut(c, move |w| {
-                        collide_chunk(w, ib, c);
+                        collide_chunk(w, ib, c, pb);
                     })
                     .await;
             }
@@ -4027,7 +4375,13 @@ pub async fn run_web_bridge(port: u16) -> Result<(), Box<dyn std::error::Error>>
     let clients = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _peer) = listener.accept().await?;
-        tokio::spawn(bridge_conn(stream, a.clone(), b.clone(), clients.clone()));
+        tokio::spawn(bridge_conn(
+            stream,
+            a.clone(),
+            b.clone(),
+            clients.clone(),
+            players.clone(),
+        ));
     }
 }
 
@@ -4050,58 +4404,69 @@ mod tests {
             let colliders = chunk_colliders(chunk);
             for _ in 0..600 {
                 w.integrate(DT, [0.0; 3]);
-                let contacts = detect_collisions(&w, 2.0);
-                for c in &contacts {
-                    if init_inv[c.a] > 0.0 || init_inv[c.b] > 0.0 {
-                        moving_contacts += 1;
-                    }
-                }
                 {
                     let pos = w.col_pos();
+                    let ids = w.col_ids();
                     for i in 0..w.slot_count() {
                         if init_inv[i] == 0.0 {
                             continue;
                         }
+                        let sc = char_scale(ids[i].0);
+                        let shape = Shape::Box { hx: CHAR_HX * sc, hz: CHAR_HZ * sc, yaw: 0.0 };
                         for c in colliders {
-                            if circle_vs_collider(c, pos[i][0], pos[i][2], 0.5).is_some() {
+                            if shape_contact(shape, pos[i][0], pos[i][2], c.shape, c.x, c.z).is_some() {
+                                moving_contacts += 1;
+                            }
+                        }
+                        for j in (i + 1)..w.slot_count() {
+                            if init_inv[j] == 0.0 {
+                                continue;
+                            }
+                            let scj = char_scale(ids[j].0);
+                            let shapej = Shape::Box { hx: CHAR_HX * scj, hz: CHAR_HZ * scj, yaw: 0.0 };
+                            if shape_contact(shape, pos[i][0], pos[i][2], shapej, pos[j][0], pos[j][2]).is_some() {
                                 moving_contacts += 1;
                             }
                         }
                     }
                 }
-                collide_chunk(&mut w, ib, chunk);
+                collide_chunk(&mut w, ib, chunk, &[]);
                 let pos = w.col_pos();
-                let rad = w.col_radius();
                 let alive = w.col_alive();
+                let ids = w.col_ids();
                 for i in 0..w.slot_count() {
-                    if !alive[i] || rad[i] <= 0.0 {
+                    if !alive[i] || init_inv[i] == 0.0 {
                         continue;
                     }
-                    // 見た目どおりの静的コライダーとのめり込み
+                    let vi = w.col_vel()[i];
+                    let yawi = if (vi[0] as f64).hypot(vi[2] as f64) > 1e-4 {
+                        (vi[0] as f64).atan2(vi[2] as f64)
+                    } else { 0.0 };
+                    let sc = char_scale(ids[i].0);
+                    let shape = Shape::Box { hx: CHAR_HX * sc, hz: CHAR_HZ * sc, yaw: yawi };
                     for c in colliders {
-                        if let Some((_, _, pen)) = circle_vs_collider(c, pos[i][0], pos[i][2], 0.5) {
+                        if let Some((_, _, pen)) = shape_contact(shape, pos[i][0], pos[i][2], c.shape, c.x, c.z) {
                             if pen > max_pen {
                                 max_pen = pen;
-                                worst_desc = format!("static collider kind {} pos ({:.2},{:.2})", id_kind(w.col_ids()[i].0), pos[i][0], pos[i][2]);
+                                worst_desc = format!("static collider kind {} pos ({:.2},{:.2})", id_kind(ids[i].0), pos[i][0], pos[i][2]);
                             }
                         }
                     }
                     for j in (i + 1)..w.slot_count() {
-                        if !alive[j] || rad[j] <= 0.0 {
+                        if !alive[j] || init_inv[j] == 0.0 {
                             continue;
                         }
-                        let d = ((pos[i][0] - pos[j][0]).powi(2)
-                            + (pos[i][2] - pos[j][2]).powi(2))
-                            .sqrt();
-                        let pen = (rad[i] + rad[j]) as f64 - d;
-                        if pen > max_pen {
-                            max_pen = pen;
-                            worst_desc = format!(
-                                "kinds {} {} radii {:.2} {:.2} pos ({:.3},{:.3}) ({:.3},{:.3})",
-                                id_kind(w.col_ids()[i].0), id_kind(w.col_ids()[j].0),
-                                rad[i], rad[j],
-                                pos[i][0], pos[i][2], pos[j][0], pos[j][2]
-                            );
+                        let vj = w.col_vel()[j];
+                        let yawj = if (vj[0] as f64).hypot(vj[2] as f64) > 1e-4 {
+                            (vj[0] as f64).atan2(vj[2] as f64)
+                        } else { 0.0 };
+                        let scj = char_scale(ids[j].0);
+                        let shapej = Shape::Box { hx: CHAR_HX * scj, hz: CHAR_HZ * scj, yaw: yawj };
+                        if let Some((_, _, pen)) = shape_contact(shape, pos[i][0], pos[i][2], shapej, pos[j][0], pos[j][2]) {
+                            if pen > max_pen {
+                                max_pen = pen;
+                                worst_desc = format!("npc pair pos ({:.2},{:.2}) ({:.2},{:.2})", pos[i][0], pos[i][2], pos[j][0], pos[j][2]);
+                            }
                         }
                     }
                 }
@@ -4151,7 +4516,7 @@ mod tests {
             let mut traj: Vec<Vec<[f64; 3]>> = vec![Vec::new(); w.slot_count()];
             for _ in 0..3600 {
                 w.integrate(DT, [0.0; 3]);
-                collide_chunk(&mut w, ib, chunk);
+                collide_chunk(&mut w, ib, chunk, &[]);
                 for i in 0..w.slot_count() {
                     if inv[i] > 0.0 {
                         traj[i].push(w.col_pos()[i]);
@@ -4159,9 +4524,11 @@ mod tests {
                 }
             }
             let ke1 = ke(&w);
-            // 極端なエネルギー減衰（全員停止）が起きていないこと
+            // 全員停止していないこと（マテリアルで減衰はするが最低速度クランプで
+            // 2.0 m/s を保つため、KE が 0 に近づかない）
+            let nd = inv.iter().filter(|&&i| i > 0.0).count() as f64;
             assert!(
-                ke1 >= ke0 * 0.85,
+                ke1 >= nd * 4.0 * 0.9,
                 "chunk {chunk}: 運動エネルギーが減衰した ({ke0:.2} -> {ke1:.2})"
             );
             // 各人物が 5 秒ごとの全区間で歩き続けていること（途中で止まらない）
@@ -4189,4 +4556,59 @@ mod tests {
             }
         }
     }
+    /// キャラクターの当たり判定が描画メッシュの外形と一致していること。
+    #[test]
+    fn char_hitbox_matches_mesh_bounds() {
+        let b = &mesh_xz_bounds()[M_CHAR_BASE];
+        let hx = ((b.maxx - b.minx) * 0.5) as f64;
+        let hz = ((b.maxz - b.minz) * 0.5) as f64;
+        assert!((hx - CHAR_HX).abs() < 1e-3, "hx mesh={hx} const={CHAR_HX}");
+        assert!((hz - CHAR_HZ).abs() < 1e-3, "hz mesh={hz} const={CHAR_HZ}");
+    }
+
+    /// 動く NPC がプレイヤーの当たり判定（キャラクターと同じ OBB）と衝突し、
+    /// めり込まずに押し返されること。
+    #[test]
+    fn chunk_physics_npc_collides_with_player_body() {
+        for chunk in CHUNKS {
+            let mut w = build_chunk_world(chunk);
+            let ib = inner_bounds(chunk);
+            let inv = w.col_inv_mass().to_vec();
+            let slot = (0..w.slot_count())
+                .find(|&i| inv[i] > 0.0 && w.col_alive()[i])
+                .expect("dynamic npc");
+            w.integrate(DT, [0.0; 3]);
+            let p = w.col_pos()[slot];
+            let v = w.col_vel()[slot];
+            let sp = (v[0] as f64).hypot(v[2] as f64);
+            let yaw = (v[0] as f64).atan2(v[2] as f64);
+            let dx = v[0] as f64 / sp;
+            let dz = v[2] as f64 / sp;
+            // 進行方向の少し先にプレイヤー（同じキャラクター OBB）を置く
+            let player = PlayerBody {
+                x: p[0] + dx * 0.6,
+                z: p[2] + dz * 0.6,
+                yaw,
+            };
+            let before = (v[0], v[2]);
+            for _ in 0..20 {
+                collide_chunk(&mut w, ib, chunk, &[player]);
+            }
+            let p2 = w.col_pos()[slot];
+            let v2 = w.col_vel()[slot];
+            let sp2 = (v2[0] as f64).hypot(v2[2] as f64);
+            let yaw2 = if sp2 > 1e-4 { (v2[0] as f64).atan2(v2[2] as f64) } else { 0.0 };
+            let sc = char_scale(w.col_ids()[slot].0);
+            let npc_shape = Shape::Box { hx: CHAR_HX * sc, hz: CHAR_HZ * sc, yaw: yaw2 };
+            let pl_shape = Shape::Box { hx: CHAR_HX, hz: CHAR_HZ, yaw: player.yaw };
+            if let Some((_, _, pen)) = shape_contact(npc_shape, p2[0], p2[2], pl_shape, player.x, player.z) {
+                assert!(pen < 0.05, "chunk {chunk}: NPC がプレイヤーにめり込んだ ({pen:.3})");
+            }
+            assert!(
+                (v2[0] - before.0).abs() > 1e-3 || (v2[2] - before.1).abs() > 1e-3,
+                "chunk {chunk}: NPC がプレイヤーと衝突して速度が変わらなかった"
+            );
+        }
+    }
+
 }
